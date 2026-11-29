@@ -351,6 +351,7 @@ private slots:
     void stagedPackageMatchesOnlyTheSignedBytes();
     void onlyAPlainPackageFileNameIsAccepted();
     void aStaleStagingFolderIsSweptAndOtherFoldersSurvive();
+    void aStagingFolderWithAFreshFileSurvivesTheSweep();
     void removingAStagingFolderLeavesNothing();
     void updatesAreBlockedDuringAStream();
     void forcedUpdateModalBlocksInteraction();
@@ -774,7 +775,9 @@ void TstUpdateFeed::aStaleStagingFolderIsSweptAndOtherFoldersSurvive()
     QVERIFY(QDir().mkpath(stale + QStringLiteral("/packages")));
     QFile payload(stale + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
     QVERIFY(payload.open(QIODevice::WriteOnly));
-    payload.write("abc");
+    QCOMPARE(payload.write("abc"), qint64(3));
+    QVERIFY(payload.setFileTime(QDateTime::currentDateTimeUtc().addSecs(-7200),
+                                QFileDevice::FileModificationTime));
     payload.close();
     const QString survivor = root.filePath(QStringLiteral("rentapc-updates"));
     const QString unrelated = root.filePath(QStringLiteral("some-other-tool"));
@@ -786,6 +789,29 @@ void TstUpdateFeed::aStaleStagingFolderIsSweptAndOtherFoldersSurvive()
     QVERIFY(!QFileInfo::exists(stale));
     QVERIFY(QFileInfo::exists(survivor));
     QVERIFY(QFileInfo::exists(unrelated));
+}
+
+void TstUpdateFeed::aStagingFolderWithAFreshFileSurvivesTheSweep()
+{
+    QTemporaryDir root; QVERIFY(root.isValid());
+    const QString staging = root.filePath(QStringLiteral("rentapc-update-22222222-2222-4222-8222-222222222222"));
+    QVERIFY(QDir().mkpath(staging + QStringLiteral("/packages")));
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QFile updater(staging + QStringLiteral("/Update.exe"));
+    QVERIFY(updater.open(QIODevice::WriteOnly));
+    QCOMPARE(updater.write("old"), qint64(3));
+    QVERIFY(updater.setFileTime(now.addSecs(-7200), QFileDevice::FileModificationTime));
+    updater.close();
+    QFile partial(staging + QStringLiteral("/packages/release.nupkg.partial"));
+    QVERIFY(partial.open(QIODevice::WriteOnly));
+    QCOMPARE(partial.write("new"), qint64(3));
+    QVERIFY(partial.setFileTime(now.addSecs(-60), QFileDevice::FileModificationTime));
+    partial.close();
+
+    VelopackUpdater::sweepStaleStagingFolders(root.path());
+
+    QVERIFY(QFileInfo::exists(partial.fileName()));
+    QVERIFY(QFileInfo::exists(updater.fileName()));
 }
 
 void TstUpdateFeed::removingAStagingFolderLeavesNothing()

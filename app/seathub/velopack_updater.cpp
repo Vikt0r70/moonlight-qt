@@ -4,7 +4,9 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
+#include <QDirListing>
 #include <QFile>
 #include <QFileInfo>
 #include <QLoggingCategory>
@@ -35,6 +37,7 @@ namespace {
 // The identity `main()` gives QCoreApplication; the D-45 paths are derived from the same two names.
 const char* const kOrganization = "Seven Hills";
 const char* const kApplication = "SeatHub";
+constexpr qint64 kStagingSweepMinAgeMs = 60 * 60 * 1000;
 
 QString appFolder(const QString& root)
 {
@@ -53,6 +56,25 @@ bool removeFolder(const QString& path)
     if (info.isSymLink() || info.isJunction())
         return QFile::remove(path) || QDir().rmdir(path);
     return QDir(path).removeRecursively();
+}
+
+bool stagingFolderIsStale(const QFileInfo& folder, const QDateTime& cutoff)
+{
+    if (folder.isSymLink() || folder.isJunction())
+        return false;
+
+    using Flag = QDirListing::IteratorFlag;
+    bool hasFiles = false;
+    for (const auto& entry : QDirListing(folder.filePath(),
+                                        Flag::FilesOnly | Flag::Recursive | Flag::IncludeHidden)) {
+        const QDateTime modified = entry.fileInfo().lastModified();
+        if (!modified.isValid() || modified >= cutoff)
+            return false;
+        hasFiles = true;
+    }
+    // An interrupted attempt can leave an empty folder before it writes its first file.
+    const QDateTime modified = folder.lastModified();
+    return hasFiles || (modified.isValid() && modified < cutoff);
 }
 
 } // namespace
@@ -157,13 +179,13 @@ void sweepStaleStagingFolders(const QString& tempRoot)
     const QString root = tempRoot.isEmpty()
         ? QStandardPaths::writableLocation(QStandardPaths::TempLocation)
         : tempRoot;
-    const QDir dir(root);
-    if (!dir.exists())
+    if (root.isEmpty())
         return;
-    const QStringList stale = dir.entryList({QStringLiteral("rentapc-update-*")},
-                                            QDir::Dirs | QDir::NoDotAndDotDot);
-    for (const QString& name : stale) {
-        if (!removeFolder(dir.filePath(name))) {
+    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addMSecs(-kStagingSweepMinAgeMs);
+    const auto folders = QDir(root).entryInfoList({QStringLiteral("rentapc-update-*")},
+                                                  QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QFileInfo& folder : folders) {
+        if (stagingFolderIsStale(folder, cutoff) && !removeFolder(folder.filePath())) {
             qCWarning(seathubVelopack) << "a stale update staging folder could not be removed";
         }
     }
@@ -210,9 +232,8 @@ class VelopackApplier : public UpdateApplier
 public:
     explicit VelopackApplier(const QString& controlPlaneHost) : m_host(controlPlaneHost)
     {
-        // WR-01 (delta review): a previous session may have left a full package in %TEMP% after a
-        // successful update, a crash or a failed hand-off. Startup is the one moment no staging
-        // folder of ours can still be in use, so its stale siblings are swept here.
+        // Subcommands and starts without the instance lock can overlap an update. Leave recent
+        // staging folders alone in case another process is still using them.
         sweepStaleStagingFolders();
     }
     ~VelopackApplier() override { release(); }
@@ -225,6 +246,8 @@ public:
         *resolvedPackageSha256 = QString();
         *error = QString();
         release();
+        removeStagingFolder(m_stagingDir);
+        m_stagingDir.clear();
         const QUrl folder(feedFolderUrl, QUrl::StrictMode);
         if (!isTrustedFeedFolder(folder, m_host)) {
             *error = QStringLiteral("The update folder is not on the RentaPC host.");

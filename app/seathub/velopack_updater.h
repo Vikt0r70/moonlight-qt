@@ -118,10 +118,8 @@ bool isPlainPackageFileName(const QString& fileName);
 bool packageMatchesSignedDigest(const QString& path, const QString& expectedSha256,
                                 QString* actualSha256);
 
-// WR-01 (delta review): every download stages a full package plus a copy of Update.exe under
-// `%TEMP%/rentapc-update-<uuid>`. Nothing removes a successful one (Update.exe still needs it while
-// this process exits), and a crash or a failed hand-off leaves one too. The applier sweeps its
-// stale siblings once, at startup, and removes its own staging folder when a hand-off fails.
+// At startup, remove staging folders whose newest file is over an hour old. Recent folders may
+// belong to another process; a successful hand-off also needs its folder after this process exits.
 // `tempRoot` defaults to the platform temp folder; it is a parameter so a suite can use its own.
 void sweepStaleStagingFolders(const QString& tempRoot = QString());
 // Removes one staging folder and everything in it. An empty path or an absent folder is nothing to
