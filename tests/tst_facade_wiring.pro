@@ -35,7 +35,7 @@ INCLUDEPATH += $$PWD/.. $$PWD/../app
 win32 {
     INCLUDEPATH += $$PWD/../libs/windows/include $$PWD/../libs/windows/include/x64
     # advapi32: RegDeleteTreeW, the Velopack uninstall hook's HKCU key removal (velopack_updater.cpp).
-    LIBS += -L$$PWD/../libs/windows/lib/x64 -lSDL2 -lcrypt32 -ladvapi32
+    LIBS += -L$$PWD/../libs/windows/lib/x64 -lSDL2 -lcrypt32 -ladvapi32 -llibcrypto
 }
 
 # Plan 15 (Task 2): `seathub_client.cpp` now calls `SeatHubTelemetry::*` (`telemetry.h`), so this
@@ -91,6 +91,7 @@ SOURCES += \
     ../app/seathub/error_map.cpp \
     ../app/seathub/settings_bridge.cpp \
     ../app/seathub/update_feed_client.cpp \
+    ../app/seathub/release_signature.cpp \
     ../app/seathub/velopack_updater.cpp \
     ../app/seathub/agent_config.cpp \
     ../app/settings/streamingpreferences.cpp \
@@ -140,6 +141,8 @@ HEADERS += \
     ../app/seathub/error_map.h \
     ../app/seathub/settings_bridge.h \
     ../app/seathub/update_feed_client.h \
+    ../app/seathub/release_signature.h \
+    ../app/seathub/release_public_key.h \
     ../app/seathub/velopack_updater.h \
     ../app/seathub/agent_config.h \
     ../app/seathub/seathub_version.h \
