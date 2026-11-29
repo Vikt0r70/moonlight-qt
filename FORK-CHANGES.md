@@ -238,3 +238,17 @@ ADR-0092 moves every visible name and URL to RentaPC and keeps stored and intern
 - Public text, not changed (flagged to the orchestrator): the GitHub release title and notes in `.github/workflows/seathub-build-win.yml` (L583-584) and the control-plane publish notes (L533).
 - Pinned by suites outside T010's files: `tests/tst_d28_boundary.cpp` (its session.cpp check needs `SeatHub` or `ADR-0046` on each added line), `tests/tst_ui_screens.cpp` and `tests/tst_facade_wiring.cpp` (visible text and URLs). `tests/tst_session_websocket.cpp` keeps old-host fixtures that do not fail, and `tests/tst_engine_seam.cpp` needs no change.
 - The two disclosure sentences in `app/gui/DiagnosticsNotice.qml` (L68) and `app/gui/SettingsPage.qml` (L132) follow copy.md L604 and L840, which say "us" where the code had the company name. For these two strings the spec wins over the name-only rule.
+
+## REL-06 release-row signature, cicd-ops 08-01
+
+The customer updater now refuses a release row it cannot prove came from us. `app/seathub/release_signature.{h,cpp}` verifies an Ed25519 signature over exactly these UTF-8 bytes, with no trailing newline:
+
+    rentapc-release-v1\n<version>\n<url>\n<lower-case sha256>
+
+The public key is compiled into `app/seathub/release_public_key.h`. The private key exists only in Infisical (`rentapc-secrets`, environment `release`, folder `/ci/release-client`, name `RELEASE_CLIENT_SIGNING_KEY`) and the owner's offline Bitwarden copy. A row with no `signature`, a row signed by another key, and a row whose version, URL or `sha256` changed after signing are all refused before anything is downloaded; the customer sees the ordinary failed attempt, never a crash and never an install.
+
+The row's `sha256` names the full `RentaPC-<version>-full.nupkg` (the package Velopack applies), not `Setup.exe`; the Setup digest lives in `SHA256SUMS` from 08-04 onward. After Velopack stages a package, `VelopackApplier::download` reports `TargetFullRelease->SHA256`, and the client compares it, case-insensitively, with the signed row's digest. A package whose digest is missing or different is never handed to the updater.
+
+Rotation: generate a new key, ship a client release that carries both public keys, then remove the old key. A build only ever knows the key compiled into it.
+
+Files: `app/seathub/release_signature.{h,cpp}`, `app/seathub/release_public_key.h`, `tests/tst_release_signature.{cpp,pro}`; `update_feed_client.{h,cpp}`, `velopack_updater.{h,cpp}` and `tests/tst_update_feed.{cpp,pro}` for the refusal and package-digest checks.

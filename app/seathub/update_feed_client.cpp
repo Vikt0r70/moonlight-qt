@@ -578,17 +578,17 @@ bool UpdateFeedClient::downloadUpdate(const QString& url, const QString& expecte
     const std::shared_ptr<VelopackUpdater::UpdateApplier> applier = m_applier;
     const std::shared_ptr<WorkerLink> link = m_link;
     std::thread([applier, link, folder]() {
-        QString resolvedVersion, error;
+        QString resolvedVersion, resolvedPackageSha256, error;
         const bool ok = applier->download(folder, [link](int percent) {
             QMutexLocker lock(&link->mutex);
             if (UpdateFeedClient* client = link->target)
                 QMetaObject::invokeMethod(client, [client, percent]() { client->onDownloadProgress(percent); },
                                           Qt::QueuedConnection);
-        }, &resolvedVersion, &error);
+        }, &resolvedVersion, &resolvedPackageSha256, &error);
         QMutexLocker lock(&link->mutex);
         if (UpdateFeedClient* client = link->target)
-            QMetaObject::invokeMethod(client, [client, ok, resolvedVersion, error]() {
-                client->onDownloadFinished(ok, resolvedVersion, error);
+            QMetaObject::invokeMethod(client, [client, ok, resolvedVersion, resolvedPackageSha256, error]() {
+                client->onDownloadFinished(ok, resolvedVersion, resolvedPackageSha256, error);
             }, Qt::QueuedConnection);
     }).detach();
 
@@ -604,7 +604,8 @@ void UpdateFeedClient::onDownloadProgress(int percent)
     emit progressChanged();
 }
 
-void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersion, const QString& error)
+void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersion,
+                                          const QString& resolvedPackageSha256, const QString& error)
 {
     m_downloading = false;
     if (!ok) {
@@ -618,6 +619,19 @@ void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersio
         // The release folder does not carry the release the row names (for example the row was updated
         // before the folder was). Nothing was applied; it is an ordinary failed attempt.
         qCWarning(seathubUpdates) << "the release folder carries" << resolvedVersion << "but the row names" << offered;
+        finishWithError(QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."),
+                        QString());
+        recordFailure("installer.unknown");
+        return;
+    }
+
+    // REL-06: the signed row names the full package Velopack applies. A package whose digest is
+    // missing, or is not the row's, is not installed even though Velopack checked it against the
+    // feed: a feed an attacker rewrote could otherwise name their package in both places. Same
+    // refusal and same failed-attempt accounting as a folder carrying another version.
+    const QString stagedPackage = resolvedPackageSha256.trimmed();
+    if (stagedPackage.isEmpty() || stagedPackage.compare(m_expectedSha256, Qt::CaseInsensitive) != 0) {
+        qCWarning(seathubUpdates) << "the downloaded package does not match the signed row for" << offered;
         finishWithError(QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."),
                         QString());
         recordFailure("installer.unknown");

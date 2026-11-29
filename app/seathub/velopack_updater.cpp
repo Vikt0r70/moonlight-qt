@@ -153,7 +153,7 @@ public:
     ~VelopackApplier() override { release(); }
 
     bool download(const QString& feedFolderUrl, const std::function<void(int)>& progress,
-                  QString* resolvedVersion, QString* error) override
+                  QString* resolvedVersion, QString* resolvedPackageSha256, QString* error) override
     {
         release();
         const QUrl folder(feedFolderUrl, QUrl::StrictMode);
@@ -185,6 +185,14 @@ public:
             return false;
         }
         *resolvedVersion = QString::fromUtf8(m_info->TargetFullRelease->Version);
+        // REL-06: the digest of the package Velopack is about to stage. Velopack itself refuses
+        // bytes that do not match this field; the caller refuses a package this field does not
+        // name in the signed row. Empty when the release carries none.
+        if (resolvedPackageSha256 != nullptr) {
+            *resolvedPackageSha256 = m_info->TargetFullRelease->SHA256 != nullptr
+                ? QString::fromUtf8(m_info->TargetFullRelease->SHA256)
+                : QString();
+        }
 
         std::function<void(int)> callback = progress;
         if (!vpkc_download_updates(m_manager, m_info, &onProgress, &callback)) {
@@ -251,8 +259,10 @@ namespace {
 class UnavailableApplier : public UpdateApplier
 {
 public:
-    bool download(const QString&, const std::function<void(int)>&, QString*, QString* error) override
+    bool download(const QString&, const std::function<void(int)>&, QString*, QString* resolvedPackageSha256,
+                  QString* error) override
     {
+        if (resolvedPackageSha256 != nullptr) *resolvedPackageSha256 = QString();
         *error = QStringLiteral("This build has no Velopack updater.");
         return false;
     }

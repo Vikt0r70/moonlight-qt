@@ -178,7 +178,8 @@ signals:
 private:
     struct WorkerLink;
     void onDownloadProgress(int percent);
-    void onDownloadFinished(bool ok, const QString& resolvedVersion, const QString& error);
+    void onDownloadFinished(bool ok, const QString& resolvedVersion,
+                            const QString& resolvedPackageSha256, const QString& error);
     void startFreshDownload();
     void finishPendingActions(bool feedRead);
     void adoptOffer(const QVariantMap& offer);

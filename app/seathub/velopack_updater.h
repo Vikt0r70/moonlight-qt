@@ -74,10 +74,12 @@ public:
 
     // Blocking; runs on a worker thread. Resolves the newest release in `feedFolderUrl`, downloads it
     // into the packages folder and reports progress 0..100 (from that same thread). `resolvedVersion`
-    // is the version the folder actually carries: the caller refuses a folder that does not carry the
-    // release it chose. False with `error` set on any failure; nothing about the install changes.
+    // is the version the folder actually carries, and `resolvedPackageSha256` the SHA-256 Velopack
+    // reports for the package it staged (empty when it reports none): the caller refuses a folder
+    // that does not carry the release the row names, and a package the row's signed digest does not
+    // name. False with `error` set on any failure; nothing about the install changes.
     virtual bool download(const QString& feedFolderUrl, const std::function<void(int)>& progress,
-                          QString* resolvedVersion, QString* error) = 0;
+                          QString* resolvedVersion, QString* resolvedPackageSha256, QString* error) = 0;
 
     // Hands the downloaded release to `Update.exe`, which waits for this process to exit, replaces the
     // app folder and relaunches SeatHub. True when the hand-off started: the caller must then exit

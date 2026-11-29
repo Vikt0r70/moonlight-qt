@@ -159,13 +159,17 @@ public:
     bool downloadOk = true;
     bool applyOk = true;
     QString carries = QStringLiteral("0.2.0"); // the version the release folder actually carries
+    // REL-06: the digest Velopack reports for the package it staged. Defaults to the digest the
+    // fixture rows are signed with; a test changes it to prove a package that is not the row's is
+    // never applied.
+    QString packageSha256 = QString::fromLatin1(kAbcSha256);
     QSemaphore* hold = nullptr;
     std::function<void()> onApply;
     std::atomic<int> downloads{0};
     std::atomic<int> applies{0};
 
     bool download(const QString& folder, const std::function<void(int)>& progress, QString* version,
-                  QString* error) override
+                  QString* resolvedPackageSha256, QString* error) override
     {
         ++downloads;
         {
@@ -181,6 +185,8 @@ public:
         }
         progress(100);
         *version = carries;
+        if (resolvedPackageSha256 != nullptr)
+            *resolvedPackageSha256 = packageSha256;
         return true;
     }
 
@@ -326,6 +332,9 @@ private slots:
     void anAvailableReleaseIsAppliedThroughVelopack();
     void aFailedApplyKeepsTheOldVersionAndTheRetryBudget();
     void aFolderThatCarriesAnotherVersionIsNotApplied();
+    void aPackageWhoseDigestDiffersIsNotApplied();
+    void aPackageWithoutADigestIsNotApplied();
+    void aPackageDigestIsComparedCaseInsensitively();
     void aPendingHandOffThatLeftTheOldVersionIsOneFailedAttempt();
     void aManualPendingHandOffDoesNotSpendAutomaticBudget();
     void theReleaseFolderIsTheOneBesideSetupAndMustBeTrusted();
@@ -1230,6 +1239,79 @@ void TstUpdateFeed::aFolderThatCarriesAnotherVersionIsNotApplied()
     QVERIFY(!client.readyToInstall());
     QVERIFY(client.mandatory());
     QCOMPARE(client.retryState().attemptsFailed, 1);
+}
+
+void TstUpdateFeed::aPackageWhoseDigestDiffersIsNotApplied()
+{
+    // REL-06: the signed row names the full package Velopack applies. A package that is not the one
+    // the row names stays out of "ready", is never handed to the updater, and is an ordinary failed
+    // attempt - the same refusal as a folder carrying another version.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(dir.filePath("retry-state.json")); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
+    applier->packageSha256 =
+        QStringLiteral("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
+    QVERIFY(client.checkForUpdates());
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate(client.availableUpdate().value("url").toString(),
+                                  client.availableUpdate().value("sha256").toString()));
+    QTRY_COMPARE(client.state(), QStringLiteral("failed"));
+    QCOMPARE(applier->downloads.load(), 1);
+    QCOMPARE(applier->applies.load(), 0);
+    QCOMPARE(exits, 0);
+    QVERIFY(!client.readyToInstall());
+    QCOMPARE(client.failure().value("error").toString(),
+             QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."));
+    QCOMPARE(client.retryState().attemptsFailed, 1);
+    QCOMPARE(client.retryState().lastClass, QStringLiteral("installer.unknown"));
+}
+
+void TstUpdateFeed::aPackageWithoutADigestIsNotApplied()
+{
+    // The applier could not tell what it staged (no SHA256 on the release), so the row cannot be
+    // proven to name it. Refused exactly like a different package.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(dir.filePath("retry-state.json")); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
+    applier->packageSha256.clear();
+    client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
+    QVERIFY(client.checkForUpdates());
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate(client.availableUpdate().value("url").toString(),
+                                  client.availableUpdate().value("sha256").toString()));
+    QTRY_COMPARE(client.state(), QStringLiteral("failed"));
+    QCOMPARE(applier->downloads.load(), 1);
+    QCOMPARE(applier->applies.load(), 0);
+    QCOMPARE(exits, 0);
+    QVERIFY(!client.readyToInstall());
+    QCOMPARE(client.failure().value("error").toString(),
+             QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."));
+    QCOMPARE(client.retryState().attemptsFailed, 1);
+    QCOMPARE(client.retryState().lastClass, QStringLiteral("installer.unknown"));
+}
+
+void TstUpdateFeed::aPackageDigestIsComparedCaseInsensitively()
+{
+    // SHA-256 hex has two spellings; the feed may publish either, so the comparison folds case.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(dir.filePath("retry-state.json")); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
+    applier->packageSha256 = QString::fromLatin1(kAbcSha256).toUpper();
+    client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
+    QVERIFY(client.checkForUpdates());
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate(client.availableUpdate().value("url").toString(),
+                                  client.availableUpdate().value("sha256").toString()));
+    QTRY_COMPARE(client.state(), QStringLiteral("installing"));
+    QCOMPARE(applier->applies.load(), 1);
+    QCOMPARE(exits, 1);
 }
 
 void TstUpdateFeed::aPendingHandOffThatLeftTheOldVersionIsOneFailedAttempt()
