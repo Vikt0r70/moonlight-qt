@@ -245,12 +245,10 @@ Item {
                         updates.tryAgain()
                     }
                     else if (updates.state === "available") {
-                        // The digest the offer carries is the one baked in from the release pin
-                        // at release prep. When it is empty the client refuses to install and
-                        // says so, rather than applying an unverified release (D-43). A finished
-                        // download goes on to Velopack's updater by itself.
-                        updates.downloadUpdate(String(updates.availableUpdate.url),
-                                               String(updates.availableUpdate.sha256))
+                        // The client downloads the release the authenticated feed row names and
+                        // re-checks the package's digest before anything is staged or applied
+                        // (REL-06). A finished download goes on to Velopack's updater by itself.
+                        updates.downloadUpdate()
                     }
                 }
                 }

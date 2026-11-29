@@ -748,7 +748,7 @@ public:
         emit changed();
     }
 
-    Q_INVOKABLE void downloadUpdate(const QString&, const QString&) { ++m_downloads; }
+    Q_INVOKABLE void downloadUpdate() { ++m_downloads; }
     Q_INVOKABLE void installDownloaded() { ++m_installs; }
 
     int downloads() const { return m_downloads; }

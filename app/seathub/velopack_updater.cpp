@@ -1,9 +1,15 @@
 #include "velopack_updater.h"
 
+#include "release_signature.h"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QLoggingCategory>
+#include <QStandardPaths>
+#include <QUuid>
 
 #include <string>
 
@@ -117,6 +123,35 @@ bool isTrustedFeedFolder(const QUrl& folder, const QString& controlPlaneHost)
         && folder.host().compare(controlPlaneHost, Qt::CaseInsensitive) == 0;
 }
 
+bool isPlainPackageFileName(const QString& fileName)
+{
+    const QString name = fileName.trimmed();
+    return !name.isEmpty() && name == QFileInfo(name).fileName()
+        && !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'))
+        && !name.contains(QStringLiteral(".."))
+        && name.endsWith(QStringLiteral(".nupkg"), Qt::CaseInsensitive);
+}
+
+bool packageMatchesSignedDigest(const QString& path, const QString& expectedSha256,
+                                QString* actualSha256)
+{
+    if (actualSha256 != nullptr)
+        actualSha256->clear();
+    const QString expected = expectedSha256.trimmed();
+    if (!ReleaseSignature::isSha256Hex(expected))
+        return false;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!hash.addData(&file))
+        return false;
+    const QString actual = QString::fromLatin1(hash.result().toHex());
+    if (actualSha256 != nullptr)
+        *actualSha256 = actual;
+    return actual.compare(expected, Qt::CaseInsensitive) == 0;
+}
+
 // ---------------------------------------------------------------------------------- startup and apply
 
 #ifdef SEATHUB_VELOPACK
@@ -152,54 +187,137 @@ public:
     explicit VelopackApplier(const QString& controlPlaneHost) : m_host(controlPlaneHost) {}
     ~VelopackApplier() override { release(); }
 
-    bool download(const QString& feedFolderUrl, const std::function<void(int)>& progress,
+    bool download(const QString& feedFolderUrl, const QString& expectedVersion,
+                  const QString& expectedSha256, const std::function<void(int)>& progress,
                   QString* resolvedVersion, QString* resolvedPackageSha256, QString* error) override
     {
+        *resolvedVersion = QString();
+        *resolvedPackageSha256 = QString();
+        *error = QString();
         release();
         const QUrl folder(feedFolderUrl, QUrl::StrictMode);
         if (!isTrustedFeedFolder(folder, m_host)) {
             *error = QStringLiteral("The update folder is not on the RentaPC host.");
             return false;
         }
-        const std::string url = folder.toString(QUrl::StripTrailingSlash).toStdString();
-
-        vpkc_update_source_t* source = vpkc_new_source_http_url(url.c_str());
-        if (source == nullptr) {
-            *error = lastError();
+        const QString version = expectedVersion.trimmed();
+        if (version.isEmpty() || !ReleaseSignature::isSha256Hex(expectedSha256)) {
+            // WR-01: the only identity that reaches this method is the authenticated row's.
+            *error = QStringLiteral("The update row does not name a version and a digest.");
             return false;
         }
-        const bool created = vpkc_new_update_manager_with_source(source, nullptr, nullptr, &m_manager);
+
+        // REL-06 / CR-01: the package is staged outside the installation, in a folder made for this
+        // download, so a cache hit can never substitute bytes and nothing unverified is left where
+        // Update.exe would find it. The locator requires an existing Update.exe next to the staging
+        // packages folder; it is a copy of the installed one (Velopack replaces it from the bundle
+        // during download, which is why it must not be the installation's own file).
+        const QString currentDir = QCoreApplication::applicationDirPath();
+        const QString rootDir = QFileInfo(currentDir).absolutePath();
+        const QString manifestPath = QDir(currentDir).filePath(QStringLiteral("sq.version"));
+        const QString realUpdate = QDir(rootDir).filePath(QStringLiteral("Update.exe"));
+        if (!QFileInfo::exists(manifestPath) || !QFileInfo::exists(realUpdate)) {
+            *error = QStringLiteral("This copy of RentaPC is not a Velopack install.");
+            return false;
+        }
+        const QString stagingDir =
+            QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+                .filePath(QStringLiteral("rentapc-update-%1")
+                              .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        const QString packagesDir = QDir(stagingDir).filePath(QStringLiteral("packages"));
+        const QString stagedUpdate = QDir(stagingDir).filePath(QStringLiteral("Update.exe"));
+        if (!QDir().mkpath(packagesDir) || !QFile::copy(realUpdate, stagedUpdate)) {
+            QDir(stagingDir).removeRecursively();
+            *error = QStringLiteral("The update could not be staged.");
+            return false;
+        }
+        const auto fail = [&](const QString& message, bool cleanup) {
+            release();
+            if (cleanup)
+                QDir(stagingDir).removeRecursively();
+            *error = message;
+            return false;
+        };
+
+        const QByteArray rootBytes = QDir::toNativeSeparators(rootDir).toUtf8();
+        const QByteArray updateBytes = QDir::toNativeSeparators(stagedUpdate).toUtf8();
+        const QByteArray packagesBytes = QDir::toNativeSeparators(packagesDir).toUtf8();
+        const QByteArray manifestBytes = QDir::toNativeSeparators(manifestPath).toUtf8();
+        const QByteArray currentBytes = QDir::toNativeSeparators(currentDir).toUtf8();
+        vpkc_locator_config_t locator = {};
+        locator.RootAppDir = const_cast<char*>(rootBytes.constData());
+        locator.UpdateExePath = const_cast<char*>(updateBytes.constData());
+        locator.PackagesDir = const_cast<char*>(packagesBytes.constData());
+        locator.ManifestPath = const_cast<char*>(manifestBytes.constData());
+        locator.CurrentBinaryDir = const_cast<char*>(currentBytes.constData());
+        locator.IsPortable = false;
+
+        // Full packages only: a negative maximum disables deltas, so a delta chain reconstructed
+        // from unverified cache output is never accepted (Velopack 1.2.161 manager.rs:405-560).
+        vpkc_update_options_t options = {};
+        options.AllowVersionDowngrade = false;
+        options.ExplicitChannel = nullptr;
+        options.MaximumDeltasBeforeFallback = -1;
+
+        const std::string url = folder.toString(QUrl::StripTrailingSlash).toStdString();
+        vpkc_update_source_t* source = vpkc_new_source_http_url(url.c_str());
+        if (source == nullptr)
+            return fail(lastError(), true);
+        const bool created =
+            vpkc_new_update_manager_with_source(source, &options, &locator, &m_manager);
         // The manager keeps its own reference to the source.
         vpkc_free_source(source);
         if (!created || m_manager == nullptr) {
             m_manager = nullptr;
-            *error = lastError();
-            return false;
+            return fail(lastError(), true);
         }
 
         const vpkc_update_check_t check = vpkc_check_for_updates(m_manager, &m_info);
         if (check != UPDATE_AVAILABLE || m_info == nullptr || m_info->TargetFullRelease == nullptr) {
-            *error = check == UPDATE_ERROR ? lastError()
-                                           : QStringLiteral("The update folder has no newer release.");
-            release();
-            return false;
+            return fail(check == UPDATE_ERROR
+                            ? lastError()
+                            : QStringLiteral("The update folder has no newer release."),
+                        true);
         }
-        *resolvedVersion = QString::fromUtf8(m_info->TargetFullRelease->Version);
-        // REL-06: the digest of the package Velopack is about to stage. Velopack itself refuses
-        // bytes that do not match this field; the caller refuses a package this field does not
-        // name in the signed row. Empty when the release carries none.
-        if (resolvedPackageSha256 != nullptr) {
-            *resolvedPackageSha256 = m_info->TargetFullRelease->SHA256 != nullptr
-                ? QString::fromUtf8(m_info->TargetFullRelease->SHA256)
-                : QString();
+        const vpkc_asset_t* target = m_info->TargetFullRelease;
+        const QString carriedVersion =
+            QString::fromUtf8(target->Version != nullptr ? target->Version : "");
+        const QString fileName =
+            QString::fromUtf8(target->FileName != nullptr ? target->FileName : "");
+        const QString manifestSha256 =
+            target->SHA256 != nullptr ? QString::fromUtf8(target->SHA256) : QString();
+        if (carriedVersion.compare(version, Qt::CaseInsensitive) != 0) {
+            return fail(QStringLiteral("The update folder carries another release."), true);
+        }
+        if (!isPlainPackageFileName(fileName)) {
+            return fail(QStringLiteral("The update folder names an unusable package."), true);
+        }
+        if (!ReleaseSignature::isSha256Hex(manifestSha256)
+            || manifestSha256.compare(expectedSha256.trimmed(), Qt::CaseInsensitive) != 0) {
+            // The manifest that drives Update.exe names a package other than the signed one.
+            qCWarning(seathubVelopack) << "the update folder's manifest names another package for"
+                                       << version;
+            return fail(QStringLiteral("The update folder does not carry the signed release."), true);
         }
 
         std::function<void(int)> callback = progress;
-        if (!vpkc_download_updates(m_manager, m_info, &onProgress, &callback)) {
-            *error = lastError();
-            release();
-            return false;
+        if (!vpkc_download_updates(m_manager, m_info, &onProgress, &callback))
+            return fail(lastError(), true);
+
+        // CR-01/CR-02: the bytes actually staged, not the manifest that described them. A package
+        // that does not hash to the signed digest is removed with its staging folder, so it can never
+        // be applied even if a later step tried.
+        const QString packagePath = QDir(packagesDir).filePath(fileName);
+        QString actualSha256;
+        if (!packageMatchesSignedDigest(packagePath, expectedSha256, &actualSha256)) {
+            qCWarning(seathubVelopack) << "the downloaded package did not match the signed digest for"
+                                       << version;
+            QFile::remove(packagePath);
+            return fail(QStringLiteral("The downloaded update did not match the signed release."),
+                        true);
         }
+        *resolvedVersion = carriedVersion;
+        *resolvedPackageSha256 = actualSha256;
         return true;
     }
 
@@ -259,9 +377,10 @@ namespace {
 class UnavailableApplier : public UpdateApplier
 {
 public:
-    bool download(const QString&, const std::function<void(int)>&, QString*, QString* resolvedPackageSha256,
-                  QString* error) override
+    bool download(const QString&, const QString&, const QString&, const std::function<void(int)>&,
+                  QString* resolvedVersion, QString* resolvedPackageSha256, QString* error) override
     {
+        if (resolvedVersion != nullptr) *resolvedVersion = QString();
         if (resolvedPackageSha256 != nullptr) *resolvedPackageSha256 = QString();
         *error = QStringLiteral("This build has no Velopack updater.");
         return false;

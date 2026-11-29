@@ -72,14 +72,21 @@ class UpdateApplier
 public:
     virtual ~UpdateApplier() = default;
 
-    // Blocking; runs on a worker thread. Resolves the newest release in `feedFolderUrl`, downloads it
-    // into the packages folder and reports progress 0..100 (from that same thread). `resolvedVersion`
-    // is the version the folder actually carries, and `resolvedPackageSha256` the SHA-256 Velopack
-    // reports for the package it staged (empty when it reports none): the caller refuses a folder
-    // that does not carry the release the row names, and a package the row's signed digest does not
-    // name. False with `error` set on any failure; nothing about the install changes.
-    virtual bool download(const QString& feedFolderUrl, const std::function<void(int)>& progress,
-                          QString* resolvedVersion, QString* resolvedPackageSha256, QString* error) = 0;
+    // Blocking; runs on a worker thread. Resolves the newest release in `feedFolderUrl`, downloads
+    // it into a fresh per-download staging folder and reports progress 0..100 (from that same
+    // thread). `expectedVersion` and `expectedSha256` are the values the authenticated feed row
+    // named (REL-06): the applier refuses a folder that carries another version or a manifest that
+    // names another package, and it hashes the actual staged file before returning, so only bytes
+    // that equal the signed digest are ever handed to `applyAfterExit`. Velopack's own check
+    // compares the bytes to its downloaded manifest, which a feed that was rewritten can change;
+    // this check compares them to the signed row. Full packages only: deltas are disabled and a
+    // cache hit is not trusted. `resolvedVersion` is the version the folder actually carries and
+    // `resolvedPackageSha256` the digest of the staged bytes. False with `error` set on any
+    // failure; nothing about the install changes and unverified bytes are removed.
+    virtual bool download(const QString& feedFolderUrl, const QString& expectedVersion,
+                          const QString& expectedSha256, const std::function<void(int)>& progress,
+                          QString* resolvedVersion, QString* resolvedPackageSha256,
+                          QString* error) = 0;
 
     // Hands the downloaded release to `Update.exe`, which waits for this process to exit, replaces the
     // app folder and relaunches SeatHub. True when the hand-off started: the caller must then exit
@@ -98,5 +105,15 @@ QUrl feedFolderOf(const QUrl& setupUrl);
 // manual download address passes (client.md § Website links). A hostile feed row never points the
 // updater anywhere else, and never at a local path.
 bool isTrustedFeedFolder(const QUrl& folder, const QString& controlPlaneHost);
+
+// The manifest's package file name must be a plain file name: no directory part, no `..`, no drive
+// or UNC prefix. The applier joins it to its own staging folder, so anything else is refused.
+bool isPlainPackageFileName(const QString& fileName);
+
+// The actual bytes of the staged package against the digest the signed row named (REL-06). This is
+// the check that does not depend on Velopack's manifest: `actualSha256` receives the hash of what is
+// on disk, or is empty when the file cannot be read.
+bool packageMatchesSignedDigest(const QString& path, const QString& expectedSha256,
+                                QString* actualSha256);
 
 } // namespace VelopackUpdater
