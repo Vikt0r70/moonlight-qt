@@ -24,7 +24,7 @@
  *      `seathub-ops/pins.yaml` records), so a re-fetch cannot silently move what "the boundary" is
  *      measured against. The commit object must be present; a shallow clone lacks it and the suite
  *      fails by name rather than skipping.
- *   2. Under `app/streaming/` the fork changes exactly the three documented files and nothing
+ *   2. Under `app/streaming/` the fork changes exactly the four documented files and nothing
  *      else, and under `app/backend/` it changes exactly one file, `nvpairingmanager.cpp`
  *      (ADR-0109, the binary-safe pairing key), by exact path and by exact lines: the helper
  *      include and the key-material block, each added line marked ADR-0109, and reversing them
@@ -69,11 +69,13 @@ namespace {
 /// `moonlight_qt.upstream_commit` and ADR-0041 restates.
 const char* kPinnedUpstreamCommit = "f786e94c7b2f943e24e65d7d74deb539b827fc84";
 
-/// The two exceptions, as whole repository-relative paths. ADR-0045 grants the overlay compositor;
-/// ADR-0046 grants one window-title string literal inside `session.cpp`.
+/// The engine exceptions, as whole repository-relative paths. ADR-0045 grants the overlay
+/// compositor; ADR-0046 grants one window-title string literal inside `session.cpp`; ADR-0169
+/// grants one include and one `KeyComboQuit` branch inside `keyboard.cpp`.
 const char* kSessionCpp = "app/streaming/session.cpp";
 const char* kOverlayManagerCpp = "app/streaming/video/overlaymanager.cpp";
 const char* kOverlayManagerH = "app/streaming/video/overlaymanager.h";
+const char* kKeyboardCpp = "app/streaming/input/keyboard.cpp";
 
 /// The one backend exception, as a whole repository-relative path (ADR-0109).
 const char* kPairingKeyCpp = "app/backend/nvpairingmanager.cpp";
@@ -219,12 +221,12 @@ public:
         return text;
     }
 
-    /// True only for a whole-path match. ADR-0045's compositor and ADR-0046's `session.cpp`, and
-    /// nothing that merely spells a similar name.
+    /// True only for a whole-path match. ADR-0045's compositor, ADR-0046/ADR-0104's `session.cpp`
+    /// and ADR-0169's `keyboard.cpp`, and nothing that merely spells a similar name.
     static bool isDocumentedException(const QString& path)
     {
         return path == QLatin1String(kSessionCpp) || path == QLatin1String(kOverlayManagerCpp)
-            || path == QLatin1String(kOverlayManagerH);
+            || path == QLatin1String(kOverlayManagerH) || path == QLatin1String(kKeyboardCpp);
     }
 
     /// True only for the whole path ADR-0109 grants under `app/backend/`.
@@ -562,6 +564,197 @@ QString pairingKeyProblemAfter(const std::function<QString(const QString& upstre
     return pairingKeyExceptionProblem(root, base);
 }
 
+// --- ADR-0169: the one input exception, graded by exact path, exact lines and placement --------
+
+/// The two granted lines, exactly as they appear (without the diff's leading `+`).
+const char* kQuitHookInclude = "#include \"seathub/quit_key_hook.h\" // SeatHub: ADR-0169";
+const char* kQuitHookBranch =
+    "        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169";
+const char* kQuitHookSessionInclude = "#include \"streaming/session.h\"";
+const char* kQuitHookCase = "    case KeyComboQuit:";
+
+/// Grades the added and removed lines of `keyboard.cpp` (empty means they are exactly the grant):
+/// two added lines, nothing removed, and each added line is one of the two exact grant lines. A
+/// line that merely carries the marker, a moved line or a renamed lookalike is not one of them.
+QString keyboardCppLinesProblem(const QStringList& added, const QStringList& removed)
+{
+    if (!removed.isEmpty()) {
+        return QStringLiteral("keyboard.cpp removes %1 line(s); the ADR-0169 grant removes none")
+            .arg(removed.size());
+    }
+    if (added.size() != 2) {
+        return QStringLiteral("keyboard.cpp adds %1 lines; the ADR-0169 grant is exactly 2 (the "
+                              "include and the KeyComboQuit branch)").arg(added.size());
+    }
+    int include = 0, branch = 0;
+    for (const QString& line : added) {
+        if (line == QLatin1String(kQuitHookInclude)) {
+            ++include;
+        } else if (line == QLatin1String(kQuitHookBranch)) {
+            ++branch;
+        } else {
+            return QStringLiteral("an added line is not the exact ADR-0169 include or KeyComboQuit "
+                                  "branch, even if it carries the marker: %1").arg(line.trimmed());
+        }
+    }
+    if (include != 1 || branch != 1) {
+        return QStringLiteral("the ADR-0169 grant is one include and one branch; the diff has %1 "
+                              "include line(s) and %2 branch line(s)").arg(include).arg(branch);
+    }
+    return QString();
+}
+
+/// True only when the include sits immediately after `streaming/session.h` (the header relies on
+/// it and includes no engine header itself) and the branch immediately after `case KeyComboQuit:`.
+bool keyboardCppPlacementIsExact(const QString& current)
+{
+    QString text = current;
+    text.remove(QLatin1Char('\r'));
+    QString previous;
+    bool includeAfterSession = false, branchAfterCase = false;
+    for (const QString& line : text.split(QLatin1Char('\n'))) {
+        if (previous == QLatin1String(kQuitHookSessionInclude)
+            && line == QLatin1String(kQuitHookInclude)) {
+            includeAfterSession = true;
+        }
+        if (previous == QLatin1String(kQuitHookCase) && line == QLatin1String(kQuitHookBranch)) {
+            branchAfterCase = true;
+        }
+        previous = line;
+    }
+    return includeAfterSession && branchAfterCase;
+}
+
+/// The file with the two granted lines removed, for the "reversing it restores the pinned original"
+/// check. `current` must already have its carriage returns removed.
+QString restoredKeyboardFile(const QString& current)
+{
+    QStringList out;
+    for (const QString& line : current.split(QLatin1Char('\n'))) {
+        if (line == QLatin1String(kQuitHookInclude) || line == QLatin1String(kQuitHookBranch)) {
+            continue;
+        }
+        out.append(line);
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
+/// The whole ADR-0169 grade for one repository (empty means the exception is exactly the grant):
+/// the base must be present, the file must show two zero-context hunks, the added and removed lines
+/// must be exactly the grant, both lines must sit at their granted sites, and deleting them must
+/// give back the pinned original.
+QString keyboardCppExceptionProblem(const QString& root, const QString& baseCommit)
+{
+    const BoundaryCheck check(root, baseCommit);
+    if (!check.baseCommitPresent()) {
+        return QString::fromLatin1(kMissingBaseMessage);
+    }
+    const QString path = QString::fromLatin1(kKeyboardCpp);
+    const QString diff = check.diffTextNoContext(path);
+    if (check.gitFailed()) {
+        return QStringLiteral("a git query against the pinned base failed");
+    }
+    if (diff.trimmed().isEmpty()) {
+        return QStringLiteral("keyboard.cpp shows no change against the pinned base; the ADR-0169 "
+                              "include and KeyComboQuit handoff are missing");
+    }
+    int hunks = 0;
+    for (const QString& line : diff.split(QLatin1Char('\n'))) {
+        if (line.startsWith(QLatin1String("@@"))) {
+            ++hunks;
+        }
+    }
+    if (hunks != 2) {
+        return QStringLiteral("keyboard.cpp has %1 hunk(s); the ADR-0169 grant is the include and "
+                              "the KeyComboQuit branch (2)").arg(hunks);
+    }
+    const QString lines = keyboardCppLinesProblem(BoundaryCheck::addedLines(diff),
+                                                  BoundaryCheck::removedLines(diff));
+    if (!lines.isEmpty()) {
+        return lines;
+    }
+    const QString original = check.baseContent(path);
+    if (check.gitFailed()) {
+        return QStringLiteral("a git query against the pinned base failed");
+    }
+    QString current = readAll(QDir(root).filePath(path));
+    if (!keyboardCppPlacementIsExact(current)) {
+        return QStringLiteral("the ADR-0169 include is not immediately after "
+                              "`#include \"streaming/session.h\"`, or the handoff is not "
+                              "immediately after `case KeyComboQuit:`");
+    }
+    current.remove(QLatin1Char('\r'));
+    if (restoredKeyboardFile(current) != original) {
+        return QStringLiteral("reversing the ADR-0169 grant does not restore the pinned original "
+                              "of keyboard.cpp");
+    }
+    return QString();
+}
+
+// A small stand-in for upstream's file: the granted sites plus lines the grant must not touch.
+// `keyboardExceptionEdit` applies exactly the grant to it.
+const char* kSyntheticKeyboard =
+    "#include \"streaming/session.h\"\n"
+    "\n"
+    "#include <Limelight.h>\n"
+    "#include <SDL.h>\n"
+    "\n"
+    "void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)\n"
+    "{\n"
+    "    switch (combo) {\n"
+    "    case KeyComboQuit:\n"
+    "        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,\n"
+    "                    \"Detected quit key combo\");\n"
+    "\n"
+    "        // Push a quit event to the main loop\n"
+    "        SDL_Event event;\n"
+    "        event.type = SDL_QUIT;\n"
+    "        event.quit.timestamp = SDL_GetTicks();\n"
+    "        SDL_PushEvent(&event);\n"
+    "        break;\n"
+    "\n"
+    "    case KeyComboUngrabInput:\n"
+    "        setCaptureActive(!isCaptureActive());\n"
+    "        break;\n"
+    "    }\n"
+    "}\n";
+
+QString keyboardExceptionEdit(QString text)
+{
+    text.replace(QStringLiteral("#include \"streaming/session.h\"\n"),
+                 QStringLiteral("#include \"streaming/session.h\"\n"
+                                "#include \"seathub/quit_key_hook.h\" // SeatHub: ADR-0169\n"));
+    text.replace(QStringLiteral("    case KeyComboQuit:\n"),
+                 QStringLiteral("    case KeyComboQuit:\n"
+                                "        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169\n"));
+    return text;
+}
+
+/// A throwaway repository whose first commit holds `kSyntheticKeyboard` at the exception path;
+/// `edit` then rewrites that file's working copy and the ADR-0169 grade is returned.
+QString keyboardProblemAfter(const std::function<QString(const QString& upstream)>& edit)
+{
+    QTemporaryDir scratch;
+    if (!scratch.isValid()) {
+        return QStringLiteral("probe: no scratch directory");
+    }
+    const QString root = scratch.path();
+    const QString file = QDir(root).filePath(QString::fromLatin1(kKeyboardCpp));
+    if (git(root, { QStringLiteral("init") }).exitCode != 0
+        || !writeFile(file, QByteArray(kSyntheticKeyboard), QIODevice::WriteOnly)
+        || !commitAll(root, QStringLiteral("upstream"))) {
+        return QStringLiteral("probe: could not build the repository");
+    }
+    const GitRun head = git(root, { QStringLiteral("rev-parse"), QStringLiteral("HEAD") });
+    const QString base = head.out.trimmed();
+    if (head.exitCode != 0 || base.size() != 40
+        || !writeFile(file, edit(QString::fromLatin1(kSyntheticKeyboard)).toUtf8(),
+                      QIODevice::WriteOnly)) {
+        return QStringLiteral("probe: could not edit the file");
+    }
+    return keyboardCppExceptionProblem(root, base);
+}
+
 const char* kDecoder = "app/streaming/video/d3d11va.cpp";
 
 /// What the grader reports for one throwaway repository, after `edit` has changed its working
@@ -662,7 +855,8 @@ private slots:
         // exception list is how a future amendment quietly widens the boundary without an ADR.
         QStringList expected { QString::fromLatin1(kSessionCpp),
                                QString::fromLatin1(kOverlayManagerCpp),
-                               QString::fromLatin1(kOverlayManagerH) };
+                               QString::fromLatin1(kOverlayManagerH),
+                               QString::fromLatin1(kKeyboardCpp) };
         expected.sort();
         QStringList actual = engine;
         actual.sort();
@@ -800,6 +994,106 @@ private slots:
                  "an extra `SeatHub: ADR-0104` line must be refused");
     }
 
+    // --- the input exception is the include and the quit-case branch, nothing else (ADR-0169) ---
+
+    void theKeyboardQuitHookExceptionIsTheIncludeAndTheQuitCaseBranch()
+    {
+        const QString problem = keyboardCppExceptionProblem(QStringLiteral(FORK_ROOT),
+                                                            QString::fromLatin1(kPinnedUpstreamCommit));
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+
+        // The whole-path rule: the granted path passes; a lookalike spelling of it does not.
+        QVERIFY(BoundaryCheck::isDocumentedException(QString::fromLatin1(kKeyboardCpp)));
+        const QStringList lookalikes {
+            QStringLiteral("app/streaming/input/keyboard.cpp.orig"),
+            QStringLiteral("app/streaming/input/keyboard2.cpp"),
+            QStringLiteral("app/streaming/input/Keyboard.cpp"),
+            QStringLiteral("app/streaming/input/sub/keyboard.cpp"),
+        };
+        for (const QString& lookalike : lookalikes) {
+            QVERIFY(!BoundaryCheck::isDocumentedException(lookalike));
+            QCOMPARE(BoundaryCheck::violations({ lookalike }), QStringList { lookalike });
+        }
+    }
+
+    void keyboardQuitHookExceptionRejectsAnythingElse()
+    {
+        // Control: exactly the grant, applied to the stand-in file, grades clean.
+        const QString clean = keyboardProblemAfter([](const QString& upstream) {
+            return keyboardExceptionEdit(upstream);
+        });
+        QVERIFY2(clean.isEmpty(), qPrintable(clean));
+
+        // An extra line in the permitted file, unmarked and marked.
+        QVERIFY(!keyboardProblemAfter([](const QString& upstream) {
+                     return keyboardExceptionEdit(upstream) + QStringLiteral("int stray = 0;\n");
+                 }).isEmpty());
+        QVERIFY(!keyboardProblemAfter([](const QString& upstream) {
+                     return keyboardExceptionEdit(upstream)
+                         + QStringLiteral("int stray = 0; // SeatHub: ADR-0169\n");
+                 }).isEmpty());
+
+        // The branch moved to a neighboring combo case: the same exact line, the wrong site.
+        QVERIFY(!keyboardProblemAfter([](const QString& upstream) {
+                     QString text = upstream;
+                     text.replace(QStringLiteral("#include \"streaming/session.h\"\n"),
+                                  QStringLiteral("#include \"streaming/session.h\"\n"
+                                                 "#include \"seathub/quit_key_hook.h\" // SeatHub: ADR-0169\n"));
+                     text.replace(QStringLiteral("    case KeyComboUngrabInput:\n"),
+                                  QStringLiteral("    case KeyComboUngrabInput:\n"
+                                                 "        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169\n"));
+                     return text;
+                 }).isEmpty());
+
+        // The include moved away from session.h: the header includes no engine header and relies
+        // on that include's declaration, so the placement is part of the grant.
+        QVERIFY(!keyboardProblemAfter([](const QString& upstream) {
+                     QString text = upstream;
+                     text.replace(QStringLiteral("#include <SDL.h>\n"),
+                                  QStringLiteral("#include <SDL.h>\n"
+                                                 "#include \"seathub/quit_key_hook.h\" // SeatHub: ADR-0169\n"));
+                     text.replace(QStringLiteral("    case KeyComboQuit:\n"),
+                                  QStringLiteral("    case KeyComboQuit:\n"
+                                                 "        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169\n"));
+                     return text;
+                 }).isEmpty());
+
+        // The hook altered (a window parameter, the shape ADR-0169 rejects) even at the right site.
+        QVERIFY(!keyboardProblemAfter([](const QString& upstream) {
+                     QString text = keyboardExceptionEdit(upstream);
+                     text.replace(QStringLiteral("QuitKeyHook::handle()"),
+                                  QStringLiteral("QuitKeyHook::handle(streamWindow)"));
+                     return text;
+                 }).isEmpty());
+
+        // An upstream line elsewhere in the permitted file changed.
+        QVERIFY(!keyboardProblemAfter([](const QString& upstream) {
+                     QString text = keyboardExceptionEdit(upstream);
+                     text.replace(QStringLiteral("setCaptureActive(!isCaptureActive());"),
+                                  QStringLiteral("setCaptureActive(true);"));
+                     return text;
+                 }).isEmpty());
+        // The upstream fallback removed instead of preserved.
+        QVERIFY(!keyboardProblemAfter([](const QString& upstream) {
+                     QString text = keyboardExceptionEdit(upstream);
+                     text.replace(QStringLiteral("        SDL_PushEvent(&event);\n"), QString());
+                     return text;
+                 }).isEmpty());
+
+        // An unrelated engine change is still refused alongside the exception.
+        const Probe probe = probeAfter([](const QString& root) {
+            return appendToDecoder(root)
+                && writeFile(QDir(root).filePath(QString::fromLatin1(kKeyboardCpp)),
+                             keyboardExceptionEdit(QString::fromLatin1(kSyntheticKeyboard)).toUtf8(),
+                             QIODevice::WriteOnly);
+        });
+        QVERIFY(probe.built);
+        QVERIFY(!probe.gitFailed);
+        QCOMPARE(BoundaryCheck::violations(probe.engine),
+                 QStringList { QString::fromLatin1(kDecoder) });
+        QCOMPARE(BoundaryCheck::violations(probe.backend), QStringList());
+    }
+
     // --- the other half of STREAM-06: every modified upstream file is enumerated ---------------
 
     void forkChangesEnumeratesEveryUpstreamFileTheForkModifies()
@@ -864,7 +1158,8 @@ private slots:
         // suite: the same measurement, on a repository that breaks the boundary.
         QStringList expected { QString::fromLatin1(kSessionCpp),
                                QString::fromLatin1(kOverlayManagerCpp),
-                               QString::fromLatin1(kOverlayManagerH) };
+                               QString::fromLatin1(kOverlayManagerH),
+                               QString::fromLatin1(kKeyboardCpp) };
         expected.sort();
         QStringList actual = probe.engine;
         actual.sort();
@@ -879,10 +1174,17 @@ private slots:
         QVERIFY(BoundaryCheck::violations({ QStringLiteral("app/streaming/audio/not_session.cpp") })
                     .size()
                 == 1);
+        QVERIFY(BoundaryCheck::violations({ QStringLiteral("app/streaming/input/keyboard.cpp.bak") })
+                    .size()
+                == 1);
+        QVERIFY(BoundaryCheck::violations({ QStringLiteral("app/streaming/input/quit_key_hook.cpp") })
+                    .size()
+                == 1);
         QVERIFY(BoundaryCheck::violations({ QStringLiteral("app/backend/nvhttp.cpp") }).size() == 1);
         QVERIFY(BoundaryCheck::violations({ QString::fromLatin1(kSessionCpp),
                                             QString::fromLatin1(kOverlayManagerCpp),
-                                            QString::fromLatin1(kOverlayManagerH) })
+                                            QString::fromLatin1(kOverlayManagerH),
+                                            QString::fromLatin1(kKeyboardCpp) })
                     .isEmpty());
     }
 

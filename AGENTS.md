@@ -19,11 +19,13 @@ If two sources disagree, stop and report it. Never average.
 - SeatHub code is new files under `app/seathub/` (C++) and `app/gui/` (QML views only). Wiring lives
   in `app/main.cpp`, `app/app.pro` and `app/qml.qrc`. `FORK-CHANGES.md` lists every file that differs
   from upstream.
-- No streaming-engine surface is allowed beyond the four exceptions in `FORK-CHANGES.md`:
+- No streaming-engine surface is allowed beyond the five exceptions in `FORK-CHANGES.md`:
   `app/streaming/video/overlaymanager.*`, the `session.cpp` window-title literal, the `session.cpp`
-  port-test server and relay, and `app/backend/nvpairingmanager.cpp`. Every line added to
-  `session.cpp` carries `SeatHub:` or `ADR-0046`. Every line added to `nvpairingmanager.cpp` carries
-  `ADR-0109`. A new exception needs an ADR in the workspace repo first.
+  port-test server and relay, `app/backend/nvpairingmanager.cpp`, and the `keyboard.cpp` quit-key
+  handoff. Every line added to `session.cpp` carries `SeatHub:` or `ADR-0046`. Every line added to
+  `nvpairingmanager.cpp` carries `ADR-0109`. `keyboard.cpp` differs by exactly the two `ADR-0169`
+  lines (one include, one `KeyComboQuit` branch) and nothing else in that file may differ. A new
+  exception needs an ADR in the workspace repo first.
 - The CI `diff-gate` job in `.github/workflows/seathub-build-win.yml` compares against upstream tag
   `v6.1.0` and fails any other change under `app/streaming/` or `app/backend/`. `tst_d28_boundary`
   pins the exact line sets. Never change an engine file to get a reading (ADR-0038, ADR-0044).

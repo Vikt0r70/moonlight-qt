@@ -9,7 +9,9 @@ Upstream files are edited only where this file says so — every entry below cor
 named exception in `.github/workflows/seathub-build-win.yml`'s CI diff gate, and the gate fails
 any build where a modified file under `app/streaming/` is not listed here.
 
-No decoder, renderer, audio, or input file is ever modified. The only allowed exceptions are:
+No decoder, renderer, or audio file is ever modified. The only input file that may differ is
+`app/streaming/input/keyboard.cpp`, and only by the two ADR-0169 lines described below; every other
+input file is upstream's. The allowed exceptions are:
 
 1. **Overlay compositor** (`app/streaming/video/overlaymanager.*`) — gains a bitmap input,
    per-value visibility control and a pluggable text rasteriser (ADR-0045 amendment 2026-09-26).
@@ -21,6 +23,10 @@ No decoder, renderer, audio, or input file is ever modified. The only allowed ex
 4. **`app/backend/nvpairingmanager.cpp`** — the one backend exception: the binary-safe pairing key
    (`ADR-0109`, owner-approved). One helper include and the key-material block; every added line
    marked `// SeatHub: ADR-0109`.
+5. **`app/streaming/input/keyboard.cpp`'s quit-shortcut handoff** — the engine hands
+   `Ctrl+Alt+Shift+Q` to SeatHub before its own `SDL_QUIT`, so the client can open the end dialog
+   over the running stream (`ADR-0169`, owner D-03). One include and one early handled branch; no
+   removed line, and every other line pinned to upstream.
 
 ## Modified files
 
@@ -30,6 +36,7 @@ Added by each plan (Plan 03-02 onward) in the same commit that makes the change.
 |------|----------|--------|------|
 | `app/streaming/session.cpp` | engine (ADR-0046 exception) | SDL stream window title literal changed from `" - Moonlight"` to `" - RentaPC"` in the non-Darwin `#else` branch. The title is passed into `SDL_CreateWindow()` itself, so a runtime `SDL_SetWindowTitle()` could only rename the window after it already existed as "&lt;PC&gt; - Moonlight" — it cannot prevent the initial flash of the brand, and Phase 3 requires Moonlight never be visible. Marker comment `// SeatHub: D-28 exception, see ADR-0046` sits on the changed line for future upstream merges. | 03-02 |
 | `app/streaming/session.cpp` | engine (ADR-0104 exception) | `CONN_TEST_SERVER` changed from `qt.conntest.moonlight-stream.org` to `conntest.rentapc.online`, so the port test that runs when a stage fails or the connection terminates goes to our own server. One `#include "seathub/port_test_relay.h"` and one `seathub::PortTestRelay::publish(portFlags, m_PortTestResults)` after each of the two `LiTestClientConnectivity` assignments (`clStageFailed`, `clConnectionTerminated`), so the SeatHub facade can tell a blocked port from a clean or inconclusive test. Every added line carries `// SeatHub: ADR-0104`; `session.h` is unchanged. `tests/tst_d28_boundary.cpp` pins the exact six added and two removed lines. | T062 |
+| `app/streaming/input/keyboard.cpp` | engine (ADR-0169 exception) | The `KeyComboQuit` case asks `seathub::QuitKeyHook::handle()` before its own `SDL_QUIT`: one `#include "seathub/quit_key_hook.h"` immediately after `streaming/session.h`, and one `if (seathub::QuitKeyHook::handle()) break;` immediately after `case KeyComboQuit:`, both marked `// SeatHub: ADR-0169`. True means SeatHub consumed the combo as a request to show the end dialog over the running stream (D-03); false keeps upstream's log line and `SDL_QUIT` exactly. No other line changes, and deleting the two lines restores the pinned `v6.1.0` file apart from line endings. `tests/tst_d28_boundary.cpp` pins the exact path, lines and placement, and the CI diff gate refuses anything else in the file. | 04-09 |
 | `app/backend/nvpairingmanager.cpp` | backend (ADR-0109 exception) | The 16-byte AES key was built as `QByteArray aesKey = QCryptographicHash::hash(saltedPin, hashAlgo).constData(); aesKey.truncate(16);`. That constructor reads the digest as a C string, so it stops at the first zero byte; about 6.1% of pairings got a short key and the rig answered "Incorrect PIN". The two statements are replaced by `QByteArray aesKey = seathub::derivePairingKey(saltedPin, hashAlgo);`, which keeps the digest as bytes and takes the first 16 by explicit length, plus the include of `seathub/pairing_key.h`. Three added lines, two removed, each added line marked `// SeatHub: ADR-0109`; reversing them restores the pinned original apart from newlines. The same call writes the `stage=key_material` pairing record (key length and whether the digest prefix held a zero byte, never a key, digest, salt or PIN) through the attempt scope `PairingKeyLogScope` that `app/seathub/pairing_seam.cpp` opens around each handshake. `tests/tst_pairing_key.cpp` pins the vector, `tests/tst_d28_boundary.cpp` pins the exact path and lines, and the CI diff gate refuses any other `app/backend/` path. | T090 |
 | `app/main.cpp` | bridge | ADR-0105: one `#include <QDateTime>` and, in each of the three disk-log handlers (SDL, Qt, FFmpeg), the line prefix gains a UTC ISO-8601 millisecond `Z` wall-clock stamp ahead of the existing elapsed-time stamp, so a disk log lines up with the evidence capsule and the server's logs. No other change; the single-instance code is untouched. | T063 |
 | `app/app.pro` | packaging | ADR-0105: `seathub/evidence_journal.cpp` added to `SOURCES` and `seathub/evidence_journal.h` to `HEADERS`. Additions only. | T063 |

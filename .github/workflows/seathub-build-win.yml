@@ -6,10 +6,12 @@ name: SeatHub build (Windows)
 # session.cpp's conntest server and port-test relay, ADR-0104).
 #
 # Exception pattern: `overlaymanager|session\.cpp` is the single source of truth for what may be
-# modified under app/streaming/. It is deliberately mirrored (not referenced) in three other
-# places — the verify commands of Plans 03-02, 03-05, and 03-06 — because those verify commands
-# run outside CI, in the executor's own shell, before a PR exists to run this workflow against.
-# Any future amendment to the exception set must update all four locations together.
+# modified under app/streaming/ outside the ADR-0169 input exception. It is deliberately mirrored
+# (not referenced) in three other places — the verify commands of Plans 03-02, 03-05, and 03-06 —
+# because those verify commands run outside CI, in the executor's own shell, before a PR exists to
+# run this workflow against. Any future amendment to that exception set must update all four
+# locations together. ADR-0169's `app/streaming/input/keyboard.cpp` is excluded by whole path and
+# checked line by line by its own step below, so it never widens that regex.
 
 on:
   pull_request:
@@ -49,15 +51,68 @@ jobs:
           fi
           echo "Changed app/streaming/ files:"
           echo "$CHANGED"
-          # The only two permitted exceptions (D-28's overlay compositor, ADR-0046's session.cpp
-          # title literal). This regex is the single source; see the header comment above.
-          DISALLOWED=$(echo "$CHANGED" | grep -Ev 'overlaymanager|session\.cpp' || true)
+          # The generic exceptions (D-28's overlay compositor, ADR-0046's session.cpp title
+          # literal). This regex is the single source; see the header comment above.
+          # ADR-0169's keyboard.cpp is excluded by whole path here and checked exactly by the next
+          # step: an unanchored name allowance is how the gate would be widened by accident.
+          DISALLOWED=$(echo "$CHANGED" | grep -vxF 'app/streaming/input/keyboard.cpp' | grep -Ev 'overlaymanager|session\.cpp' || true)
           if [ -n "$DISALLOWED" ]; then
             echo "::error::Disallowed engine file(s) modified outside the FORK-CHANGES.md exception list:"
             echo "$DISALLOWED"
             exit 1
           fi
           echo "Only exception-listed files changed under app/streaming/ — gate passes."
+
+      - name: Fail if keyboard.cpp differs from pinned upstream beyond the ADR-0169 quit hook
+        shell: bash
+        run: |
+          set -euo pipefail
+          # ADR-0169 grants exactly one include and one early handled branch in this one engine file,
+          # so the customer's Ctrl+Alt+Shift+Q can open the end dialog over the running stream.
+          # Path, added/removed line counts, exact content and placement are all pinned here: a copied
+          # marker, a moved hook or any other line in the same file fails. tests/tst_d28_boundary.cpp
+          # asserts the same line set independently.
+          FILE=app/streaming/input/keyboard.cpp
+          CHANGED=$(git diff --name-only v6.1.0..HEAD -- "$FILE")
+          if [ -z "$CHANGED" ]; then
+            echo "::error::$FILE is unmodified: the ADR-0169 quit hook is missing"
+            exit 1
+          fi
+          grep -qF "$FILE" FORK-CHANGES.md \
+            || { echo "::error::$FILE changed but has no FORK-CHANGES.md entry"; exit 1; }
+
+          # Line endings: the fork has no .gitattributes and this job's actions/checkout@v4.4.0 sets
+          # no autocrlf/eol, so a CR at end of line is not a repository rule. Ignore CR in the diff
+          # and strip it from the output, exactly as tests/tst_d28_boundary.cpp's diffTextNoContext
+          # does, so a granted file committed from a CRLF checkout cannot pass one check and fail
+          # the other.
+          EXPECTED_INCLUDE='+#include "seathub/quit_key_hook.h" // SeatHub: ADR-0169'
+          EXPECTED_BRANCH='+        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169'
+          DIFF=$(git diff --ignore-cr-at-eol -U0 v6.1.0..HEAD -- "$FILE" | tr -d '\r')
+          ADDED=$(echo "$DIFF" | grep -E '^\+' | grep -Ev '^\+\+\+' || true)
+          REMOVED=$(echo "$DIFF" | grep -E '^-' | grep -Ev '^---' || true)
+          HUNKS=$(echo "$DIFF" | grep -c '^@@' || true)
+          ADDED_COUNT=$(printf '%s\n' "$ADDED" | grep -c . || true)
+          REMOVED_COUNT=$(printf '%s\n' "$REMOVED" | grep -c . || true)
+          if [ "$HUNKS" != "2" ] || [ "$REMOVED_COUNT" != "0" ] || [ "$ADDED_COUNT" != "2" ]; then
+            echo "::error::keyboard.cpp must differ from v6.1.0 by exactly two added lines in two hunks and nothing else (ADR-0169); found $HUNKS hunk(s), $ADDED_COUNT added line(s), $REMOVED_COUNT removed line(s)."
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$ADDED" | grep -cF -x "$EXPECTED_INCLUDE" || true)" != "1" ] \
+             || [ "$(printf '%s\n' "$ADDED" | grep -cF -x "$EXPECTED_BRANCH" || true)" != "1" ]; then
+            echo "::error::keyboard.cpp's added lines are not exactly the ADR-0169 include and KeyComboQuit handoff; a marker copied onto another line does not pass:"
+            echo "$ADDED"
+            exit 1
+          fi
+
+          # Placement is part of the grant: the include sits immediately after session.h (the hook
+          # header includes no engine header and relies on it), and the handoff immediately after
+          # the case label. A CR from a Windows checkout is stripped before comparing.
+          awk '{ line=$0; sub(/\r$/, "", line) } prev=="#include \"streaming/session.h\"" && line=="#include \"seathub/quit_key_hook.h\" // SeatHub: ADR-0169" { ok=1 } { prev=line } END { exit !ok }' "$FILE" \
+            || { echo "::error::the ADR-0169 include must sit immediately after #include \"streaming/session.h\""; exit 1; }
+          awk '{ line=$0; sub(/\r$/, "", line) } prev=="    case KeyComboQuit:" && line=="        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169" { ok=1 } { prev=line } END { exit !ok }' "$FILE" \
+            || { echo "::error::the ADR-0169 handoff must sit immediately after the KeyComboQuit case label"; exit 1; }
+          echo "keyboard.cpp differs from v6.1.0 only by the ADR-0169 include and KeyComboQuit handoff."
 
       - name: Fail if a changed exception file has no FORK-CHANGES.md entry
         shell: bash
