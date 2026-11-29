@@ -28,10 +28,14 @@ namespace ReleaseSignature {
 // feed that publishes upper-case hex signs and verifies over the same bytes.
 QByteArray payload(const QString& version, const QString& url, const QString& sha256);
 
+// True when `digest`, once trimmed, is exactly 64 hexadecimal characters. A feed row's `sha256`
+// must satisfy this before it is honoured: a digest that is signed but not hex names no file.
+bool isSha256Hex(const QString& digest);
+
 // True only when `signatureBase64` is a 64-byte Ed25519 signature over payload(version, url,
 // sha256) made by the private key matching `publicKeyRaw32`, a raw 32-byte public key.
-// Any malformed input (not base64, wrong signature length, wrong key length) returns false; it
-// never throws and never crashes.
+// Any malformed input (not strict base64, wrong signature length, wrong key length, or a digest
+// that is not 64 hex characters) returns false; it never throws and never crashes.
 bool verify(const QString& version, const QString& url, const QString& sha256,
             const QString& signatureBase64, const QByteArray& publicKeyRaw32);
 

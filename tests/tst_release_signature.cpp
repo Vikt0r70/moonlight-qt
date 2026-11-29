@@ -105,6 +105,9 @@ private slots:
     void aChangedDigestFails();
     void aMalformedSignatureFailsWithoutCrashing();
     void aMalformedPublicKeyFailsWithoutCrashing();
+    void aSignatureThatIsNotStrictBase64Fails();
+    void aNonHexDigestIsRefused();
+    void isSha256HexIsExactlySixtyFourHexCharacters();
     void theRealReleaseKeyVerifiesItsOwnSignature();
 };
 
@@ -202,6 +205,52 @@ void TstReleaseSignature::aMalformedPublicKeyFailsWithoutCrashing()
     QVERIFY(!ReleaseSignature::verify(kVersion, kUrl, kSha, encoded, QByteArray()));
     QVERIFY(!ReleaseSignature::verify(kVersion, kUrl, kSha, encoded, good.left(31)));
     QVERIFY(!ReleaseSignature::verify(kVersion, kUrl, kSha, encoded, good + QByteArray(1, '\0')));
+}
+
+void TstReleaseSignature::aSignatureThatIsNotStrictBase64Fails()
+{
+    // Qt's default base64 decoder skips characters it does not recognise. A signature with junk
+    // inside would therefore decode to the real 64 bytes and pass - the panel's CR-05. The module
+    // must abort on any character that is not base64, not skip it.
+    const QByteArray signature =
+        signWithSeed(ReleaseSignature::payload(kVersion, kUrl, kSha), seedOf(kSeed1));
+    const QString encoded = QString::fromLatin1(signature.toBase64());
+    const QString withJunk = encoded.left(4) + QStringLiteral("!") + encoded.mid(4);
+
+    // This is what the default decoder does: skips the '!' and yields the signed bytes.
+    QCOMPARE(QByteArray::fromBase64(withJunk.toLatin1()), signature);
+    // The module must not.
+    QVERIFY(!ReleaseSignature::verify(kVersion, kUrl, kSha, withJunk, seedOf(kPublic1)));
+}
+
+void TstReleaseSignature::aNonHexDigestIsRefused()
+{
+    // A correctly signed payload over a digest that is not 64 hex characters still is not a
+    // release row: the digest is compared to the actual package bytes later, and a non-hex value
+    // can never equal one.
+    const QString nonHex = QString(64, QLatin1Char('z'));
+    const QByteArray signature =
+        signWithSeed(ReleaseSignature::payload(kVersion, kUrl, nonHex), seedOf(kSeed1));
+    QVERIFY(!ReleaseSignature::verify(kVersion, kUrl, nonHex,
+                                      QString::fromLatin1(signature.toBase64()), seedOf(kPublic1)));
+    QVERIFY(!ReleaseSignature::verify(kVersion, kUrl, QString(63, QLatin1Char('a')),
+                                      QString::fromLatin1(signature.toBase64()), seedOf(kPublic1)));
+    QVERIFY(!ReleaseSignature::verify(kVersion, kUrl, QString(65, QLatin1Char('a')),
+                                      QString::fromLatin1(signature.toBase64()), seedOf(kPublic1)));
+}
+
+void TstReleaseSignature::isSha256HexIsExactlySixtyFourHexCharacters()
+{
+    QVERIFY(ReleaseSignature::isSha256Hex(kSha));
+    QVERIFY(ReleaseSignature::isSha256Hex(QString::fromLatin1(kSha).toUpper()));
+    QVERIFY(!ReleaseSignature::isSha256Hex(QString()));
+    QVERIFY(!ReleaseSignature::isSha256Hex(QStringLiteral("ba7816bf")));
+    QVERIFY(!ReleaseSignature::isSha256Hex(QString(64, QLatin1Char('g'))));
+    QVERIFY(!ReleaseSignature::isSha256Hex(QString::fromLatin1(kSha).left(32) + QStringLiteral(" ")
+                                           + QString::fromLatin1(kSha).mid(32)));
+    // The parser trims the field before asking, and only then it is acceptable.
+    QVERIFY(ReleaseSignature::isSha256Hex(QStringLiteral(" ") + QString::fromLatin1(kSha)
+                                          + QStringLiteral(" ")));
 }
 
 void TstReleaseSignature::theRealReleaseKeyVerifiesItsOwnSignature()

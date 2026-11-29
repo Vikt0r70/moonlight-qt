@@ -12,6 +12,20 @@ constexpr int kPublicKeyBytes = 32;
 
 namespace ReleaseSignature {
 
+bool isSha256Hex(const QString& digest)
+{
+    const QString trimmed = digest.trimmed();
+    if (trimmed.size() != 64)
+        return false;
+    for (const QChar c : trimmed) {
+        const ushort u = c.unicode();
+        const bool hex = (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F');
+        if (!hex)
+            return false;
+    }
+    return true;
+}
+
 QByteArray payload(const QString& version, const QString& url, const QString& sha256)
 {
     // Domain separation plus the three fields the signature covers. The data cannot start with
@@ -30,9 +44,19 @@ bool verify(const QString& version, const QString& url, const QString& sha256,
 {
     if (publicKeyRaw32.size() != kPublicKeyBytes)
         return false;
+    // CR-05: a digest that is not exactly 64 hex characters can never equal a package's SHA-256,
+    // so a row naming one is refused even when the signature over it is genuine.
+    if (!isSha256Hex(sha256))
+        return false;
 
-    const QByteArray signature =
-        QByteArray::fromBase64(signatureBase64.trimmed().toLatin1());
+    // Qt's default decoder skips characters it does not recognise; a signature with junk inside
+    // would then decode to the real 64 bytes. Strict base64, or nothing.
+    const QByteArray encoded = signatureBase64.trimmed().toLatin1();
+    const auto decoded = QByteArray::fromBase64Encoding(encoded, QByteArray::Base64Encoding
+                                                                     | QByteArray::AbortOnBase64DecodingErrors);
+    if (!decoded)
+        return false;
+    const QByteArray signature = decoded.decoded;
     if (signature.size() != kSignatureBytes)
         return false;
 
