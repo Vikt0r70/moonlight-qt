@@ -117,7 +117,7 @@ UpdateFeedClient::UpdateFeedClient(QObject* parent)
     m_urlOpener = &QDesktopServices::openUrl;
     if (!m_retry.lastOffer.isEmpty()) {
         m_available = parseRelease(QJsonDocument(QJsonObject::fromVariantMap(m_retry.lastOffer)).toJson(),
-                                   m_installedVersion, m_pinnedSha256);
+                                   m_installedVersion, m_pinnedSha256, m_releasePublicKey);
         if (!m_available.isEmpty())
             m_state = QString::fromLatin1(m_retry.lastClass.isEmpty() ? kStateAvailable : kStateFailed);
     }
@@ -198,8 +198,10 @@ bool UpdateFeedClient::isSameVersion(const QString& left, const QString& right)
 }
 
 QVariantMap UpdateFeedClient::parseRelease(const QByteArray& json, const QString& installedVersion,
-                                           const QString& pinnedSha256)
+                                           const QString& pinnedSha256,
+                                           const QByteArray& publicKeyRaw32)
 {
+    Q_UNUSED(pinnedSha256) // REL-06: a pinned digest no longer substitutes for the row's signed one.
     const QJsonDocument document = QJsonDocument::fromJson(json);
     if (!document.isObject()) {
         // A 404 body ("Nothing published for this app yet") and a malformed body both mean
@@ -222,20 +224,27 @@ QVariantMap UpdateFeedClient::parseRelease(const QByteArray& json, const QString
         return {};
     }
 
-    // D-43: the checksum is the whole integrity story, since nothing is code-signed. The frozen
-    // `Release` schema (ADR-0026, `openapi.yaml` §Release) has no digest field - its only
-    // integrity field is `signature`, which is a detached signature and stays null - so the
-    // applicable digest is read from the feed when a `sha256` field is ever added, and
-    // otherwise from the pin carried in from `seathub-ops/pins.yaml` at release prep.
-    QString sha256 = release.value(QStringLiteral("sha256")).toString().trimmed();
-    if (sha256.isEmpty()) {
-        sha256 = pinnedSha256.trimmed();
+    // REL-06 (D-43, now carried by the signature): the row is acted on only when the feed's
+    // signature verifies over exactly this version, URL and `sha256`. An unsigned row, a row signed
+    // by another key, and a row changed after signing are all refused here, before any download.
+    // The digest names the full package Velopack applies (D-04), not the Setup.exe.
+    const QString sha256 = release.value(QStringLiteral("sha256")).toString().trimmed();
+    const QString signature = release.value(QStringLiteral("signature")).toString();
+    if (sha256.isEmpty()
+        || !ReleaseSignature::verify(version, url, sha256, signature, publicKeyRaw32)) {
+        // One warning, naming only the version: no key bytes and no signature bytes in a log.
+        qCWarning(seathubUpdates) << "refused release row" << version
+                                  << ": its signature or digest does not verify";
+        return {};
     }
 
     QVariantMap offer;
     offer.insert(QStringLiteral("version"), version);
     offer.insert(QStringLiteral("url"), url);
     offer.insert(QStringLiteral("sha256"), sha256);
+    // The signature travels with the offer: the retry path re-reads a cached offer through this
+    // same function, and a cached row without its signature would be refused after a restart.
+    offer.insert(QStringLiteral("signature"), signature);
     offer.insert(QStringLiteral("notes"), release.value(QStringLiteral("notes")).toString());
     QList<quint64> parts;
     if (!numericParts(version, parts) || !numericParts(installedVersion, parts)) return {};
@@ -343,7 +352,7 @@ void UpdateFeedClient::setRetryStatePath(const QString& path)
     m_retryStatePath = path; m_retry = UpdateRetryState::load(path); m_outcomeChecked = false;
     m_offerFresh = false;
     m_available = parseRelease(QJsonDocument(QJsonObject::fromVariantMap(m_retry.lastOffer)).toJson(),
-                               m_installedVersion, m_pinnedSha256);
+                               m_installedVersion, m_pinnedSha256, m_releasePublicKey);
     emit availableUpdateChanged(); emit retryChanged();
     setState(m_available.isEmpty() ? kStateIdle : m_retry.lastClass.isEmpty() ? kStateAvailable : kStateFailed);
 }
@@ -477,7 +486,7 @@ bool UpdateFeedClient::checkForUpdates()
             finishWithError(pressed ? QString::fromLatin1(kUnreachable) : reply->errorString(), QString());
             if (!m_retry.lastOffer.isEmpty()) {
                 const auto cached = parseRelease(QJsonDocument(QJsonObject::fromVariantMap(m_retry.lastOffer)).toJson(),
-                                                  m_installedVersion, m_pinnedSha256);
+                                                  m_installedVersion, m_pinnedSha256, m_releasePublicKey);
                 // ADR-0077 item 3: a cached offer keeps the window up, but it never launches an installer
                 // and never feeds Download or Try again.
                 if (!cached.isEmpty()) adoptOffer(cached);
@@ -489,7 +498,7 @@ bool UpdateFeedClient::checkForUpdates()
             return;
         }
 
-        const QVariantMap offer = parseRelease(body, m_installedVersion, expected);
+        const QVariantMap offer = parseRelease(body, m_installedVersion, expected, m_releasePublicKey);
         if (offer.isEmpty()) {
             clearOffer();
             setState(QString::fromLatin1(kStateIdle));

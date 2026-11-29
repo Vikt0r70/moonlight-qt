@@ -6,6 +6,7 @@
 #include <QUrl>
 #include "update_retry_state.h"
 #include "install_journal.h"
+#include "release_signature.h"
 #include "velopack_updater.h"
 
 #include <functional>
@@ -44,7 +45,7 @@ class UpdateFeedClient : public QObject
     /// `ready` is transient: a downloaded release moves on to `installing` by itself. `installing`
     /// is set only when the hand-off to Velopack's updater is actually attempted.
     Q_PROPERTY(QString state READ state NOTIFY stateChanged)
-    /// version, url, sha256, notes, mandatory. Empty when there is nothing to offer.
+    /// version, url, sha256, signature, notes, mandatory. Empty when there is nothing to offer.
     Q_PROPERTY(QVariantMap availableUpdate READ availableUpdate NOTIFY availableUpdateChanged)
     Q_PROPERTY(int progress READ progress NOTIFY progressChanged)
     Q_PROPERTY(QVariantMap failure READ failure NOTIFY failureChanged)
@@ -81,9 +82,14 @@ public:
     static bool isSameVersion(const QString& left, const QString& right);
 
     /// Parses a feed response into an offer, or an empty map when there is nothing to do.
-    /// A 404 body ("nothing published yet") and a same-version row both land here as empty.
+    /// A 404 body ("nothing published yet"), a same-version row and a row whose `signature` does
+    /// not verify over its version, URL and `sha256` all land here as empty (REL-06). The key is a
+    /// parameter so tests can verify rows signed with the suite's own key; the application uses
+    /// the compiled one.
     static QVariantMap parseRelease(const QByteArray& json, const QString& installedVersion,
-                                    const QString& pinnedSha256);
+                                    const QString& pinnedSha256,
+                                    const QByteArray& publicKeyRaw32 =
+                                        ReleaseSignature::releasePublicKey());
     /// D-43: the whole integrity check. Returns false when either side is empty.
     static bool verifyFileChecksum(const QString& path, const QString& expectedSha256);
     static QString fileSha256(const QString& path);
@@ -138,7 +144,12 @@ public:
     void setExitHandler(ExitHandler handler) { m_exit = std::move(handler); }
 
     void setInstalledVersion(const QString& version);
+    /// Retained for callers built before REL-06. A pinned digest no longer substitutes for the
+    /// row's signed one: `parseRelease` refuses a row with no `sha256` whatever the pin says.
     void setPinnedSha256(const QString& sha256) { m_pinnedSha256 = sha256; }
+    /// The release public key rows are verified with. The application keeps the compiled key; a
+    /// test suite, which cannot hold the release private key, replaces it with its own.
+    void setReleasePublicKeyForTesting(const QByteArray& publicKeyRaw32) { m_releasePublicKey = publicKeyRaw32; }
     void setBaseUrl(const QString& baseUrl) { m_baseUrl = baseUrl; }
     QString baseUrl() const { return m_baseUrl; }
 
@@ -198,6 +209,9 @@ private:
     QString m_installedVersion;
     QString m_pinnedSha256;
     QString m_expectedSha256;
+    // REL-06: the public key a feed row's signature is verified with (compiled in; replaced only
+    // by the test suite).
+    QByteArray m_releasePublicKey = ReleaseSignature::releasePublicKey();
     QString m_state;
 
     bool m_streaming = false;

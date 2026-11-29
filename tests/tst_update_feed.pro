@@ -19,24 +19,30 @@ TARGET = tst_update_feed
 DESTDIR = $$OUT_PWD
 
 INCLUDEPATH += $$PWD/.. $$PWD/../app
+win32: INCLUDEPATH += $$PWD/../libs/windows/include/x64
 
 DEFINES += FORK_ROOT=\\\"$$PWD/..\\\"
 
 # Velopack (ADR-0086): the suite compiles the updater seam WITHOUT SEATHUB_VELOPACK, so the real
 # Velopack C library is neither included nor linked; every test drives a fake UpdateApplier.
 # advapi32: RegDeleteTreeW, the uninstall hook's HKCU key removal.
-win32: LIBS += -ladvapi32
+# libcrypto: Ed25519 signing for REL-06's signed release rows (app/app.pro links it too).
+win32: LIBS += -ladvapi32 -llibcrypto
+win32: LIBS += -L$$PWD/../libs/windows/lib/x64
 
 SOURCES += tst_update_feed.cpp \
     ../app/seathub/update_feed_client.cpp \
     ../app/seathub/velopack_updater.cpp \
     ../app/seathub/update_retry_state.cpp \
     ../app/seathub/install_journal.cpp \
-    ../app/seathub/error_map.cpp
+    ../app/seathub/error_map.cpp \
+    ../app/seathub/release_signature.cpp
 
 HEADERS += ../app/seathub/update_feed_client.h \
     ../app/seathub/velopack_updater.h \
     ../app/seathub/update_retry_state.h \
     ../app/seathub/install_journal.h \
     ../app/seathub/error_map.h \
+    ../app/seathub/release_signature.h \
+    ../app/seathub/release_public_key.h \
     ../app/seathub/seathub_version.h
