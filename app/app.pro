@@ -229,6 +229,7 @@ SOURCES += \
     seathub/settings_bridge.cpp \
     seathub/update_feed_client.cpp \
     seathub/velopack_updater.cpp \
+    seathub/release_signature.cpp \
     seathub/error_map.cpp \
     seathub/agent_config.cpp \
     seathub/hud_overlay.cpp \
@@ -310,6 +311,8 @@ HEADERS += \
     seathub/settings_bridge.h \
     seathub/update_feed_client.h \
     seathub/velopack_updater.h \
+    seathub/release_signature.h \
+    seathub/release_public_key.h \
     seathub/seathub_version.h \
     seathub/error_map.h \
     seathub/agent_config.h \
