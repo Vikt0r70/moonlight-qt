@@ -152,6 +152,30 @@ bool packageMatchesSignedDigest(const QString& path, const QString& expectedSha2
     return actual.compare(expected, Qt::CaseInsensitive) == 0;
 }
 
+void sweepStaleStagingFolders(const QString& tempRoot)
+{
+    const QString root = tempRoot.isEmpty()
+        ? QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+        : tempRoot;
+    const QDir dir(root);
+    if (!dir.exists())
+        return;
+    const QStringList stale = dir.entryList({QStringLiteral("rentapc-update-*")},
+                                            QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString& name : stale) {
+        if (!removeFolder(dir.filePath(name))) {
+            qCWarning(seathubVelopack) << "a stale update staging folder could not be removed";
+        }
+    }
+}
+
+bool removeStagingFolder(const QString& path)
+{
+    if (path.trimmed().isEmpty())
+        return true;
+    return removeFolder(path);
+}
+
 // ---------------------------------------------------------------------------------- startup and apply
 
 #ifdef SEATHUB_VELOPACK
@@ -184,7 +208,13 @@ void onProgress(void* userData, size_t percent)
 class VelopackApplier : public UpdateApplier
 {
 public:
-    explicit VelopackApplier(const QString& controlPlaneHost) : m_host(controlPlaneHost) {}
+    explicit VelopackApplier(const QString& controlPlaneHost) : m_host(controlPlaneHost)
+    {
+        // WR-01 (delta review): a previous session may have left a full package in %TEMP% after a
+        // successful update, a crash or a failed hand-off. Startup is the one moment no staging
+        // folder of ours can still be in use, so its stale siblings are swept here.
+        sweepStaleStagingFolders();
+    }
     ~VelopackApplier() override { release(); }
 
     bool download(const QString& feedFolderUrl, const QString& expectedVersion,
@@ -224,17 +254,21 @@ public:
             QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
                 .filePath(QStringLiteral("rentapc-update-%1")
                               .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        m_stagingDir = stagingDir;
         const QString packagesDir = QDir(stagingDir).filePath(QStringLiteral("packages"));
         const QString stagedUpdate = QDir(stagingDir).filePath(QStringLiteral("Update.exe"));
         if (!QDir().mkpath(packagesDir) || !QFile::copy(realUpdate, stagedUpdate)) {
-            QDir(stagingDir).removeRecursively();
+            removeStagingFolder(m_stagingDir);
+            m_stagingDir.clear();
             *error = QStringLiteral("The update could not be staged.");
             return false;
         }
         const auto fail = [&](const QString& message, bool cleanup) {
             release();
-            if (cleanup)
-                QDir(stagingDir).removeRecursively();
+            if (cleanup) {
+                removeStagingFolder(m_stagingDir);
+                m_stagingDir.clear();
+            }
             *error = message;
             return false;
         };
@@ -252,8 +286,11 @@ public:
         locator.CurrentBinaryDir = const_cast<char*>(currentBytes.constData());
         locator.IsPortable = false;
 
-        // Full packages only: a negative maximum disables deltas, so a delta chain reconstructed
-        // from unverified cache output is never accepted (Velopack 1.2.161 manager.rs:405-560).
+        // Deltas cannot be selected on this path, but not because of this field: the staging
+        // packages folder is empty, so Velopack finds no base package and always produces a full
+        // update. At the pin (1.2.161) `manager.rs:220-221` only normalises 0 to the default and
+        // never reads the value. `-1` is kept as the documented intent and as a belt-and-braces
+        // setting documented by the header ("set to a negative number to disable deltas").
         vpkc_update_options_t options = {};
         options.AllowVersionDowngrade = false;
         options.ExplicitChannel = nullptr;
@@ -333,6 +370,11 @@ public:
         if (!vpkc_wait_exit_then_apply_updates(m_manager, m_info->TargetFullRelease, false, true,
                                                nullptr, 0)) {
             *error = lastError();
+            // WR-01 (delta review): the hand-off did not start, so the full package in %TEMP% is
+            // dead weight. Remove it now; a successful hand-off keeps it, because Update.exe reads
+            // it after this process exits.
+            removeStagingFolder(m_stagingDir);
+            m_stagingDir.clear();
             return false;
         }
         return true;
@@ -352,6 +394,10 @@ private:
     }
 
     QString m_host;
+    // WR-01 (delta review): the staging folder of the download this applier is carrying. Cleared
+    // when the folder is removed (failed download or failed hand-off); a successful hand-off keeps
+    // both, because Update.exe reads the package after this process exits.
+    QString m_stagingDir;
     vpkc_update_manager_t* m_manager = nullptr;
     vpkc_update_info_t* m_info = nullptr;
 };

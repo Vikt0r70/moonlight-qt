@@ -350,6 +350,8 @@ private slots:
     void aRefusedFeedRowDoesNotSpendTheRetryBudget();
     void stagedPackageMatchesOnlyTheSignedBytes();
     void onlyAPlainPackageFileNameIsAccepted();
+    void aStaleStagingFolderIsSweptAndOtherFoldersSurvive();
+    void removingAStagingFolderLeavesNothing();
     void updatesAreBlockedDuringAStream();
     void forcedUpdateModalBlocksInteraction();
     void forcedUpdateModalIsNotShownDuringAStream();
@@ -760,6 +762,47 @@ void TstUpdateFeed::onlyAPlainPackageFileNameIsAccepted()
     QVERIFY(!VelopackUpdater::isPlainPackageFileName(QStringLiteral("sub/RentaPC-0.2.0-full.nupkg")));
     QVERIFY(!VelopackUpdater::isPlainPackageFileName(QStringLiteral("C:\\RentaPC-0.2.0-full.nupkg")));
     QVERIFY(!VelopackUpdater::isPlainPackageFileName(QStringLiteral("RentaPC-0.2.0-full.exe")));
+}
+
+void TstUpdateFeed::aStaleStagingFolderIsSweptAndOtherFoldersSurvive()
+{
+    // WR-01 (delta review): a successful update, a crash or a failed hand-off leaves a full
+    // nupkg in %TEMP%/rentapc-update-<uuid> that nothing removed. The next startup sweeps those
+    // siblings; folders that are not ours are untouched.
+    QTemporaryDir root; QVERIFY(root.isValid());
+    const QString stale = root.filePath(QStringLiteral("rentapc-update-11111111-1111-4111-8111-111111111111"));
+    QVERIFY(QDir().mkpath(stale + QStringLiteral("/packages")));
+    QFile payload(stale + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    const QString survivor = root.filePath(QStringLiteral("rentapc-updates"));
+    const QString unrelated = root.filePath(QStringLiteral("some-other-tool"));
+    QVERIFY(QDir().mkpath(survivor));
+    QVERIFY(QDir().mkpath(unrelated));
+
+    VelopackUpdater::sweepStaleStagingFolders(root.path());
+
+    QVERIFY(!QFileInfo::exists(stale));
+    QVERIFY(QFileInfo::exists(survivor));
+    QVERIFY(QFileInfo::exists(unrelated));
+}
+
+void TstUpdateFeed::removingAStagingFolderLeavesNothing()
+{
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString staging = dir.filePath(QStringLiteral("rentapc-update-22222222-2222-4222-8222-222222222222"));
+    QVERIFY(QDir().mkpath(staging + QStringLiteral("/packages")));
+    QFile payload(staging + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+
+    QVERIFY(VelopackUpdater::removeStagingFolder(staging));
+    QVERIFY(!QFileInfo::exists(staging));
+    // Absent and empty paths are nothing left to remove, not a failure.
+    QVERIFY(VelopackUpdater::removeStagingFolder(staging));
+    QVERIFY(VelopackUpdater::removeStagingFolder(QString()));
 }
 
 void TstUpdateFeed::updatesAreBlockedDuringAStream()

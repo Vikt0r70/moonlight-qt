@@ -10,11 +10,13 @@
 // SeatHub's Velopack seam (ADR-0086, I-SEATHUB; update source `url-folder`, Velopack and vpk 1.2.161
 // as docs/evidence/m001/velopack-proof.md recorded them).
 //
-// Velopack owns exactly two things here: downloading a release into the install's packages folder
-// and handing it to `Update.exe`, which swaps the app folder after this process exits and relaunches
-// SeatHub (a failed swap relaunches the old version). Everything else about an update stays in
-// `UpdateFeedClient` (ADR-0077): the floor, the mandatory window, newer-is-current and the bounded
-// retry (V34). Velopack has no minimum-version concept and is never asked about one.
+// Velopack owns exactly two things here: downloading a release into a per-download staging folder
+// outside the installation, and handing the verified package to `Update.exe`, which swaps the app
+// folder after this process exits and relaunches SeatHub (a failed swap relaunches the old version).
+// The applier hashes the staged bytes against the signed row's digest before the manager can be
+// handed over. Everything else about an update stays in `UpdateFeedClient` (ADR-0077): the floor,
+// the mandatory window, newer-is-current and the bounded retry (V34). Velopack has no
+// minimum-version concept and is never asked about one.
 //
 // The Velopack C library (`Velopack.h`) is only compiled in when SEATHUB_VELOPACK is defined (the
 // app build). The unit suites build without it and replace `UpdateApplier` with a fake, so no suite
@@ -115,5 +117,15 @@ bool isPlainPackageFileName(const QString& fileName);
 // on disk, or is empty when the file cannot be read.
 bool packageMatchesSignedDigest(const QString& path, const QString& expectedSha256,
                                 QString* actualSha256);
+
+// WR-01 (delta review): every download stages a full package plus a copy of Update.exe under
+// `%TEMP%/rentapc-update-<uuid>`. Nothing removes a successful one (Update.exe still needs it while
+// this process exits), and a crash or a failed hand-off leaves one too. The applier sweeps its
+// stale siblings once, at startup, and removes its own staging folder when a hand-off fails.
+// `tempRoot` defaults to the platform temp folder; it is a parameter so a suite can use its own.
+void sweepStaleStagingFolders(const QString& tempRoot = QString());
+// Removes one staging folder and everything in it. An empty path or an absent folder is nothing to
+// remove and reports success.
+bool removeStagingFolder(const QString& path);
 
 } // namespace VelopackUpdater

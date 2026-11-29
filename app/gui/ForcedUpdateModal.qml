@@ -245,8 +245,9 @@ Item {
                         updates.tryAgain()
                     }
                     else if (updates.state === "available") {
-                        // The client downloads the release the authenticated feed row names and
-                        // re-checks the package's digest before anything is staged or applied
+                        // The client downloads the release the authenticated feed row names; the
+                        // applier stages it outside the installation and hashes the downloaded
+                        // package against the signed digest before handing it to the updater
                         // (REL-06). A finished download goes on to Velopack's updater by itself.
                         updates.downloadUpdate()
                     }

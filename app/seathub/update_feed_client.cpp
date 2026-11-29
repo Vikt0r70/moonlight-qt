@@ -357,7 +357,6 @@ void UpdateFeedClient::adoptOffer(const QVariantMap& offer)
         m_staged = false;
         emit readyToInstallChanged();
     }
-    m_expectedSha256 = offer.value("sha256").toString();
     m_retry.reset(offer.value("version").toString(), m_installedVersion);
     if (changed) m_outcomeChecked = true;
     m_retry.lastOffer = offer; persistRetry();
