@@ -584,6 +584,11 @@ public:
     /// sign-in. Nothing here reads it, returns it, or logs it.
     Q_INVOKABLE void beginSession(const QString& sessionId);
 
+    /// True once `beginSession()` has attached a real control-plane session. Public because
+    /// `main.qml`'s close guard calls it (CUST-22 / ADR-0176 R4 F2): QML cannot call a private
+    /// invokable, and `QMetaObject::invokeMethod` in C++ tests cannot catch that.
+    Q_INVOKABLE bool inControlPlaneSession() const;
+
     /// Reads the host agent's config file the customer picked (the file the Node Agent writes,
     /// `%ProgramData%\SeatHub\node-agent.json`) and reports what may be shown: the file's absolute
     /// path and the agent token in masked form.
@@ -995,8 +1000,6 @@ private:
     /// The sentence a failed sign-in call shows: the copy deck's offline sentence when the request
     /// never reached the control plane, otherwise the server's own words, verbatim.
     static QString signInFailureText(const ControlPlaneResult& result, QString* reference);
-    /// True once `beginSession()` has attached a real control-plane session.
-    Q_INVOKABLE bool inControlPlaneSession() const;
     /// Play with no access token: there is nothing to allocate a session with, so the engine
     /// lifecycle is asked to run and - with no host attached to stream from - fails closed.
     void beginLocalAttempt();

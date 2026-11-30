@@ -40,7 +40,9 @@
 #include <QBuffer>
 #include <openssl/evp.h>
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
+#include <QSet>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -5384,6 +5386,63 @@ private slots:
                                           Q_RETURN_ARG(bool, inSession)));
         QVERIFY(inSession);
         QVERIFY(!client.session()->property("active").toBool());
+    }
+
+    void everyMethodQmlCallsOnSeatHubIsPubliclyInvokable()
+    {
+        // 0.1.41 defect (probe run 46466382532): `inControlPlaneSession()` was Q_INVOKABLE in
+        // SeatHubClient's private section. QML cannot call a private invokable, so `main.qml`'s
+        // onClosing threw "Property 'inControlPlaneSession' ... is not a function" and the close
+        // guard never ran. The close-guard test above uses QMetaObject::invokeMethod, which reaches
+        // private methods, so no C++ test could see it: this one reads the QML call sites instead.
+        QDir dir(QCoreApplication::applicationDirPath());
+        QString guiDir;
+        for (int depth = 0; depth < 8; ++depth) {
+            if (QFile::exists(dir.filePath(QStringLiteral("app/gui/main.qml")))) {
+                guiDir = dir.filePath(QStringLiteral("app/gui"));
+                break;
+            }
+            if (!dir.cdUp()) {
+                break;
+            }
+        }
+        QVERIFY2(!guiDir.isEmpty(), "app/gui/main.qml not found above the test binary");
+
+        QSet<QString> called;
+        QDirIterator it(guiDir, QStringList() << QStringLiteral("*.qml"), QDir::Files,
+                        QDirIterator::Subdirectories);
+        const QRegularExpression call(QStringLiteral("\\bseatHub\\.([A-Za-z_]\\w*)\\s*\\("));
+        while (it.hasNext()) {
+            const QString path = it.next();
+            QFile file(path);
+            if (!file.open(QIODevice::ReadOnly)) {
+                continue;
+            }
+            const QString text = QString::fromUtf8(file.readAll());
+            for (auto match = call.globalMatch(text); match.hasNext();) {
+                called.insert(match.next().captured(1));
+            }
+        }
+
+        // Guard against a silently empty scan: main.qml has called this since CUST-22.
+        QVERIFY2(called.contains(QStringLiteral("inControlPlaneSession")),
+                 "the QML scan found no seatHub.inControlPlaneSession() call");
+
+        QSet<QString> publicMethods;
+        const QMetaObject* meta = &SeatHubClient::staticMetaObject;
+        for (int i = 0; i < meta->methodCount(); ++i) {
+            const QMetaMethod method = meta->method(i);
+            if (method.access() == QMetaMethod::Public
+                && method.methodType() != QMetaMethod::Signal) {
+                publicMethods.insert(QString::fromLatin1(method.name()));
+            }
+        }
+
+        for (const QString& name : called) {
+            QVERIFY2(publicMethods.contains(name),
+                     qPrintable(QStringLiteral("QML calls seatHub.%1() but SeatHubClient has no "
+                                               "public invokable method of that name").arg(name)));
+        }
     }
 
     void aRefusedOpenLeavesNoQuestionPending()
