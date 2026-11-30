@@ -80,6 +80,20 @@ void MoonlightEngineSession::setTextRasterizer(Overlay::OverlayManager::TextRast
 {
 }
 
+// CUST-22 / ADR-0176: `SeatHubClient::requestEndChoice()` calls these two adapter-owned functions;
+// this suite links the facade but not the adapter, so they need link-only definitions here. Both
+// answer the fail-closed way the non-Windows adapter does: no question opens, nothing to dismiss.
+namespace seathub {
+bool showEndChoiceOnQtOwner(QWindow*, const std::function<void(bool)>&)
+{
+    return false;
+}
+
+void dismissEndChoice()
+{
+}
+} // namespace seathub
+
 PairingHandshakeResult runUpstreamPairingHandshake(const PairingTarget&)
 {
     PairingHandshakeResult result;

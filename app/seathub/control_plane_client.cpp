@@ -270,12 +270,19 @@ bool SessionInfo::parse(const QJsonObject& body, SessionInfo* out)
     info.connectDeadlineAt = body.value(QStringLiteral("connect_deadline_at")).toString();
     info.saveDeadlineAt = body.value(QStringLiteral("save_deadline_at")).toString();
     info.billingStartedAt = body.value(QStringLiteral("billing_started_at")).toString();
+    // CUST-21/T4: the assignment fact - stamped when a rig is attached, null while hostless.
+    info.startedAt = body.value(QStringLiteral("started_at")).toString();
     info.endReason = body.value(QStringLiteral("end_reason")).toString();
     // 06.1's ADR item 9/4: absent, present-and-null and present-and-empty all read the same
     // "not set" way `toString()` already gives every optional field on this struct.
     info.graceDeadlineAt = body.value(QStringLiteral("grace_deadline_at")).toString();
     info.endBlame = body.value(QStringLiteral("end_blame")).toString();
     info.endReference = body.value(QStringLiteral("end_reference")).toString();
+    // CUST-21/ADR-0171: `queue_place` is optional and null outside a live hostless wait. Only a
+    // JSON number of at least 1 is a place; an absent key, null, a string or 0/negative all leave
+    // `queuePlace` at 0, which the view never draws.
+    const QJsonValue queuePlace = body.value(QStringLiteral("queue_place"));
+    info.queuePlace = queuePlace.isDouble() && queuePlace.toInt() > 0 ? queuePlace.toInt() : 0;
 
     *out = info;
     return true;
@@ -519,6 +526,99 @@ bool UsageInfo::parse(const QJsonObject& body, UsageInfo* out)
     return true;
 }
 
+namespace {
+
+// A `LocalizedText`: both strings required when the key is present, and empty strings allowed -
+// authored-empty is content, not absence. Anything else (a lone field, a wrong type, null) is a
+// broken frozen shape, never something to draw.
+bool parsePublicTextPair(const QJsonValue& value, PublicTextPair* out)
+{
+    if (!value.isObject()) {
+        return false;
+    }
+    const QJsonObject object = value.toObject();
+    const QJsonValue en = object.value(QStringLiteral("en"));
+    const QJsonValue ar = object.value(QStringLiteral("ar"));
+    if (!en.isString() || !ar.isString()) {
+        return false;
+    }
+    out->present = true;
+    out->en = en.toString();
+    out->ar = ar.toString();
+    return true;
+}
+
+// `client.support_hours.next_change_at` is an RFC 3339 date-time with an explicit offset: the
+// server's Asia/Amman wall clock, supplied never converted (ADR-0087). The shape check keeps the
+// timezone explicit and bounds the hour to 00-23; the calendar check (QDateTime) rejects impossible
+// dates and clock times outside that range, so an unreadable instant fails the read rather than
+// being drawn as fact. QDateTime alone rolls 24:00 to next-day midnight (ISO 8601 permits it), which
+// is why the hour bound lives in the shape.
+bool isOffsetBearingRfc3339(const QString& instant)
+{
+    static const QRegularExpression shape(QStringLiteral(
+        "\\A\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})\\z"));
+    if (!shape.match(instant).hasMatch()) {
+        return false;
+    }
+    return QDateTime::fromString(instant, Qt::ISODate).isValid();
+}
+
+}  // namespace
+
+bool PublicContent::parse(const QJsonObject& body, PublicContent* out)
+{
+    const QJsonValue slotsValue = body.value(QStringLiteral("slots"));
+    if (!out || !slotsValue.isObject()) {
+        return false;
+    }
+    const QJsonObject slotValues = slotsValue.toObject();
+
+    PublicContent parsed;
+
+    // An absent key is "nothing configured". A present key that breaks the shape fails the
+    // whole read rather than being skipped, so a bad greeting never sits beside a good notice.
+    const QJsonValue greeting = slotValues.value(QStringLiteral("client.greeting"));
+    if (!greeting.isUndefined() && !parsePublicTextPair(greeting, &parsed.greeting)) {
+        return false;
+    }
+    const QJsonValue notice = slotValues.value(QStringLiteral("client.notice"));
+    if (!notice.isUndefined() && !parsePublicTextPair(notice, &parsed.notice)) {
+        return false;
+    }
+
+    // `client.support_hours` is always present on the contract: without it there is no honest
+    // availability answer to show, so the read fails and the screen stays quiet.
+    const QJsonValue hoursValue = slotValues.value(QStringLiteral("client.support_hours"));
+    if (!hoursValue.isObject()) {
+        return false;
+    }
+    const QJsonObject hours = hoursValue.toObject();
+    const QJsonValue isOpen = hours.value(QStringLiteral("is_open"));
+    const QJsonValue nextChangeAt = hours.value(QStringLiteral("next_change_at"));
+    if (!isOpen.isBool() || !nextChangeAt.isString()
+        || !isOffsetBearingRfc3339(nextChangeAt.toString())) {
+        return false;
+    }
+    parsed.supportHours.present = true;
+    parsed.supportHours.isOpen = isOpen.toBool();
+    // Verbatim, offset and all: the server's Asia/Amman instant is the supplied local time.
+    parsed.supportHours.nextChangeAt = nextChangeAt.toString();
+
+    const QJsonValue copy = hours.value(QStringLiteral("copy"));
+    if (!copy.isUndefined() && !parsePublicTextPair(copy, &parsed.supportHours.copy)) {
+        return false;
+    }
+    const QJsonValue holiday = hours.value(QStringLiteral("holiday_override"));
+    if (!holiday.isUndefined()
+        && !parsePublicTextPair(holiday, &parsed.supportHours.holidayOverride)) {
+        return false;
+    }
+
+    *out = parsed;
+    return true;
+}
+
 SeatHubFailure ControlPlaneResult::toFailure() const
 {
     if (statusCode == 0) {
@@ -744,14 +844,20 @@ QByteArray ControlPlaneClient::buildEndRequest(bool failed)
 QByteArray ControlPlaneClient::buildEndRequest(bool failed, const EndReport& report)
 {
     // Contract 3.3.0 (D-05/D-23): `{"failed": true}` records `CONNECT_FAILED` on a pre-ACTIVE
-    // session; anything else - no body, at all - is the ordinary customer-initiated end
-    // (`CUSTOMER_ENDED`) and is ignored on an ACTIVE one either way. A report has nothing to add
-    // to an end that is not itself a failure, so `failed == false` still posts no body at all.
-    // O01: nor does a deliberate quit, which is not a failure whatever the caller passed - a Cancel
-    // before the stream or the in-stream quit shortcut ends `CUSTOMER_ENDED` at no charge, never
-    // `CONNECT_FAILED` with a rig blamed.
+    // session. A deliberate end (`customerQuit`) or a non-failing end is never `failed`, whatever
+    // the caller passed: CUST-22 (contract 3.47.3) carries the dialog's one answer alone as
+    // `{"hold": ...}` when it exists, and without one the body is empty (the ordinary
+    // `CUSTOMER_ENDED`). O01: a deliberate quit is not a failure - a Cancel before the stream or
+    // the in-stream quit shortcut ends `CUSTOMER_ENDED` at no charge, never `CONNECT_FAILED` with
+    // a rig blamed.
     if (!failed || report.customerQuit) {
-        return QByteArray();
+        if (!report.hasHold) {
+            return QByteArray();
+        }
+        // CUST-22 (contract 3.47.3): the customer's own answer is not a failure, so it goes alone -
+        // a deliberate end that also recorded a failure step still reports no `failed`.
+        return QJsonDocument(QJsonObject { { QStringLiteral("hold"), report.hold } })
+            .toJson(QJsonDocument::Compact);
     }
     QJsonObject object;
     object.insert(QStringLiteral("failed"), true);
@@ -782,6 +888,11 @@ QByteArray ControlPlaneClient::buildEndRequest(bool failed, const EndReport& rep
     // ADR-0104: the real port-test result of the failed stage, beside the unchanged `failing_ports`.
     if (!report.portTest.isEmpty()) {
         object.insert(QStringLiteral("port_test"), report.portTest);
+    }
+    // CUST-22: the dialog's answer rides beside `failed` when the customer answered, and is absent
+    // when they did not (the legacy free hold).
+    if (report.hasHold) {
+        object.insert(QStringLiteral("hold"), report.hold);
     }
     return QJsonDocument(object).toJson(QJsonDocument::Compact);
 }
@@ -1024,6 +1135,20 @@ void ControlPlaneClient::sendOnOwningThread(const QString& method, const QString
     QUrl url(m_baseUrl + path);
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::UserAgentHeader, seatHubUserAgent());
+
+    if (!authenticated) {
+        // The anonymous public-content read carries no identity. The two cookie controls govern
+        // loading and saving cookies, so Qt's shared network access manager neither sends a stored
+        // cookie nor stores one from this reply. Qt documents `AuthenticationReuseAttribute` as
+        // suppressing cached Basic/Digest origin credentials; `Manual` turns all three off for this
+        // one request, and the bearer below stays exactly as it was for authenticated calls.
+        request.setAttribute(QNetworkRequest::CookieLoadControlAttribute,
+                             QNetworkRequest::Manual);
+        request.setAttribute(QNetworkRequest::CookieSaveControlAttribute,
+                             QNetworkRequest::Manual);
+        request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute,
+                             QNetworkRequest::Manual);
+    }
 
     if (authenticated && !accessToken.isEmpty()) {
         request.setRawHeader("Authorization", QByteArrayLiteral("Bearer ") + accessToken.toUtf8());
@@ -1485,6 +1610,14 @@ void ControlPlaneClient::postEvidence(const QString& sessionId, const QByteArray
 void ControlPlaneClient::checkHealth(Callback callback)
 {
     send(QStringLiteral("GET"), QStringLiteral("/health"), QByteArray(), false, callback);
+}
+
+void ControlPlaneClient::fetchPublicContent(Callback callback)
+{
+    // Anonymous on purpose: the public content route carries no credential, so a signed-out
+    // surface and a signed-in Home read the same answer and no token can ride over it. Nothing
+    // is stored: the route answers `no-store`, and every call is a fresh read.
+    send(QStringLiteral("GET"), QStringLiteral("/api/content"), QByteArray(), false, callback);
 }
 
 void ControlPlaneClient::postStreamTime(const QString& sessionId, int segmentNo, qint64 deliveredMs,

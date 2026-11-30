@@ -42,6 +42,12 @@ Item {
     readonly property string arabicOutcome: root.client && root.client.endReasonTextArabic
                                             ? String(root.client.endReasonTextArabic) : ""
     readonly property bool contactSupport: root.client && root.client.contactSupportVisible === true
+    // CUST-21/ADR-0171: the customer's own place while a live hostless wait is open, in both
+    // approved scripts. Separate from the stage line, which names progress and never a number.
+    readonly property string queuePlace: root.client && root.client.queuePlaceText
+                                         ? String(root.client.queuePlaceText) : ""
+    readonly property string queuePlaceArabic: root.client && root.client.queuePlaceTextArabic
+                                               ? String(root.client.queuePlaceTextArabic) : ""
 
     Column {
         id: column
@@ -57,6 +63,44 @@ Item {
             width: parent.width
             client: root.client
             failed: root.failed
+        }
+
+        // CUST-21/ADR-0171 (copy.md:666-669): the customer's own place in the queue, under the
+        // stepper. It is the server's latest answer - never an ETA, the queue's length or another
+        // customer's place - and the Arabic line sits under the English one in the same
+        // non-mirrored layout (ADR-0043). Empty means no element and no gap.
+        Column {
+            id: queuePlaceRow
+            objectName: "queuePlace"
+            width: parent.width
+            spacing: Metrics.s2
+            visible: root.queuePlace.length > 0
+
+            Text {
+                objectName: "queuePlaceLine"
+                width: parent.width
+                text: root.queuePlace
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "queuePlaceArabic"
+                width: parent.width
+                visible: text.length > 0
+                text: root.queuePlaceArabic
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
         }
 
         // Where it stopped, and why, in the deck's words.
@@ -184,7 +228,7 @@ Item {
             visible: !root.failed
             text: qsTr("Cancel")
 
-            onClicked: root.client.interrupt()
+            onClicked: root.client.requestEndChoice(Window.window)
         }
 
         // v2.0 03-06 (REQ-CUST01, DD-6): only the combined PC-problem outcome (copy.md row 652) offers

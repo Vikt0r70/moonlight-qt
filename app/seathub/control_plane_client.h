@@ -27,6 +27,8 @@
 //   GET  /api/sessions/{session_id}/pairing    the session authorization -> SessionAuthorization
 //   POST /api/sessions/{session_id}/liveness   10s liveness (D-31, D-34)
 //   POST /api/sessions/{session_id}/end        End session (idempotent)
+//   GET  /api/content                          the public content slots     -> PublicContent
+//                                              (anonymous, no-store: CONT-02, ADR-0160)
 //
 // Two rules the shape of this class exists to hold:
 //
@@ -133,6 +135,14 @@ struct EndReport
     /// carries this builds no `failed` body whatever else it holds: the server ends the session
     /// `CUSTOMER_ENDED`, with no rig blame. Never sent on the wire itself.
     bool customerQuit = false;
+    /// CUST-22 (contract 3.47.3): the answer the end dialog produced, as the one real boolean the
+    /// server reads - `true` asks for the paid 5-minute hold, `false` refuses every hold and is
+    /// charged nothing. `hasHold` exists for the same reason `hasEngineError` does: `hold = false`
+    /// is a real answer, not "absent", and an older pending End must read back as no answer (the
+    /// legacy free hold) instead of gaining one. The outbox stores it, and a replay carries it
+    /// unchanged; only a deliberate answer ever sets it.
+    bool hasHold = false;
+    bool hold = false;
 };
 
 /// `GET /api/sessions/{session_id}/pairing` (`SessionAuthorization`). Short-lived and scoped
@@ -199,6 +209,10 @@ struct SessionInfo
     /// One minute before the horizon. Drives the save countdown.
     QString saveDeadlineAt;
     QString billingStartedAt;
+    /// CUST-21/T4: `started_at`, stamped when the session is assigned. The single-OS attach keeps
+    /// the session PREPARING and sets it (`lifecycle.py:815-829`), so a non-empty value means "has
+    /// a rig" - the wait is over even though no `queue_place` arrives. Empty while hostless.
+    QString startedAt;
     QString endReason;
     /// The reconnect grace's end while the session is held after a disconnect (06.1's ADR item
     /// 9). Empty when the session is not in its grace.
@@ -209,6 +223,12 @@ struct SessionInfo
     /// The SH- reference minted for a blame-carrying ending (ADR-0008). Empty when there is no
     /// blame. The client never generates one of these - it only ever carries what the server sent.
     QString endReference;
+    /// CUST-21/ADR-0171: the customer's own one-based place in line while the session is a present
+    /// hostless wait (`docs/spec/openapi.yaml`, contract 3.47.4: integer, minimum 1, read-only,
+    /// null outside a live wait). 0 means "no place": absent, null, malformed and nonpositive all
+    /// read the same way, and 0 is never shown. The server computes it on read; the client never
+    /// caches or orders it.
+    int queuePlace = 0;
 
     /// True for COMPLETED, FAILED, EXPIRED, CANCELLED - the four terminal SessionStates
     /// (`docs/spec/state-machines.md`). Teardown waits for one of these (STREAM-10: the
@@ -353,6 +373,47 @@ struct UsageInfo
     qint64 balanceMinutes = 0;
 
     static bool parse(const QJsonObject& body, UsageInfo* out);
+};
+
+/// One authored bilingual public string, the content contract's `LocalizedText` (`{en, ar}`,
+/// both required). `present` is false only while the slot key is absent, which means nothing is
+/// configured - never a cue to invent fallback text. A present pair may hold two empty strings:
+/// that is deliberate authored content and is carried exactly as empty.
+struct PublicTextPair
+{
+    bool present = false;
+    QString en;
+    QString ar;
+};
+
+/// `slots["client.support_hours"]` (CONT-02, contract 3.46.0): the server's own availability
+/// answer. `nextChangeAt` is the instant exactly as the server sent it, offset included
+/// (`2026-11-30T01:00:00+03:00`, Asia/Amman), so the screen shows the supplied local time and
+/// never converts it to this PC's clock.
+struct PublicSupportHours
+{
+    bool present = false;
+    bool isOpen = false;
+    QString nextChangeAt;
+    /// Present only while the operator has authored hours copy for this surface.
+    PublicTextPair copy;
+    /// Present only while a holiday override applies. It is rendered, never interpreted: the
+    /// scheduling rule behind it stays server-side.
+    PublicTextPair holidayOverride;
+};
+
+/// `GET /api/content` (CONT-02, ADR-0160), cut down to the three slots a customer surface reads.
+/// `faq`, `site.*` and every other slot stay out of this type on purpose: what is not parsed
+/// cannot be drawn as fact.
+struct PublicContent
+{
+    PublicTextPair greeting;          // slots["client.greeting"]
+    PublicTextPair notice;            // slots["client.notice"]
+    PublicSupportHours supportHours;  // slots["client.support_hours"], always present
+
+    /// False when `slots` or `client.support_hours` is missing or breaks the frozen shape. An
+    /// absent greeting or notice is not a failure: it means nothing is configured.
+    static bool parse(const QJsonObject& body, PublicContent* out);
 };
 
 class ControlPlaneClient : public QObject
@@ -647,6 +708,13 @@ public:
     /// retry. The drop check (`drop_check.h`) is its only caller; `callback` gets the control
     /// plane's answer or a transport failure (statusCode 0), once.
     void checkHealth(Callback callback);
+
+    /// CUST-26 / CONT-02 (contract 3.46.0, ADR-0160): ONE anonymous `GET /api/content`. No
+    /// credential is attached and nothing is stored, so every Home entry reads the current
+    /// authored text (the route answers `Cache-Control: no-store`). `callback` gets the typed
+    /// answer once; a refused or unreachable read is a failure the caller may show quietly,
+    /// never a reason to block Play.
+    void fetchPublicContent(Callback callback);
 
     /// `POST /api/sessions/{session_id}/stream-time` (ADR-0074 W04, contract 3.11.0): one stream
     /// segment of the caller's own session per call, authenticated with the customer token and

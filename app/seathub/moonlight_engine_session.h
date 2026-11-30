@@ -110,7 +110,16 @@ public:
 
     void run(QWindow* window) override;
     void interrupt() override;
+    bool requestEndChoice(QWindow* owner = nullptr) override;
+    void stopAfterEndDispatched() override;
     bool publishOverlaySurface(SDL_Surface* surface) override;
+
+public slots:
+    /// CUST-22 / ADR-0176: shows the one end question. A slot because the in-stream Q hook and the
+    /// Qt-thread callers both reach it through a queued invocation - the engine blocks its thread
+    /// inside `Session::exec()`, so the only safe way in is a posted call the engine's own
+    /// `processEvents` points deliver.
+    void openEndChoiceOverStream();
 
     /// CUST-17/D-23: sets which of the engine's own OverlayDebug lines may be drawn, from the
     /// customer's current settings choice (`SettingsBridge::enabledStatsLabels()`, D-26). A thin
@@ -128,6 +137,11 @@ public:
     void setTextRasterizer(Overlay::OverlayManager::TextRasterizer rasterizer, void* context);
 
 private:
+    /// ADR-0169 item 5: the one checked quit push. Returns false when SDL refused it (the adapter's
+    /// `requestStop` retries on the next SDL event) and pushes an explicit `SDL_QUIT`, never a
+    /// synthesised quit keystroke.
+    bool pushQuit();
+
     PairedHostPtr m_host;
     Session* m_engine = nullptr;
 };

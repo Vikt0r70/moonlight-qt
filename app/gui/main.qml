@@ -33,6 +33,19 @@ ApplicationWindow {
         id: seatHub
     }
 
+    // CUST-22 / ADR-0176: closing the RentaPC window is one of the three deliberate exits, and no
+    // exit skips the question. While the stream runs the window's X is handled on the stream's own
+    // window (the native question is over it); this handler covers the Qt shell - it asks the same
+    // question and refuses the close, so the only way out is an answer to the dialog.
+    onClosing: function(close) {
+        // CUST-22 / ADR-0176 (R4 F2): the guard is the whole control-plane session, not
+        // `session.active` (false while connecting). The close is refused only while the question
+        // actually opened; once it is dismissed (escape, X, or an answered close) the window closes.
+        if (seatHub.inControlPlaneSession()) {
+            close.accepted = !seatHub.requestEndChoice(window)
+        }
+    }
+
     Component.onCompleted: {
         seatHub.setHostWindow(window)
 
@@ -170,13 +183,15 @@ ApplicationWindow {
         lifecycle: seatHub.session
     }
 
-    // D-02: end the active stream immediately. While the real stream window has focus the
-    // engine's own SdlInputHandler matches this combo; this shortcut covers the case where
-    // the Qt window still has it (the connecting phase, and the tracer's stubbed run).
+    // CUST-22 / ADR-0176: every deliberate exit asks the one end question first. While the real
+    // stream window has focus the engine's own SdlInputHandler matches this combo and the hook
+    // hands it to the same question; this shortcut covers the case where the Qt window still has
+    // it (the connecting phase, and the tracer's stubbed run), where requestEndChoice is the plain
+    // pre-stream cancel.
     Shortcut {
         sequence: "Ctrl+Alt+Shift+Q"
         context: Qt.ApplicationShortcut
-        onActivated: seatHub.interrupt()
+        onActivated: seatHub.requestEndChoice(window)
     }
 
     Component {
@@ -257,73 +272,7 @@ ApplicationWindow {
                     variant: "destructive"
                     text: qsTr("End session")
 
-                    onClicked: endSessionConfirm.open()
-                }
-            }
-
-            // copy.md §In session "End": a destructive confirm that names the object and the
-            // consequence (copy.md §5, ui.md §7 Confirm/alert dialog). The deck's leading
-            // minute count is omitted because no client surface knows the session's remaining
-            // minutes yet - recorded in 03-UI-REVIEW-FIXES.md rather than filled with an
-            // invented number.
-            Popup {
-                id: endSessionConfirm
-                anchors.centerIn: parent
-                width: Math.min(parent.width - Metrics.s16, 420)
-                modal: true
-                focus: true
-                padding: Metrics.s8
-                closePolicy: Popup.CloseOnEscape
-
-                background: Rectangle {
-                    radius: Metrics.radiusLg
-                    color: Tokens.surface1Default
-                    border.color: Tokens.borderDefault
-                    border.width: 1
-                }
-
-                contentItem: Column {
-                    spacing: Metrics.s4
-
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.Wrap
-                        text: qsTr("End session?")
-                        color: Tokens.foregroundDefault
-                        font.family: Tokens.fontDisplayDefault
-                        font.pixelSize: Metrics.fontH3
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.Wrap
-                        text: qsTr("Unused minutes stay in your account.")
-                        color: Tokens.foregroundMutedDefault
-                        font.family: Tokens.fontSansDefault
-                        font.pixelSize: Metrics.fontSm
-                    }
-
-                    SeatHubButton {
-                        id: confirmEndButton
-                        width: parent.width
-                        variant: "destructive"
-                        text: qsTr("End session")
-
-                        onClicked: {
-                            endSessionConfirm.close()
-                            seatHub.interrupt()
-                        }
-                    }
-
-                    SeatHubButton {
-                        id: keepPlayingButton
-                        width: parent.width
-                        variant: "ghost"
-                        text: qsTr("Keep playing")
-
-                        onClicked: endSessionConfirm.close()
-                    }
+                    onClicked: seatHub.requestEndChoice(window)
                 }
             }
         }

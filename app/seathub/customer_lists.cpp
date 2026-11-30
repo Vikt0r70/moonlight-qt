@@ -45,6 +45,8 @@ const EndReasonForm kLedgerKinds[] = {
     { "shortfall", "Unpaid minutes" },
     // C-SAMEPLAY / L11: the extra minutes a held rental returns when it ends, in one ledger entry.
     { "held_return", "Minutes returned" },
+    // A charged hold's whole debit is its own row, never a streamed play or an adjustment.
+    { "hold_debit", "Held the PC" },
 };
 
 // `copy.md` § Menu and profile: a top-up's status in a row.

@@ -133,6 +133,12 @@ signals:
     /// terminal poll, and the teardown still observes the session's own progress.
     void endAnswered(const QString& sessionId, int statusCode);
 
+    /// CUST-22 / ADR-0176: the first End POST has been issued on this controller's own thread
+    /// (`ControlPlaneClient::endSession()` has returned). The facade may now stop the local stream;
+    /// stopping before this point lets the rig's own `STREAM_ENDED` beat the End and lose the
+    /// customer's `hold` choice (ADR-0170 decision 3).
+    void endDispatched(const QString& sessionId);
+
     /// Emitted once per stage entry, so the order is observable in a log and by a test.
     void stageEntered(TeardownStage stage);
 

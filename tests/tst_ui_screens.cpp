@@ -350,6 +350,9 @@ class FakeShellClient : public QObject
     // stand-in that still CLAIMS a live session proves the screens ignore it.
     Q_PROPERTY(bool liveSession READ liveSession NOTIFY liveSessionChanged)
     Q_PROPERTY(int connectStage READ connectStage NOTIFY connectStageChanged)
+    // CUST-21/ADR-0171: the place line, both approved scripts, as the real facade reports them.
+    Q_PROPERTY(QString queuePlaceText READ queuePlaceText NOTIFY queuePlaceTextChanged)
+    Q_PROPERTY(QString queuePlaceTextArabic READ queuePlaceTextArabic NOTIFY queuePlaceTextChanged)
     Q_PROPERTY(bool connectFailed READ connectFailed NOTIFY connectFailedChanged)
     Q_PROPERTY(QString stalledStepText READ stalledStepText NOTIFY connectFailedChanged)
     Q_PROPERTY(QString stalledReasonText READ stalledReasonText NOTIFY connectFailedChanged)
@@ -357,6 +360,20 @@ class FakeShellClient : public QObject
     // v2.0 03-06 (REQ-CUST01, ADR-0147): the Arabic run of the same outcome, and Contact support.
     Q_PROPERTY(QString endReasonTextArabic READ endReasonTextArabic NOTIFY outcomeExtrasChanged)
     Q_PROPERTY(bool contactSupportVisible READ contactSupportVisible NOTIFY outcomeExtrasChanged)
+    // CUST-26/CONT-02: the public content Home shows, mirroring the real facade's names.
+    Q_PROPERTY(QString publicGreetingText READ publicGreetingText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString publicGreetingTextArabic READ publicGreetingTextArabic NOTIFY publicContentChanged)
+    Q_PROPERTY(bool publicGreetingVisible READ publicGreetingVisible NOTIFY publicContentChanged)
+    Q_PROPERTY(QString publicNoticeText READ publicNoticeText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString publicNoticeTextArabic READ publicNoticeTextArabic NOTIFY publicContentChanged)
+    Q_PROPERTY(bool publicNoticeVisible READ publicNoticeVisible NOTIFY publicContentChanged)
+    Q_PROPERTY(QString publicContentStatus READ publicContentStatus NOTIFY publicContentStatusChanged)
+    Q_PROPERTY(bool supportOpen READ supportOpen NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportAvailabilityText READ supportAvailabilityText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportCopyText READ supportCopyText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportCopyTextArabic READ supportCopyTextArabic NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportHolidayText READ supportHolidayText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportHolidayTextArabic READ supportHolidayTextArabic NOTIFY publicContentChanged)
     Q_PROPERTY(QString engineEndMessage READ engineEndMessage NOTIFY engineEndMessageChanged)
     Q_PROPERTY(int liveRetrySeconds READ liveRetrySeconds NOTIFY retrySecondsChanged)
     Q_PROPERTY(QVariantMap account READ account NOTIFY accountChanged)
@@ -477,6 +494,50 @@ public:
     // v2.0 03-06: the Arabic line and the support control, set the way the facade sets them.
     QString endReasonTextArabic() const { return m_endReasonTextArabic; }
     bool contactSupportVisible() const { return m_contactSupport; }
+    QString publicGreetingText() const { return m_publicGreetingText; }
+    QString publicGreetingTextArabic() const { return m_publicGreetingTextArabic; }
+    bool publicGreetingVisible() const { return m_publicGreetingVisible; }
+    QString publicNoticeText() const { return m_publicNoticeText; }
+    QString publicNoticeTextArabic() const { return m_publicNoticeTextArabic; }
+    bool publicNoticeVisible() const { return m_publicNoticeVisible; }
+    QString publicContentStatus() const { return m_publicContentStatus; }
+    bool supportOpen() const { return m_supportOpen; }
+    QString supportAvailabilityText() const { return m_supportAvailabilityText; }
+    QString supportCopyText() const { return m_supportCopyText; }
+    QString supportCopyTextArabic() const { return m_supportCopyTextArabic; }
+    QString supportHolidayText() const { return m_supportHolidayText; }
+    QString supportHolidayTextArabic() const { return m_supportHolidayTextArabic; }
+    void setPublicGreeting(const QString& en, const QString& ar, bool visible)
+    {
+        m_publicGreetingText = en;
+        m_publicGreetingTextArabic = ar;
+        m_publicGreetingVisible = visible;
+        emit publicContentChanged();
+    }
+    void setPublicNotice(const QString& en, const QString& ar, bool visible)
+    {
+        m_publicNoticeText = en;
+        m_publicNoticeTextArabic = ar;
+        m_publicNoticeVisible = visible;
+        emit publicContentChanged();
+    }
+    void setPublicContentStatus(const QString& status)
+    {
+        m_publicContentStatus = status;
+        emit publicContentStatusChanged();
+    }
+    void setSupportHours(bool open, const QString& availability,
+                         const QString& copy = QString(), const QString& copyArabic = QString(),
+                         const QString& holiday = QString(), const QString& holidayArabic = QString())
+    {
+        m_supportOpen = open;
+        m_supportAvailabilityText = availability;
+        m_supportCopyText = copy;
+        m_supportCopyTextArabic = copyArabic;
+        m_supportHolidayText = holiday;
+        m_supportHolidayTextArabic = holidayArabic;
+        emit publicContentChanged();
+    }
     void setOutcomeExtras(const QString& arabic, bool contactSupport)
     {
         m_endReasonTextArabic = arabic;
@@ -487,6 +548,7 @@ public:
     int supportOpens() const { return m_supportOpens; }
 signals:
     void outcomeExtrasChanged();
+    void queuePlaceTextChanged();
 public:
 
     // Home offline countdown and `Try now`.
@@ -503,6 +565,14 @@ public:
     {
         m_connectStage = stage;
         emit connectStageChanged();
+    }
+    QString queuePlaceText() const { return m_queuePlaceText; }
+    QString queuePlaceTextArabic() const { return m_queuePlaceTextArabic; }
+    void setQueuePlaceText(const QString& english, const QString& arabic)
+    {
+        m_queuePlaceText = english;
+        m_queuePlaceTextArabic = arabic;
+        emit queuePlaceTextChanged();
     }
     bool liveSession() const { return m_liveSession; }
     void setLiveSession(bool live)
@@ -594,6 +664,7 @@ public:
     }
 
     Q_INVOKABLE void start() { ++m_starts; }
+    Q_INVOKABLE void refreshPublicContent() { m_calls.append(QStringLiteral("refreshPublicContent")); }
     Q_INVOKABLE void openSettings() { ++m_settingsOpens; }
     Q_INVOKABLE bool openTopUp()
     {
@@ -647,6 +718,8 @@ signals:
     void retrySecondsChanged();
     void liveSessionChanged();
     void homeStatusChanged();
+    void publicContentChanged();
+    void publicContentStatusChanged();
     void endReasonTextChanged();
     void engineEndMessageChanged();
     void identityChanged();
@@ -671,12 +744,28 @@ private:
     // v2.0 03-06: the Arabic run and the support control.
     QString m_endReasonTextArabic;
     bool m_contactSupport = false;
+    // CUST-26/CONT-02: the public content, as the real facade would report it.
+    QString m_publicGreetingText;
+    QString m_publicGreetingTextArabic;
+    bool m_publicGreetingVisible = false;
+    QString m_publicNoticeText;
+    QString m_publicNoticeTextArabic;
+    bool m_publicNoticeVisible = false;
+    QString m_publicContentStatus = QStringLiteral("idle");
+    bool m_supportOpen = false;
+    QString m_supportAvailabilityText;
+    QString m_supportCopyText;
+    QString m_supportCopyTextArabic;
+    QString m_supportHolidayText;
+    QString m_supportHolidayTextArabic;
     int m_supportOpens = 0;
     QString m_identity = QStringLiteral("+962 7 0001 0002");
     QString m_reference;
     QVariantMap m_failure;
     bool m_liveSession = false;
     int m_connectStage = 0;
+    QString m_queuePlaceText;
+    QString m_queuePlaceTextArabic;
     bool m_connectFailed = false;
     QString m_stalledStepText;
     QString m_stalledReasonText;
@@ -839,6 +928,13 @@ private slots:
     void noHomeStateRendersACountAQueuePositionOrANotifyControl();
     void homeWrapsLongSentencesAndNeverBreaksAReference();
     void homeScreenRendersTheSessionEndReason();
+    void homeShowsTheLivePublicContentAsPlainText();
+    void homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure();
+    void homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy();
+    void homeScrollBarDoesNotCoverWrappedCopy();
+    void homeKeyboardScrollsOverflowCopyAndKeepsPlayReachable();
+    void homeTabChainEntersOverflowCopyWithoutForcingIt();
+    void homeFocusLeavesVanishingCopyForPlay();
     void homeShowsMoonlightsEndMessageVerbatim();
     void homeHidesTheEngineEndMessageLineWhenEmpty();
     void connectFailureShowsMoonlightsTextVerbatim();
@@ -848,6 +944,7 @@ private slots:
     void homeShowsBothLinesOfAStartupOutcome();
     void anEmptyArabicLineLeavesNoGap();
     void waitingShowsNoQueuePositionOrCount();
+    void waitingShowsTheCustomersPlaceInBothLanguages();
     void theClientRaisesNoNotificationOfAnyKind();
     void homeNoLongerCarriesTheBalanceElement();
     void appHeaderCarriesTheWordmarkTheBalanceAndTheMenuInThatOrder();
@@ -858,6 +955,7 @@ private slots:
     void theBalancePillPulsesOnALiveChange();
     void theSignedOutNoticeShowsOverWhicheverScreenIsCurrent();
     void theMainWindowHostsTheSignedOutNotice();
+    void everyDeliberateExitAsksTheOneEndQuestion();
     void theNoticeShowsItsTextAndOneOK();
     void theNoticeIsHiddenWhileStreamingConnectingOrAnUpdateOfferIsUp();
     void okAcknowledgesAndEnterActivates();
@@ -2177,6 +2275,52 @@ void TstUiScreens::restoreSplashShowsItsLineAndNeverTheSignInForm()
         QVERIFY2(!findTextItem(splash.data(), formText),
                  qPrintable(QStringLiteral("the splash must not carry sign-in copy: ") + formText));
     }
+}
+
+void TstUiScreens::everyDeliberateExitAsksTheOneEndQuestion()
+{
+    // CUST-22 / ADR-0176: the three deliberate exits - the in-stream shortcut, the End action and
+    // closing the RentaPC window - all reach the same question, and no exit skips it. `main.qml`
+    // instantiates the real `SeatHubClient`, which only the application registers, so the routes are
+    // read from the source, as in `theMainWindowHostsTheSignedOutNotice`. What the question *is*
+    // (a real topmost window, its clicks and its keys) is proven in `tst_end_choice`; what an answer
+    // puts on the wire is proven in `tst_control_plane` and `tst_facade_wiring`.
+    const QString source = readSource(guiDir() + QStringLiteral("/main.qml"));
+    QVERIFY2(!source.isEmpty(), "main.qml must be readable");
+
+    QVERIFY2(source.contains(QStringLiteral("onActivated: seatHub.requestEndChoice(window)")),
+             "the Ctrl+Alt+Shift+Q shortcut must ask the one question");
+    QVERIFY2(source.contains(QStringLiteral("onClicked: seatHub.requestEndChoice(window)")),
+             "the End action must ask the one question");
+
+    const int closing = source.indexOf(QStringLiteral("onClosing:"));
+    QVERIFY2(closing >= 0,
+             "closing the RentaPC window must be handled, or the customer's X ends a stream without "
+             "answering");
+    const QString closingBlock = source.mid(closing, 700);
+    QVERIFY2(closingBlock.contains(QStringLiteral("seatHub.inControlPlaneSession()")),
+             "the close must ask whenever a control-plane session is running, connecting included");
+    QVERIFY2(closingBlock.contains(QStringLiteral("close.accepted = !seatHub.requestEndChoice(window)")),
+             "the close is refused only while the question opened; it accepts once the question is "
+             "dismissed (escape, X or an answered close)");
+    QVERIFY2(!closingBlock.contains(QStringLiteral("seatHub.session.active")),
+             "`session.active` is false while connecting, so it cannot be the guard");
+    QVERIFY2(!closingBlock.contains(QStringLiteral("close.accepted = false")),
+             "an unconditional refusal leaves no way to close the window without answering");
+    QVERIFY2(closingBlock.contains(QStringLiteral("seatHub.requestEndChoice(window)")),
+             "the close must ask the same question");
+
+    // Connecting's Cancel is the fourth deliberate exit; it must ask the same question rather than
+    // cancelling straight away (CUST-22, ADR-0176).
+    const QString connecting = readSource(guiDir() + QStringLiteral("/ConnectingScreen.qml"));
+    QVERIFY2(!connecting.isEmpty(), "ConnectingScreen.qml must be readable");
+    QVERIFY2(connecting.contains(QStringLiteral("root.client.requestEndChoice(Window.window)")),
+             "Connecting's Cancel must ask the one question, not call interrupt()");
+
+    QVERIFY2(!source.contains(QStringLiteral("endSessionConfirm")),
+             "the old in-window QML confirm is replaced by the native question, not kept alongside it");
+    QVERIFY2(!source.contains(QStringLiteral("seatHub.interrupt()")),
+             "no screen route may end the stream without asking first");
 }
 
 void TstUiScreens::theShellRoutesTheRestoreStateToTheSplashNotToSignIn()
@@ -4503,6 +4647,531 @@ QObject* buttonNamed(QObject* screen, const QString& name)
 
 } // namespace
 
+void TstUiScreens::homeShowsTheLivePublicContentAsPlainText()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    // A tag-like greeting proves the line renders as text, never markup or a link.
+    client.setPublicGreeting(QStringLiteral("<b>Welcome back.</b>"),
+                             QString::fromUtf8("مرحبا بعودتك."), true);
+    client.setSupportHours(false, QStringLiteral("Support is closed."),
+                           QStringLiteral("Support opens at 09:00."),
+                           QString::fromUtf8("الدعم يفتح الساعة 09:00."));
+    client.setPublicContentStatus(QStringLiteral("ready"));
+
+    QObject* greeting = screen->findChild<QObject*>(QStringLiteral("publicGreetingLine"));
+    QVERIFY2(greeting, "Home must show the operator's public greeting");
+    QVERIFY(effectivelyVisible(greeting));
+    QCOMPARE(greeting->property("text").toString(), QStringLiteral("<b>Welcome back.</b>"));
+    QCOMPARE(greeting->property("textFormat").toInt(), 0); // Text.PlainText: the <b> is literal
+    QVERIFY(!screen->findChild<QObject*>(QStringLiteral("publicNoticeLine"))
+                 ->property("visible").toBool());
+    QVERIFY(effectivelyVisible(screen->findChild<QObject*>(QStringLiteral("supportStatusLine"))));
+    QVERIFY(effectivelyVisible(screen->findChild<QObject*>(QStringLiteral("supportCopyLine"))));
+    QVERIFY(!screen->findChild<QObject*>(QStringLiteral("supportHolidayLine"))
+                 ->property("visible").toBool());
+
+    // A failed read empties the region, leaves no stale line, and never touches Play.
+    client.setPublicGreeting(QString(), QString(), false);
+    client.setSupportHours(false, QString());
+    client.setPublicContentStatus(QStringLiteral("error"));
+    QVERIFY(!screen->findChild<QObject*>(QStringLiteral("publicGreetingLine"))
+                 ->property("visible").toBool());
+    QVERIFY(!screen->findChild<QObject*>(QStringLiteral("supportHours"))
+                 ->property("visible").toBool());
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play->property("enabled").toBool());
+
+    // The entry read is wired to Home, not to a timer.
+    const QString source = readSource(guiDir() + QStringLiteral("/HomeScreen.qml"));
+    QVERIFY2(source.contains(QStringLiteral(
+                 "Component.onCompleted: if (root.client) root.client.refreshPublicContent()")),
+             "Home must read the public content when it is entered");
+}
+
+void TstUiScreens::homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setPosition(QPointF(0, 64));
+    item->setSize(QSizeF(960, 576));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+    auto* scroll = screen->findChild<QQuickItem*>(QStringLiteral("publicContentScroll"));
+    QVERIFY(scroll);
+    auto* greeting = screen->findChild<QQuickItem*>(QStringLiteral("publicGreetingLine"));
+    auto* notice = screen->findChild<QQuickItem*>(QStringLiteral("publicNoticeLine"));
+    auto* support = screen->findChild<QQuickItem*>(QStringLiteral("supportHours"));
+    QVERIFY(greeting && notice && support);
+
+    // Nothing published yet: the region holds no copy and takes no space.
+    QCOMPARE(scroll->height(), 0.0);
+    QVERIFY(!effectivelyVisible(greeting));
+
+    client.setPublicGreeting(QStringLiteral("Welcome back."),
+                             QString::fromUtf8("مرحبا بعودتك."), true);
+    client.setPublicNotice(QStringLiteral("Today's notice."),
+                           QString::fromUtf8("إشعار اليوم."), true);
+    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."),
+                           QStringLiteral("Support copy."), QString());
+    client.setPublicContentStatus(QStringLiteral("ready"));
+
+    window.grabWindow();
+    QTRY_VERIFY2(scroll->height() > 1.0,
+                 qPrintable(QStringLiteral("ready copy did not measure: content=%1 height=%2 window=%3 fixed=%4")
+                                .arg(scroll->property("contentHeight").toReal())
+                                .arg(scroll->height())
+                                .arg(item->window() != nullptr)
+                                .arg(screen->property("fixedControlsReady").toBool())));
+    QVERIFY(effectivelyVisible(greeting));
+    QVERIFY(effectivelyVisible(notice));
+    QVERIFY(effectivelyVisible(support));
+
+    // A fresh read is in flight. The fake still holds the previous answer, exactly as the facade
+    // holds its last parsed content while loading - but nothing stale may look current.
+    client.setPublicContentStatus(QStringLiteral("loading"));
+    window.grabWindow();
+    QCOMPARE(client.publicGreetingText(), QStringLiteral("Welcome back."));
+    QTRY_COMPARE(scroll->height(), 0.0);
+    QVERIFY2(!effectivelyVisible(greeting),
+             "a greeting from the previous read must be hidden while the next one loads");
+    QVERIFY(!effectivelyVisible(notice));
+    QVERIFY(!effectivelyVisible(support));
+
+    // Ready with replacement text shows the new copy and only the new copy.
+    client.setPublicGreeting(QStringLiteral("Good evening."),
+                             QString::fromUtf8("مساء الخير."), true);
+    client.setPublicNotice(QStringLiteral("A new notice."),
+                           QString::fromUtf8("إشعار جديد."), true);
+    client.setPublicContentStatus(QStringLiteral("ready"));
+    window.grabWindow();
+    QTRY_VERIFY(scroll->height() > 1.0);
+    QVERIFY(effectivelyVisible(greeting));
+    QCOMPARE(greeting->property("text").toString(), QStringLiteral("Good evening."));
+    QVERIFY(effectivelyVisible(notice));
+    QCOMPARE(notice->property("text").toString(), QStringLiteral("A new notice."));
+
+    // And a failed read hides it again, including the prior ready text, taking no space.
+    client.setPublicContentStatus(QStringLiteral("error"));
+    window.grabWindow();
+    QTRY_COMPARE(scroll->height(), 0.0);
+    QVERIFY(!effectivelyVisible(greeting));
+    QVERIFY(!effectivelyVisible(notice));
+    QVERIFY(!effectivelyVisible(support));
+}
+
+void TstUiScreens::homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    const QString longEnglish =
+        QStringLiteral("This published message is deliberately long, because the customer's own "
+                       "window must stay usable whatever the operator writes. ").repeated(12);
+    const QString longArabic = QString::fromUtf8("هذه رسالة منشورة طويلة عمدا. ").repeated(40);
+    client.setPublicGreeting(longEnglish, longArabic, true);
+    client.setPublicNotice(longEnglish, longArabic, true);
+    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."),
+                           longEnglish, longArabic);
+    client.setPublicContentStatus(QStringLiteral("ready"));
+
+    // The real minimum window: 960x640, with the existing 64px shell header inset above Home.
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setPosition(QPointF(0, 64));
+    item->setSize(QSizeF(960, 576));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+    QObject* scroll = screen->findChild<QObject*>(QStringLiteral("publicContentScroll"));
+    QVERIFY2(scroll, "long published copy must live in its own bounded region");
+    QVERIFY2(scroll->property("visible").toBool(), "the region holds content");
+    QVERIFY2(scroll->property("height").toReal() > 1.0,
+             "the region is a real viewport, not a one-pixel placeholder");
+    QVERIFY2(scroll->property("contentHeight").toReal() > scroll->property("height").toReal(),
+             "the region scrolls instead of pushing the controls off the window");
+
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+    auto* playItem = qobject_cast<QQuickItem*>(play);
+    QVERIFY(playItem);
+    QVERIFY(effectivelyVisible(play));
+    QVERIFY(play->property("enabled").toBool());
+
+    const QRectF playScene =
+        playItem->mapRectToScene(QRectF(0, 0, playItem->width(), playItem->height()));
+    QVERIFY2(playScene.top() >= 64.0 && playScene.bottom() <= 640.0,
+             "Play must stay inside the Home area at 960x640, under the header");
+
+    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier,
+                      playScene.center().toPoint());
+    QCOMPARE(client.starts(), 1);
+}
+
+void TstUiScreens::homeScrollBarDoesNotCoverWrappedCopy()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    const QString longEnglish =
+        QStringLiteral("This published message is deliberately long, because the customer's own "
+                       "window must stay usable whatever the operator writes. ").repeated(12);
+    client.setPublicGreeting(longEnglish, QString(), true);
+    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."), longEnglish);
+    client.setPublicContentStatus(QStringLiteral("ready"));
+
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setPosition(QPointF(0, 64));
+    item->setSize(QSizeF(960, 576));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+    auto* scroll = screen->findChild<QQuickItem*>(QStringLiteral("publicContentScroll"));
+    auto* column = screen->findChild<QQuickItem*>(QStringLiteral("publicContentColumn"));
+    auto* bar = screen->findChild<QQuickItem*>(QStringLiteral("publicContentScrollBar"));
+    QVERIFY(scroll && column && bar);
+    QVERIFY2(scroll->property("contentHeight").toReal() > scroll->height(),
+             "the copy must overflow for the bar to be shown");
+    QVERIFY2(bar->property("visible").toBool(), "an overflowing region shows its scroll bar");
+    QVERIFY2(bar->width() > 0, "the visible bar must have a real width");
+
+    const QRectF columnScene =
+        column->mapRectToScene(QRectF(0, 0, column->width(), column->height()));
+    const QRectF barScene = bar->mapRectToScene(QRectF(0, 0, bar->width(), bar->height()));
+    QVERIFY2(columnScene.right() <= barScene.left() + 0.5,
+             qPrintable(QStringLiteral("wrapped copy ends at %1, bar starts at %2")
+                            .arg(columnScene.right())
+                            .arg(barScene.left())));
+}
+
+void TstUiScreens::homeKeyboardScrollsOverflowCopyAndKeepsPlayReachable()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    const QString longEnglish =
+        QStringLiteral("This published message is deliberately long, because the customer's own "
+                       "window must stay usable whatever the operator writes. ").repeated(12);
+    client.setPublicGreeting(longEnglish, QString(), true);
+    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."));
+    client.setPublicContentStatus(QStringLiteral("ready"));
+
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setPosition(QPointF(0, 64));
+    item->setSize(QSizeF(960, 576));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+
+    auto* scroll = screen->findChild<QQuickItem*>(QStringLiteral("publicContentScroll"));
+    auto* supportLine = screen->findChild<QQuickItem*>(QStringLiteral("supportStatusLine"));
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    QVERIFY(scroll && supportLine && play);
+    QVERIFY2(scroll->property("contentHeight").toReal() > scroll->height(),
+             "the copy must overflow for keyboard scrolling to matter");
+
+    const QRectF scrollScene = scroll->mapRectToScene(QRectF(0, 0, scroll->width(), scroll->height()));
+    const QRectF supportBefore = supportLine->mapRectToScene(
+        QRectF(0, 0, supportLine->width(), supportLine->height()));
+    QVERIFY2(supportBefore.top() > scrollScene.bottom(),
+             "the support line starts below the first screenful");
+
+    scroll->forceActiveFocus();
+    QTRY_VERIFY(scroll->hasActiveFocus());
+
+    QTest::keyClick(&window, Qt::Key_PageDown);
+    QTRY_VERIFY2(scroll->property("contentY").toReal() > 0,
+                 "Page Down must scroll the focused published copy");
+
+    auto* ring = screen->findChild<QQuickItem*>(QStringLiteral("publicContentFocusRing"));
+    QVERIFY2(ring && ring->property("visible").toBool(),
+             "the focused scroll region must show its focus ring");
+
+    const QRectF supportAfter = supportLine->mapRectToScene(
+        QRectF(0, 0, supportLine->width(), supportLine->height()));
+    QVERIFY2(supportAfter.bottom() > scrollScene.top() && supportAfter.top() < scrollScene.bottom(),
+             "Page Down brings the support line into the viewport");
+
+    QTest::keyClick(&window, Qt::Key_Home);
+    QCOMPARE(scroll->property("contentY").toReal(), 0.0);
+    QTest::keyClick(&window, Qt::Key_Down);
+    QVERIFY2(scroll->property("contentY").toReal() > 0, "Down scrolls by one body line");
+    QTest::keyClick(&window, Qt::Key_Up);
+    QCOMPARE(scroll->property("contentY").toReal(), 0.0);
+
+    // Play is not focused here: the keyboard traversal must reach it from the scroll region.
+    QVERIFY(!play->hasActiveFocus());
+    QTest::keyClick(&window, Qt::Key_Tab);
+    QTRY_VERIFY(play->hasActiveFocus());
+}
+
+void TstUiScreens::homeTabChainEntersOverflowCopyWithoutForcingIt()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    const QString longEnglish =
+        QStringLiteral("This published message is deliberately long, because the customer's own "
+                       "window must stay usable whatever the operator writes. ").repeated(12);
+    client.setPublicGreeting(longEnglish, QString(), true);
+    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."));
+    client.setPublicContentStatus(QStringLiteral("ready"));
+
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setPosition(QPointF(0, 64));
+    item->setSize(QSizeF(960, 576));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+
+    auto* scroll = screen->findChild<QQuickItem*>(QStringLiteral("publicContentScroll"));
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    auto* ring = screen->findChild<QQuickItem*>(QStringLiteral("publicContentFocusRing"));
+    QVERIFY(scroll && play && ring);
+    QVERIFY2(scroll->property("contentHeight").toReal() > scroll->height(),
+             "the copy must overflow for tab entry to matter");
+
+    QVERIFY(!scroll->hasActiveFocus());
+    QVERIFY(!play->hasActiveFocus());
+    if (!window.activeFocusItem()) {
+        window.contentItem()->forceActiveFocus();
+    }
+    QTRY_VERIFY(window.activeFocusItem() != nullptr);
+
+    for (int press = 0; press < 4 && !scroll->hasActiveFocus(); ++press) {
+        QTest::keyClick(&window, Qt::Key_Tab);
+    }
+    QVERIFY2(scroll->hasActiveFocus(), "Tab from the window must enter overflowing copy");
+
+    QTest::keyClick(&window, Qt::Key_Tab);
+    QTRY_VERIFY2(play->hasActiveFocus(), "the next Tab must reach Play");
+    QTest::keyClick(&window, Qt::Key_Tab);
+    QTRY_VERIFY2(scroll->hasActiveFocus(), "one more Tab must return to the copy");
+
+    QTest::keyClick(&window, Qt::Key_PageDown);
+    QTRY_VERIFY2(scroll->property("contentY").toReal() > 0,
+                 "Page Down must scroll the copy reached by Tab");
+    QVERIFY2(ring->property("visible").toBool(), "the tabbed-to copy must show its focus ring");
+
+    // A naturally tabbed-in viewport that stops scrolling must leave the tab chain. Qt refuses the
+    // activeFocusOnTab write while the item holds focus, so this fails until focus is handed off.
+    client.setPublicGreeting(QStringLiteral("Welcome back."), QString(), true);
+    client.setPublicNotice(QString(), QString(), false);
+    window.grabWindow();
+    QTRY_VERIFY2(scroll->property("contentHeight").toReal() <= scroll->height(),
+                 "a short copy must fit without scrolling");
+    QTRY_VERIFY2(!scroll->property("activeFocusOnTab").toBool(),
+                 "a now-fitting copy must leave keyboard traversal");
+}
+
+void TstUiScreens::homeFocusLeavesVanishingCopyForPlay()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    const QString mediumEnglish =
+        QStringLiteral("This published message is deliberately long, because the customer's own "
+                       "window must stay usable whatever the operator writes. ").repeated(10);
+    client.setPublicGreeting(mediumEnglish, QString(), true);
+    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."));
+    client.setPublicContentStatus(QStringLiteral("ready"));
+
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setPosition(QPointF(0, 64));
+    item->setSize(QSizeF(960, 576));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+
+    auto* scroll = screen->findChild<QQuickItem*>(QStringLiteral("publicContentScroll"));
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    auto* ring = screen->findChild<QQuickItem*>(QStringLiteral("publicContentFocusRing"));
+    auto* contactSupport = screen->findChild<QQuickItem*>(QStringLiteral("contactSupportButton"));
+    QVERIFY(scroll && play && ring && contactSupport);
+    QVERIFY2(scroll->property("contentHeight").toReal() > scroll->height(),
+             "the copy must overflow before the first leg");
+
+    // Enter the viewport only through a real Tab from Play. The viewport's own focus is never
+    // forced here, so a viewport that fails to rejoin the tab chain after overflow returns also
+    // fails this test.
+    const auto enterFromPlay = [&]() {
+        play->forceActiveFocus();
+        QTRY_VERIFY(play->hasActiveFocus());
+        QTest::keyClick(&window, Qt::Key_Tab);
+        QTRY_VERIFY2(scroll->hasActiveFocus(), "Tab from Play must enter overflowing copy");
+        QTRY_VERIFY2(ring->property("visible").toBool(),
+                     "the tabbed-to copy must show its focus ring");
+    };
+    enterFromPlay();
+
+    // Short ready copy: it fits, so focus must move to enabled Play before the tab stop goes.
+    client.setPublicGreeting(QStringLiteral("Welcome back."), QString(), true);
+    client.setPublicNotice(QString(), QString(), false);
+    window.grabWindow();
+    QTRY_VERIFY2(scroll->property("contentHeight").toReal() <= scroll->height(),
+                 "a short copy must fit without scrolling");
+    QTRY_VERIFY2(play->hasActiveFocus(), "short copy must hand focus to Play");
+    QVERIFY(effectivelyVisible(play));
+    QVERIFY(!ring->property("visible").toBool());
+    QVERIFY(!scroll->property("activeFocusOnTab").toBool());
+
+    // Loading: the fake still holds the old long text, but nothing stale may keep focus or a ring.
+    client.setPublicGreeting(mediumEnglish, QString(), true);
+    window.grabWindow();
+    QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
+    QTRY_VERIFY(scroll->property("activeFocusOnTab").toBool());
+    enterFromPlay();
+    client.setPublicContentStatus(QStringLiteral("loading"));
+    window.grabWindow();
+    QTRY_VERIFY2(!scroll->property("visible").toBool(), "loading must hide stale copy");
+    QCOMPARE(scroll->height(), 0.0);
+    QTRY_VERIFY2(play->hasActiveFocus(), "loading must hand focus to Play");
+    QVERIFY(effectivelyVisible(play));
+    QVERIFY(!ring->property("visible").toBool());
+
+    // Error: same vanished region, same handoff, no stale outline.
+    client.setPublicContentStatus(QStringLiteral("ready"));
+    window.grabWindow();
+    QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
+    QTRY_VERIFY(scroll->property("activeFocusOnTab").toBool());
+    enterFromPlay();
+    client.setPublicContentStatus(QStringLiteral("error"));
+    window.grabWindow();
+    QTRY_VERIFY2(!scroll->property("visible").toBool(), "error must hide stale copy");
+    QCOMPARE(scroll->height(), 0.0);
+    QTRY_VERIFY2(play->hasActiveFocus(), "error must hand focus to Play");
+    QVERIFY(effectivelyVisible(play));
+    QVERIFY(!ring->property("visible").toBool());
+
+    // Resize: the same copy fits the taller window, so Play takes focus and traversal skips copy.
+    client.setPublicContentStatus(QStringLiteral("ready"));
+    window.grabWindow();
+    QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
+    QTRY_VERIFY(scroll->property("activeFocusOnTab").toBool());
+    enterFromPlay();
+    window.resize(1400, 1000);
+    item->setSize(QSizeF(1400, 936));
+    window.grabWindow();
+    QTRY_VERIFY(scroll->property("contentHeight").toReal() <= scroll->height());
+    QTRY_VERIFY2(play->hasActiveFocus(), "a window that fits the copy must hand focus to Play");
+    QVERIFY(!ring->property("visible").toBool());
+    QVERIFY(!scroll->property("activeFocusOnTab").toBool());
+    QTest::keyClick(&window, Qt::Key_Tab, Qt::ShiftModifier);
+    QTRY_VERIFY2(!scroll->hasActiveFocus(),
+                 "Shift+Tab from Play must skip a viewport with nothing to scroll");
+
+    // Checking: Play is busy and disabled. A customer who tabbed into overflowing copy must still
+    // land on a visible enabled action when the copy stops scrolling; the ring may never vanish.
+    window.resize(960, 640);
+    item->setSize(QSizeF(960, 576));
+    client.setPublicGreeting(mediumEnglish, QString(), true);
+    client.setOutcomeExtras(QString(), true);
+    client.setHomeStatus(QStringLiteral("checking"));
+    window.grabWindow();
+    QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
+    QTRY_VERIFY(scroll->property("activeFocusOnTab").toBool());
+    QVERIFY(!play->property("enabled").toBool());
+    QVERIFY2(effectivelyVisible(contactSupport),
+             "the checking leg needs a visible enabled action to receive focus");
+
+    window.contentItem()->forceActiveFocus();
+    QTRY_VERIFY(!scroll->hasActiveFocus());
+    QTest::keyClick(&window, Qt::Key_Tab);
+    QTRY_VERIFY2(scroll->hasActiveFocus(), "Tab from the window must enter overflowing copy");
+    QTRY_VERIFY(ring->property("visible").toBool());
+
+    client.setPublicGreeting(QStringLiteral("Welcome back."), QString(), true);
+    client.setPublicNotice(QString(), QString(), false);
+    window.grabWindow();
+    QTRY_VERIFY2(scroll->property("contentHeight").toReal() <= scroll->height(),
+                 "the checking copy must stop scrolling");
+    QTRY_VERIFY2(contactSupport->hasActiveFocus(),
+                 "a busy Play must hand focus to the next visible enabled action");
+    QVERIFY(effectivelyVisible(contactSupport));
+    QVERIFY(contactSupport->property("enabled").toBool());
+    QVERIFY(!ring->property("visible").toBool());
+    QVERIFY(!scroll->property("activeFocusOnTab").toBool());
+}
+
 void TstUiScreens::homeShowsMoonlightsEndMessageVerbatim()
 {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -4735,6 +5404,52 @@ void TstUiScreens::waitingShowsNoQueuePositionOrCount()
     }
     QVERIFY2(!joined.contains(QRegularExpression(QStringLiteral("[0-9]"))),
              qPrintable(QStringLiteral("the wait draws a count: %1").arg(joined)));
+}
+
+// CUST-21/ADR-0171: while the wait is open the customer's own place is drawn in both approved
+// languages from the facade's properties; it follows the latest answer and leaves no row behind
+// when it clears. The stage pin above still holds: the stage line itself never carries a number.
+void TstUiScreens::waitingShowsTheCustomersPlaceInBothLanguages()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    FakeShellClient client;
+
+    QString error;
+    QScopedPointer<QObject> screen(connectingScreen(&engine, &client, &error));
+    QVERIFY2(screen, qPrintable(error));
+    client.setConnectStage(1);
+    client.setOutcomeExtras(QString(), false);
+
+    const QString englishTwo = QStringLiteral("You are number 2 in line.");
+    const QString englishOne = QStringLiteral("You are number 1 in line.");
+    const QString arabicTwo = QStringLiteral("أنت رقم 2 في قائمة الانتظار.");
+    const QString arabicOne = QStringLiteral("أنت رقم 1 في قائمة الانتظار.");
+
+    client.setQueuePlaceText(englishTwo, arabicTwo);
+    QVERIFY2(findVisibleTextItem(screen.data(), englishTwo), "Starting must show the place line");
+    QObject* arabic = itemNamed(screen.data(), QStringLiteral("queuePlaceArabic"));
+    QVERIFY2(arabic, "the Arabic line must exist under the English one");
+    QVERIFY(effectivelyVisible(arabic));
+    QCOMPARE(arabic->property("text").toString(), arabicTwo);
+    QCOMPARE(arabic->property("font").value<QFont>().family(), QString::fromLatin1(kArabicFamily));
+    QObject* row = itemNamed(screen.data(), QStringLiteral("queuePlace"));
+    QVERIFY(row);
+    QVERIFY(row->property("visible").toBool());
+
+    // Someone ahead started: the latest answer replaces the number in both languages, and the old
+    // line is gone rather than stacked.
+    client.setQueuePlaceText(englishOne, arabicOne);
+    QVERIFY(findVisibleTextItem(screen.data(), englishOne));
+    QVERIFY(!findVisibleTextItem(screen.data(), englishTwo));
+    QCOMPARE(arabic->property("text").toString(), arabicOne);
+
+    // Assigned or ended: the line clears, and its row goes with it (no empty gap in the column).
+    client.setQueuePlaceText(QString(), QString());
+    QVERIFY(!findVisibleTextItem(screen.data(), englishOne));
+    QVERIFY(!effectivelyVisible(arabic));
+    QVERIFY(!row->property("visible").toBool());
 }
 
 void TstUiScreens::connectingShowsCancelWhileItGoesAndTheNamedStallWhenItStops()

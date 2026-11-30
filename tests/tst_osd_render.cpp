@@ -28,6 +28,7 @@
 #include <QStringList>
 
 #include <cmath>
+#include <algorithm>
 
 #include "seathub/osd_renderer.h"
 #include "seathub/osd_compositor.h"
@@ -85,6 +86,23 @@ bool regionHasNearBlackPixel(const QImage& image, const QRect& region, int maxCh
         }
     }
     return false;
+}
+
+// The bounding box of every non-transparent pixel in `region`; a null rect when the region holds no
+// ink. Used by the greeting-fit cases to measure where the drawn glyph run actually starts and ends.
+QRect opaqueBounds(const QImage& image, const QRect& region)
+{
+    QRect bounds;
+    for (int y = region.top(); y <= region.bottom(); ++y) {
+        for (int x = region.left(); x <= region.right(); ++x) {
+            if (qAlpha(image.pixel(x, y)) == 0) {
+                continue;
+            }
+            const QRect pixel(x, y, 1, 1);
+            bounds = bounds.isNull() ? pixel : bounds.united(pixel);
+        }
+    }
+    return bounds;
 }
 
 // D-17's picture sheet: a plain white frame, a plain black frame, and a "busy" mid-grey noise
@@ -487,6 +505,221 @@ private slots:
         // Shown again, it gets a fresh ten seconds.
         compositor.showStartHint(true);
         QVERIFY(compositor.isStartHintActive());
+    }
+
+    // CUST-25 / ADR-0172: the greeting names the four shortcuts the engine already binds, passive
+    // in the Time left slot. Q opens the end dialog rather than ending at once (D-03, ADR-0169).
+    // The balance is not seeded here, so the first line carries no minutes at all - never a
+    // fabricated zero.
+    void startHintNamesTheFourShortcuts()
+    {
+        OsdCompositor compositor;
+        compositor.showStartHint(true);
+
+        const QStringList lines = compositor.startHintLines();
+        QCOMPARE(lines.size(), 5);
+        QCOMPARE(lines.at(0), QStringLiteral("Welcome."));
+        QCOMPARE(lines.at(1), QStringLiteral("Ctrl+Alt+Shift+Q opens the end dialog."));
+        QCOMPARE(lines.at(2), QStringLiteral("Ctrl+Alt+Shift+S shows stats."));
+        QCOMPARE(lines.at(3), QStringLiteral("Ctrl+Alt+Shift+X toggles full screen."));
+        QCOMPARE(lines.at(4), QStringLiteral("Ctrl+Alt+Shift+V pastes into the rig."));
+        QVERIFY2(!lines.join(QLatin1Char('\n')).contains(QStringLiteral("ends the session")),
+                 "the greeting must not tell the customer that Q ends the session");
+    }
+
+    // A resize only changes the geometry the hint is laid out in; it must never restart the
+    // ten seconds the hint was given when the stream began.
+    void aResizeDoesNotRestartTheStartHint()
+    {
+        OsdCompositor compositor;
+        qint64 now = 5000;
+        compositor.setClock([&now]() { return now; });
+        compositor.setWindowSize(1920, 1080);
+        compositor.showStartHint(true);
+        QVERIFY(compositor.isStartHintActive());
+
+        now += 9000;
+        compositor.setWindowSize(2560, 1440);
+        QVERIFY(compositor.isStartHintActive());
+
+        now += 1001;
+        QVERIFY(!compositor.isStartHintActive());
+    }
+
+    // 04-18 T2 (Sol W5, CR-07): at a width where the 15px block no longer fits between the two
+    // Time left insets, the whole greeting drops to the largest size that does fit and every line
+    // is right-aligned by its own advance. The composed and status-only bitmaps are bottom-aligned
+    // so the engine's own line is proved untouched.
+    void a_narrow_window_shrinks_the_greeting_before_it_clips()
+    {
+        QVERIFY(registerOsdFonts());
+        OsdCompositor compositor;
+        compositor.showStartHint(true);
+        QVERIFY(compositor.isStartHintActive());
+
+        const OsdSizes sizes = osdSizesFor(1080);
+        const QStringList lines = compositor.startHintLines();
+        QCOMPARE(lines.size(), 5);
+        const QFontMetricsF wideMetrics(osdFont(sizes.valuePx));
+        const QFontMetricsF floorMetrics(osdFont(13));
+        qreal wideAdvance = 0.0;
+        qreal floorAdvance = 0.0;
+        for (const QString& line : lines) {
+            wideAdvance = std::max(wideAdvance, wideMetrics.horizontalAdvance(line));
+            floorAdvance = std::max(floorAdvance, floorMetrics.horizontalAdvance(line));
+        }
+        QVERIFY2(wideAdvance > floorAdvance + 8.0,
+                 "the 15px and 13px blocks must differ enough for the fit to be observable");
+
+        const qreal outline = std::ceil(sizes.outlinePx);
+        const int inset = sizes.timeLeftInset;
+        // Below the 15px fit by a wide margin, above the 13px fit by one pixel: only the 13px
+        // block fits, and the 15px layout would start its widest line left of the inset.
+        const int width = static_cast<int>(
+            std::ceil((2.0 * inset) + (2.0 * outline) + floorAdvance + 1.0));
+        QVERIFY(width > 0);
+        QVERIFY(static_cast<qreal>(width - (2 * inset)) < wideAdvance);
+        compositor.setWindowSize(width, 1080);
+
+        const QString status = QStringLiteral("Poor connection to PC\nCheck your network");
+        auto* surface = OsdCompositor::rasterize(Overlay::OverlayStatusUpdate,
+                                                 status.toUtf8().constData(), true,
+                                                 SDL_Color{0xCC, 0, 0, 0xFF}, &compositor);
+        QVERIFY(surface != nullptr);
+        SDL_FreeSurface(surface);
+
+        const QImage composed = compositor.composedBottom();
+        QVERIFY(!composed.isNull());
+        const QImage statusOnly = renderOsdBottom(width, 1080, status, 0xFFCC0000,
+                                                  OsdTimeLeft{false, 0, false});
+        QVERIFY(!statusOnly.isNull());
+        QVERIFY(composed.height() >= statusOnly.height());
+
+        // Bottom-aligned: the engine's own bottom-left line is pixel-for-pixel the status-only one.
+        const QRect bottomBand(0, composed.height() - statusOnly.height(), composed.width(),
+                               statusOnly.height());
+        QCOMPARE(composed.copy(bottomBand).convertToFormat(QImage::Format_ARGB32),
+                 statusOnly.convertToFormat(QImage::Format_ARGB32));
+        QVERIFY(regionHasPixelNear(composed, QRect(0, bottomBand.top(), composed.width() / 2,
+                                                   bottomBand.height()),
+                                   qRgb(0xCC, 0, 0)));
+
+        const QRect hintRegion(0, 0, composed.width(), composed.height() - statusOnly.height());
+        QVERIFY(!hintRegion.isEmpty());
+        const QRect bounds = opaqueBounds(composed, hintRegion);
+        QVERIFY(!bounds.isNull());
+        // Every glyph lies between the two insets (the outline may smear a pixel past either).
+        QVERIFY2(bounds.left() >= inset - static_cast<int>(outline) - 1,
+                 qPrintable(QStringLiteral("hint starts at %1, left inset is %2")
+                                .arg(bounds.left()).arg(inset)));
+        QVERIFY(bounds.right() <= width - inset + static_cast<int>(outline) + 2);
+        QVERIFY2(bounds.right() >= width - inset - 10,
+                 "the trailing glyph of the longest line must reach the right inset");
+        // The widest line starts where the 13px advance puts it; a clipped 15px run would start
+        // a full (wideAdvance - floorAdvance) pixels further left.
+        const int expectedOrigin = width - inset - static_cast<int>(std::ceil(floorAdvance));
+        QVERIFY2(qAbs(bounds.left() - (expectedOrigin - static_cast<int>(outline))) <= 3,
+                 qPrintable(QStringLiteral("hint starts at %1, expected %2 for a complete 13px line")
+                                .arg(bounds.left()).arg(expectedOrigin - static_cast<int>(outline))));
+
+        // Each of the five lines shares the same right edge: right-aligned by its own advance.
+        QList<QPair<int, int>> bands;
+        bool inBand = false;
+        int bandTop = 0;
+        for (int y = 0; y < hintRegion.height(); ++y) {
+            bool hasInk = false;
+            for (int x = 0; x < composed.width() && !hasInk; ++x) {
+                hasInk = qAlpha(composed.pixel(x, y)) != 0;
+            }
+            if (hasInk && !inBand) {
+                inBand = true;
+                bandTop = y;
+            }
+            else if (!hasInk && inBand) {
+                inBand = false;
+                bands.append(qMakePair(bandTop, y - 1));
+            }
+        }
+        if (inBand) {
+            bands.append(qMakePair(bandTop, hintRegion.height() - 1));
+        }
+        QVERIFY2(bands.size() == 5,
+                 qPrintable(QStringLiteral("expected five hint lines, found %1").arg(bands.size())));
+        int leftmostRightEdge = composed.width();
+        int rightmostRightEdge = 0;
+        for (const QPair<int, int>& band : bands) {
+            const QRect lineBounds =
+                opaqueBounds(composed, QRect(0, band.first, composed.width(),
+                                             band.second - band.first + 1));
+            QVERIFY(!lineBounds.isNull());
+            leftmostRightEdge = std::min(leftmostRightEdge, lineBounds.right());
+            rightmostRightEdge = std::max(rightmostRightEdge, lineBounds.right());
+        }
+        QVERIFY2(rightmostRightEdge - leftmostRightEdge <= 8,
+                 qPrintable(QStringLiteral("line right edges differ by %1 px")
+                                .arg(rightmostRightEdge - leftmostRightEdge)));
+    }
+
+    // 04-18 T2 (Sol W5): below the 13px fit, the floor still starts each line at the left inset so
+    // the leading chord stays readable - only the tail clips - and the greeting is lifted above
+    // the engine's status band without moving that band's pixels.
+    void at_the_floor_the_chord_stays_visible_and_the_status_is_untouched()
+    {
+        QVERIFY(registerOsdFonts());
+        OsdCompositor compositor;
+        compositor.showStartHint(true);
+        QVERIFY(compositor.isStartHintActive());
+
+        const OsdSizes sizes = osdSizesFor(1080);
+        const QStringList lines = compositor.startHintLines();
+        QCOMPARE(lines.size(), 5);
+        const QFontMetricsF floorMetrics(osdFont(13));
+        qreal floorAdvance = 0.0;
+        for (const QString& line : lines) {
+            floorAdvance = std::max(floorAdvance, floorMetrics.horizontalAdvance(line));
+        }
+        const qreal chordAdvance = floorMetrics.horizontalAdvance(QStringLiteral("Ctrl+Alt+Shift+Q"));
+        const int inset = sizes.timeLeftInset;
+        const int width = inset + static_cast<int>(std::ceil(chordAdvance)) + 12;
+        // Below the 13px fit (the tail must clip) yet wide enough to show a shortcut's chord.
+        QVERIFY2(static_cast<qreal>(width - (2 * inset)) < floorAdvance - 4.0,
+                 "the width must be below the 13px fit");
+        QVERIFY2(width > inset + chordAdvance + 4.0,
+                 "the width must still leave room for a shortcut's chord");
+
+        compositor.setWindowSize(width, 1080);
+        const QString status = QStringLiteral("Poor connection to PC");
+        auto* surface = OsdCompositor::rasterize(Overlay::OverlayStatusUpdate,
+                                                 status.toUtf8().constData(), true,
+                                                 SDL_Color{0xCC, 0, 0, 0xFF}, &compositor);
+        QVERIFY(surface != nullptr);
+        SDL_FreeSurface(surface);
+
+        const QImage composed = compositor.composedBottom();
+        QVERIFY(!composed.isNull());
+        const QImage statusOnly = renderOsdBottom(width, 1080, status, 0xFFCC0000,
+                                                  OsdTimeLeft{false, 0, false});
+        QVERIFY(!statusOnly.isNull());
+        QVERIFY(composed.height() >= statusOnly.height());
+
+        const QRect bottomBand(0, composed.height() - statusOnly.height(), composed.width(),
+                               statusOnly.height());
+        QCOMPARE(composed.copy(bottomBand).convertToFormat(QImage::Format_ARGB32),
+                 statusOnly.convertToFormat(QImage::Format_ARGB32));
+        QVERIFY(regionHasPixelNear(composed, QRect(0, bottomBand.top(), composed.width() / 2,
+                                                   bottomBand.height()),
+                                   qRgb(0xCC, 0, 0)));
+
+        const QRect hintRegion(0, 0, composed.width(), composed.height() - statusOnly.height());
+        QVERIFY(!hintRegion.isEmpty());
+        const QRect bounds = opaqueBounds(composed, hintRegion);
+        QVERIFY(!bounds.isNull());
+        QVERIFY2(qAbs(bounds.left() - inset) <= 3,
+                 qPrintable(QStringLiteral("the floor starts at %1, left inset is %2")
+                                .arg(bounds.left()).arg(inset)));
+        QVERIFY2(bounds.right() >= width - 3,
+                 qPrintable(QStringLiteral("the clipped tail ends at %1, window is %2 wide")
+                                .arg(bounds.right()).arg(width)));
     }
 
     // `ui.md` §4: digits never jitter - every one of them has the same horizontal advance.

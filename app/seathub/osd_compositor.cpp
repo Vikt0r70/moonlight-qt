@@ -8,8 +8,10 @@
 #include <QPainter>
 #include <QPainterPath>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -246,6 +248,35 @@ bool OsdCompositor::isStartHintActive() const
     return true;
 }
 
+QStringList OsdCompositor::startHintLines() const
+{
+    return startHintLinesFor(snapshot());
+}
+
+void OsdCompositor::setStartHintMinutes(qint64 minutes)
+{
+    QMutexLocker locker(&m_mutex);
+    m_state.startHintMinutes = minutes < 0 ? -1 : minutes;
+}
+
+QStringList OsdCompositor::startHintLinesFor(const State& current) const
+{
+    // CUST-25 / ADR-0172: the greeting is passive text in the Time left slot. The four shortcuts
+    // are the engine's own existing bindings (Q/S/X/V); Q reaches the end dialog through the one
+    // ADR-0169 hook, so the greeting says it opens the dialog, never that it ends the session.
+    QStringList lines;
+    // D-07: an unknown balance draws no minutes sentence at all - never a fabricated zero. A
+    // genuine zero is known and shows as one.
+    lines << (current.startHintMinutes >= 0
+                  ? QStringLiteral("Welcome. %1 min left.").arg(current.startHintMinutes)
+                  : QStringLiteral("Welcome."));
+    lines << QStringLiteral("Ctrl+Alt+Shift+Q opens the end dialog.")
+          << QStringLiteral("Ctrl+Alt+Shift+S shows stats.")
+          << QStringLiteral("Ctrl+Alt+Shift+X toggles full screen.")
+          << QStringLiteral("Ctrl+Alt+Shift+V pastes into the rig.");
+    return lines;
+}
+
 QImage OsdCompositor::renderBottom(const State& current) const
 {
     const bool hintActive = isStartHintActive();
@@ -254,8 +285,9 @@ QImage OsdCompositor::renderBottom(const State& current) const
                                current.engineColor, current.timeLeft);
     }
 
-    // SC13 / ADR-0087: start-of-stream hint renders in the Time left slot (bottom-right)
-    // beside Moonlight's status text without hiding it.
+    // SC13 / ADR-0087, CUST-25 / ADR-0172: the greeting renders in the Time left slot
+    // (bottom-right), right-aligned as passive text, beside Moonlight's status text without
+    // hiding it.
     OsdTimeLeft noTimeLeft = current.timeLeft;
     noTimeLeft.visible = false;
 
@@ -263,15 +295,71 @@ QImage OsdCompositor::renderBottom(const State& current) const
                                   current.engineColor, noTimeLeft);
 
     const OsdSizes sizes = osdSizesFor(current.windowHeight);
-    const QFont hintFont = osdFont(sizes.valuePx);
-    const QFontMetricsF hintMetrics(hintFont);
-    const QString hintText = QStringLiteral("Ctrl+Alt+Shift+Q ends the session. Ctrl+Alt+Shift+S shows stats.");
-    const qreal hintWidth = hintMetrics.horizontalAdvance(hintText);
-    const qreal hintHeight = hintMetrics.height();
-    const qreal hintBlockHeight = hintHeight + sizes.timeLeftInset;
+    const QStringList hintLines = startHintLinesFor(current);
 
+    // CR-07 / Sol W5 (04-18): use the largest whole-pixel size in [13, valuePx] at which the widest
+    // line fits between the two Time left insets with the existing outline. Below the floor the
+    // floor itself is kept and every line starts at the left inset, so its leading chord stays
+    // readable and only the tail clips.
+    const qreal outlineAllowance = std::ceil(sizes.outlinePx);
+    const qreal usableWidth = std::max(
+        1.0, static_cast<qreal>(current.windowWidth) - (2.0 * sizes.timeLeftInset)
+                 - (2.0 * outlineAllowance));
+    auto widestAdvanceAt = [&hintLines](int pixelSize) {
+        const QFontMetricsF metrics(osdFont(pixelSize));
+        qreal widest = 0.0;
+        for (const QString& line : hintLines) {
+            widest = std::max(widest, metrics.horizontalAdvance(line));
+        }
+        return widest;
+    };
+
+    int hintPx = 13;
+    bool atFloor = true;
+    for (int candidate = sizes.valuePx; candidate >= 13; --candidate) {
+        if (widestAdvanceAt(candidate) <= usableWidth) {
+            hintPx = candidate;
+            atFloor = false;
+            break;
+        }
+    }
+
+    const QFont hintFont = osdFont(hintPx);
+    const QFontMetricsF hintMetrics(hintFont);
+    const qreal lineHeight = hintMetrics.height();
+    const qreal hintBlockHeight =
+        (lineHeight * static_cast<qreal>(hintLines.size())) + sizes.timeLeftInset;
+
+    // Each line is right-aligned by its own advance, clamped at the left inset; at the floor every
+    // line starts there instead. The status span is measured in the engine's own status font so a
+    // shared row is only left as-is when the two spans really fit side by side.
+    QList<qreal> hintXs;
+    qreal leftmostHintX = std::numeric_limits<qreal>::max();
+    for (const QString& line : hintLines) {
+        qreal x = static_cast<qreal>(sizes.timeLeftInset);
+        if (!atFloor) {
+            x = std::max(x, static_cast<qreal>(current.windowWidth) - sizes.timeLeftInset
+                                - hintMetrics.horizontalAdvance(line));
+        }
+        hintXs.append(x);
+        leftmostHintX = std::min(leftmostHintX, x);
+    }
+
+    qreal statusWidth = 0.0;
+    if (!base.isNull() && !current.engineText.isEmpty()) {
+        const QFontMetricsF statusMetrics(osdFont(sizes.statusPx));
+        const QStringList statusLines = current.engineText.split(QLatin1Char('\n'));
+        for (const QString& line : statusLines) {
+            statusWidth = std::max(statusWidth, statusMetrics.horizontalAdvance(line));
+        }
+    }
+    const bool statusSharesRows =
+        !base.isNull() && statusWidth > 0.0 && leftmostHintX < statusWidth;
+
+    const qreal statusReserve = statusSharesRows ? static_cast<qreal>(base.height()) : 0.0;
     const int targetHeight = static_cast<int>(std::ceil(std::max(
-        base.isNull() ? 0.0 : static_cast<qreal>(base.height()), hintBlockHeight)));
+        base.isNull() ? 0.0 : static_cast<qreal>(base.height()),
+        hintBlockHeight + statusReserve)));
 
     if (targetHeight <= 0) {
         return QImage();
@@ -288,10 +376,13 @@ QImage OsdCompositor::renderBottom(const State& current) const
         painter.drawImage(0, targetHeight - base.height(), base);
     }
 
-    const qreal baselineY = static_cast<qreal>(targetHeight) - sizes.timeLeftInset - hintMetrics.descent();
-    const qreal x = static_cast<qreal>(current.windowWidth) - sizes.timeLeftInset - hintWidth;
-
-    paintHintText(painter, QPointF(x, baselineY), hintFont, hintText, kOsdValue, sizes.outlinePx);
+    qreal baselineY = static_cast<qreal>(targetHeight) - statusReserve - sizes.timeLeftInset
+        - hintMetrics.descent();
+    for (int i = hintLines.size() - 1; i >= 0; --i) {
+        paintHintText(painter, QPointF(hintXs.at(i), baselineY), hintFont, hintLines.at(i),
+                      kOsdValue, sizes.outlinePx);
+        baselineY -= lineHeight;
+    }
 
     return image;
 }

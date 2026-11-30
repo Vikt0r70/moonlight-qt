@@ -27,6 +27,7 @@
 #include <QObject>
 #include <QString>
 
+#include <functional>
 #include <memory>
 
 class QWindow;
@@ -71,6 +72,20 @@ public:
     /// end. A fake ends its own sequence.
     virtual void interrupt() = 0;
 
+    /// CUST-22 / ADR-0176: open the one end question. `owner` is the Qt window to own it when no
+    /// stream window exists yet (the connecting phase); the adapter asks its own Qt thread only.
+    /// Returns true when a question was opened or is already open; false when this adapter cannot
+    /// ask (no owner and no stream window), so the caller can try its own route instead.
+    virtual bool requestEndChoice(QWindow* owner = nullptr)
+    {
+        Q_UNUSED(owner);
+        return false;
+    }
+
+    /// CUST-22 / ADR-0176: stop the local stream once its End has been persisted and the first
+    /// POST dispatched. The adapter retries a refused quit event on its own next SDL event.
+    virtual void stopAfterEndDispatched() {}
+
     /// ADR-0045: composite the HUD bitmap into the running stream's own swapchain.
     ///
     /// A null surface hides the overlay. A non-null surface is `SDL_PIXELFORMAT_ARGB8888`, owns
@@ -93,6 +108,27 @@ signals:
     void quitStarting();
     void sessionFinished(int portTestResult);
     void readyForDeletion();
+
+    /// CUST-22 / ADR-0176: the customer answered the one end question. `hold` is exactly the
+    /// boolean the End carries (`SessionEndRequest.hold`); it is emitted once per answer and never
+    /// for a dismissal. Emitted on the Qt thread.
+    void endChoiceAnswered(bool hold);
 };
 
 Q_DECLARE_METATYPE(PairedHostPtr)
+
+namespace seathub {
+
+/// CUST-22 / ADR-0176: the adapter-side presentation of the one end question when no stream window
+/// exists yet. Declared here (the seam the facade may call) and defined in
+/// `moonlight_engine_session.cpp`, so the dialog's Windows code stays inside the adapter and the
+/// facade never includes it. Returns true when the question is open; `answered` runs once, on the
+/// Qt thread, only for a real answer (never a dismissal).
+bool showEndChoiceOnQtOwner(QWindow* owner, const std::function<void(bool)>& answered);
+
+/// Close any open question without an answer (CUST-22 / ADR-0176, R4 F13). Inert when none is open
+/// and on non-Windows builds. Called when an attempt ends or a new one starts, so a stale question
+/// can never outlive its stream.
+void dismissEndChoice();
+
+} // namespace seathub

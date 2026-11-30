@@ -72,11 +72,20 @@ public:
     /// HUD's own publish path (Plan 14) - both draw from the one recorded state.
     QImage composedBottom() const;
 
-    /// Start-of-stream on-screen hint (SC13 / ADR-0087):
-    /// displayed for 10 seconds in the Time left slot:
-    /// "Ctrl+Alt+Shift+Q ends the session. Ctrl+Alt+Shift+S shows stats."
+    /// Start-of-stream greeting (SC13 / ADR-0087, CUST-25 / ADR-0172): displayed for 10 seconds in
+    /// the Time left slot as passive text - the customer's known minutes (when known) and the four
+    /// in-stream shortcuts. Read-only: nothing here is a control, and Q opens the end dialog.
     void showStartHint(bool show = true);
     bool isStartHintActive() const;
+
+    /// The greeting's own lines, in draw order: the welcome line (with the known balance when one
+    /// was seeded) and one line per shortcut. Public so the content is pinned without a screen.
+    QStringList startHintLines() const;
+
+    /// The customer's own known server balance for the greeting's welcome line. `-1` (the default,
+    /// and the state of every new session) means "not known" and draws no minutes at all; `0` is a
+    /// genuine zero and shows. Presentation only: it never feeds Time left (D-11/D-16).
+    void setStartHintMinutes(qint64 minutes);
 
 private:
     struct State
@@ -89,9 +98,12 @@ private:
         QStringList enabledStatsLabels;
         bool startHintActive = false;
         qint64 startHintTimestamp = 0;
+        qint64 startHintMinutes = -1;
     };
 
     QImage renderBottom(const State& current) const;
+    /// The greeting's lines for one state snapshot (the one owner of the wording).
+    QStringList startHintLinesFor(const State& current) const;
 
     SDL_Surface* rasterizeInstance(Overlay::OverlayType type, const char* text, bool enabled,
                                     SDL_Color color);

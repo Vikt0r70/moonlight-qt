@@ -28,6 +28,7 @@
 #include "region.h"
 #include "reporting_consent.h"
 #include "session_lifecycle.h"
+#include "engine_session.h"
 #include "settings_bridge.h"
 #include "stream_record.h"
 #include "stream_stats.h"
@@ -122,6 +123,12 @@ QString stageLine(int stage)
         return QString();
     }
 }
+
+// `docs/spec/copy.md:666-669` (CUST-21, ADR-0171), verbatim: the live queue place in both approved
+// scripts. `%1` is the server's own one-based `Session.queue_place`; the client never computes,
+// caches or orders it, and never names the queue's length or another customer's place.
+const char* kQueuePlaceLine = "You are number %1 in line.";
+const char* kQueuePlaceLineArabic = "أنت رقم %1 في قائمة الانتظار.";
 
 // The connecting stage a session state belongs to, from the states `docs/spec/state-machines.md`
 // lists: the rig is being found and prepared (stage 1), the rig is ready and this client pairs and
@@ -855,6 +862,14 @@ SeatHubClient::SeatHubClient(QObject* parent)
             this, &SeatHubClient::handleTeardownFailed);
     connect(m_teardown, &TeardownController::endAnswered,
             this, &SeatHubClient::handleTeardownEndAnswered);
+    connect(m_teardown, &TeardownController::endDispatched,
+            this, &SeatHubClient::handleEndDispatched);
+
+    // CUST-22 / ADR-0176: the answer signal belongs to whichever engine the lifecycle attaches -
+    // production attaches one after pairing, tests attach fakes directly - so the connection is
+    // remade on every attach instead of only at the production attach site.
+    connect(m_session, &SessionLifecycle::upstreamSessionChanged,
+            this, &SeatHubClient::onUpstreamSessionChanged);
 
     // D-33: the horizon is the only locally enforced end.
     connect(m_horizon, &AuthorizedThroughTimer::horizonReached,
@@ -1048,6 +1063,9 @@ void SeatHubClient::beginSession(const QString& sessionId)
     }
 
     setAttachedSession(sessionId);
+    // CUST-22 / ADR-0176 (R4 F13, R6 F2): a question left open by the attempt before this one is
+    // dismissed before any per-attempt flag is cleared. Nothing from it may bleed into this Play.
+    seathub::dismissEndChoice();
     setAttachedSessionEnded(false);
     // ADR-0074 HI02/HI06: the delivered-time clock is bound to this app's own new session and the
     // signed-in account (still empty on a customer's very first Play until `GET /api/me` answers;
@@ -1059,6 +1077,12 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // O01: whether the customer quit, and whether the engine named a failure, are facts about one
     // attempt. A quit or a failure of the attempt before this one never colours this one's end.
     m_customerQuit = false;
+    // ADR-0176: an answer belongs to exactly one stream, like the quit above. A dismissal writes
+    // nothing, so an unanswered attempt ends up with no `hold` on the wire.
+    m_endChoiceHas = false;
+    m_endChoiceHold = false;
+    m_endDispatchedForAttempt = false;
+    m_endStopRequested = false;
     m_engineFailed = false;
     m_engineLaunchReason = EngineLaunchReason::Started;
     if (!m_playSummaryPending) {
@@ -1245,7 +1269,121 @@ EndReport SeatHubClient::newEndReport() const
 {
     EndReport report;
     report.customerQuit = endIsCustomerQuit();
+    // CUST-22 / ADR-0176: the customer's answer to the one end question, when this attempt has one.
+    // Unanswered attempts (engine failure, network end, teardown) carry no `hold` at all, which is
+    // what keeps the server's legacy behaviour for them (the field is optional on the wire).
+    if (m_endChoiceHas) {
+        report.hasHold = true;
+        report.hold = m_endChoiceHold;
+    }
     return report;
+}
+
+void SeatHubClient::adoptEndChoice(bool hold)
+{
+    // One answer per attempt: a second signal from the same stream cannot overwrite the first, and
+    // `beginSession()` clears both fields for the next stream.
+    if (m_endChoiceHas) {
+        return;
+    }
+    m_endChoiceHas = true;
+    m_endChoiceHold = hold;
+}
+
+void SeatHubClient::onUpstreamSessionChanged()
+{
+    if (m_engineAnswerConnection) {
+        disconnect(m_engineAnswerConnection);
+        m_engineAnswerConnection = QMetaObject::Connection();
+    }
+    EngineSession* engine = qobject_cast<EngineSession*>(m_session->upstreamSession());
+    if (engine) {
+        m_engineAnswerConnection = connect(engine, &EngineSession::endChoiceAnswered, this,
+                                           &SeatHubClient::handleEndChoiceAnswered);
+    }
+}
+
+void SeatHubClient::markCustomerDeliberateEnd()
+{
+    // ADR-0170 decision 3: a deliberate End is the customer's own quit, never a failed attempt. Set
+    // before any report is built - `newEndReport()` reads it and adds `customerQuit`.
+    m_customerQuit = true;
+    m_manualEndObserved.store(true);
+}
+
+void SeatHubClient::handleEndChoiceAnswered(bool hold)
+{
+    // CUST-22 / ADR-0176 (R4 F12, R6): drop a late answer before adopting it. Either this attempt's
+    // End is already on the wire (an independent end, a retry, a stop), or the session guard was
+    // claimed while this answer was in flight; adopting then would send a second End and spend a
+    // retry claim that belongs to the end already dispatched.
+    if (m_endDispatchedForAttempt || (inControlPlaneSession() && !m_teardownGuard.markStarted())) {
+        qCInfo(seathubClient) << "end answer dropped: this attempt's End is already on the wire";
+        return;
+    }
+    adoptEndChoice(hold);
+    dispatchCustomerEnd();
+    if (m_endStopRequested) {
+        return;
+    }
+    if (!inControlPlaneSession()) {
+        // No server End to dispatch; the local session still stops once.
+        m_endStopRequested = true;
+        interrupt();
+        return;
+    }
+    // Both phases wait for `endDispatched()`: connecting has no stream to stop but still cancels
+    // only after the End POST is on the wire; streaming stops the adapter then. This keeps the
+    // ordering guarantee identical in both phases.
+}
+
+void SeatHubClient::dispatchCustomerEnd()
+{
+    if (m_endDispatchedForAttempt) {
+        return;
+    }
+    m_endDispatchedForAttempt = true;
+    markCustomerDeliberateEnd();
+    if (!inControlPlaneSession()) {
+        // The tracer and other token-less paths have no server End to carry the choice; the local
+        // stream still ends once.
+        m_endStopRequested = false;
+        return;
+    }
+    // R4 F12: the duplicate End claim was made by `handleEndChoiceAnswered()` before this call, in
+    // the same order as every other End. The outbox writes the answer with that one claim.
+    EndReport report = newEndReport();
+    const bool durable = m_endOutbox.put(m_sessionId, m_accountId, false, report);
+    if (!durable) {
+        qCWarning(seathubClient)
+            << "end outbox write failed - this End has no durable record:" << m_sessionId;
+        rememberUnconfirmedEnd(m_sessionId, false, report);
+    }
+    setHomeStatus(QString::fromLatin1(kHomeEnding));
+    m_teardown->teardown(m_sessionId, m_clientUuid, false, report);
+}
+
+void SeatHubClient::handleEndDispatched(const QString& sessionId)
+{
+    // Only the customer's answered question stops anything. Every other teardown (a pairing
+    // failure, a pre-stream End, cleanup) owns its own state transition; this signal is the
+    // dialog's post-dispatch handoff and nothing else.
+    if (!m_endChoiceHas || sessionId != m_sessionId || m_endStopRequested) {
+        return;
+    }
+    m_endStopRequested = true;
+    EngineSession* engine = qobject_cast<EngineSession*>(m_session->upstreamSession());
+    if (m_streamStarted && engine) {
+        // The End (with the answer) is on the wire; now the local stream may stop. A 500 answer
+        // later leaves the customer at Home and the outbox replays this exact body.
+        engine->stopAfterEndDispatched();
+    } else if (!m_streamStarted) {
+        interrupt();
+        // R7 F2 (WR-32): the pre-engine interrupt can leave Home "ready" (its teardown path resets
+        // the status) while this End is still on the wire. The answered End owns Home until the
+        // server answers, so put the outbox's "ending" label back after the interrupt.
+        updateHomeStatusForEndOutbox();
+    }
 }
 
 bool SeatHubClient::isLateStepOfEndedSession(const QString& sessionId) const
@@ -1336,6 +1474,9 @@ void SeatHubClient::endAttachedSessionBeforeStream(bool failed)
 // (`failed: true` plus this report) and the idempotent End endpoint are unchanged.
 void SeatHubClient::endPreStreamSessionWithReport(const EndReport& report)
 {
+    // CUST-22 / ADR-0176 (R4 F13, R6 F2): this attempt ends here. Close the question before the
+    // guard is claimed, so a refused or already-claimed End never leaves a live question.
+    seathub::dismissEndChoice();
     if (!m_teardownGuard.markStarted()) {
         // This session's teardown was already claimed - by `handleReadyForDeletion()` or by an
         // earlier call here for the same session - and is already running (T-06.6-50).
@@ -1943,6 +2084,31 @@ void SeatHubClient::setStageText(const QString& text)
     emit stageTextChanged();
 }
 
+void SeatHubClient::setQueuePlace(int place)
+{
+    if (place > 0
+        && (m_waitEnded || m_connectFailed || m_sessionEnded || m_connectStage >= kStageStream)) {
+        // CR-01: the wait is over - authorization confirmed a pairing target, a non-empty
+        // `started_at` shows the server assigned a PC, a failure stopped connecting, the session
+        // ended, or the stepper reached the stream stage. A read issued before that point can still
+        // arrive; it must not put the number back. A clear is always applied, so this guard can
+        // never strand the line on screen.
+        return;
+    }
+    // The latest answer's own place, or nothing. `queue_place` is null outside a live wait, and
+    // absent, null, malformed and nonpositive all arrive here as 0: never a drawn "0". Both
+    // languages move together, so the view can never show one script without the other.
+    const QString text = place > 0 ? QString::fromLatin1(kQueuePlaceLine).arg(place) : QString();
+    const QString arabic = place > 0 ? QString::fromUtf8(kQueuePlaceLineArabic).arg(place) : QString();
+    if (m_queuePlaceText == text && m_queuePlaceTextArabic == arabic) {
+        return;
+    }
+    qCInfo(seathubClient) << "queue place ->" << place;
+    m_queuePlaceText = text;
+    m_queuePlaceTextArabic = arabic;
+    emit queuePlaceTextChanged();
+}
+
 void SeatHubClient::advanceConnectStage(int stage)
 {
     // Forward only, and silent when nothing changed: a late reply that reports an earlier state, or a
@@ -1985,6 +2151,10 @@ void SeatHubClient::raiseConnectFailure(const SeatHubFailure& failure, const QSt
         qCInfo(seathubClient) << "connecting already stopped; not replacing what the customer reads";
         return;
     }
+
+    // CUST-21: a wait-ending error ends the wait; nothing about the place is drawn under a stage
+    // that has stopped.
+    setQueuePlace(0);
 
     // Raw diagnostic text stays in the local failure object, never in the shipping tee.
     if (!failure.diagnostic.isEmpty()) {
@@ -2032,6 +2202,11 @@ void SeatHubClient::raiseConnectFailure(const SeatHubFailure& failure, const QSt
 
 void SeatHubClient::resetConnecting()
 {
+    // CUST-21: leaving connecting (a Cancel, a new attempt, a retry's own end) takes the place line
+    // with it, and a new attempt starts a new wait. Before the guard below, because a place can be
+    // showing while no stage is set.
+    m_waitEnded = false;
+    setQueuePlace(0);
     if (m_connectStage == 0 && m_stageText.isEmpty()) {
         return;
     }
@@ -2510,8 +2685,7 @@ void SeatHubClient::interrupt()
     //
     // O01: whichever branch runs, this is the customer's own quit. It is remembered for the
     // attempt, so the end that follows (the engine's, below) is never reported as a failure.
-    m_customerQuit = true;
-    m_manualEndObserved.store(true, std::memory_order_relaxed);
+    markCustomerDeliberateEnd();
     if (!m_session->active()) {
         cancelPairingBeforeJournalClose(m_pairing);
         finishPlay(QStringLiteral("cancelled"), QStringLiteral("cancelled"), m_lastFailedStep);
@@ -2529,6 +2703,34 @@ void SeatHubClient::interrupt()
     // teardown runs from `handleReadyForDeletion()`, because the documented order is
     // stop the stream, destroy the SDL window, and only then close the session server-side.
     m_session->interrupt();
+}
+
+bool SeatHubClient::requestEndChoice(QWindow* owner)
+{
+    // CUST-22: the one route for every deliberate exit. Before a control-plane session exists (the
+    // local tracer) there is no End to carry a choice, so the plain local end is correct. While
+    // connecting or streaming, the question is asked; a failed prompt is not turned into a
+    // consent-free quit.
+    if (!inControlPlaneSession()) {
+        interrupt();
+        return false;
+    }
+    if (m_endChoiceHas) {
+        // One attempt, one question: a second Q or X while the answer is being handled must not
+        // open a second prompt or send a second End.
+        return true;
+    }
+    EngineSession* engine = m_session ? qobject_cast<EngineSession*>(m_session->upstreamSession())
+                                      : nullptr;
+    QWindow* window = owner ? owner : m_hostWindow;
+    if (engine && engine->requestEndChoice(window)) {
+        return true;
+    }
+    // The engine adapter does not exist yet (pairing/prep) or cannot ask: the same dialog, owned by
+    // the visible Qt window. Its definition still lives in the adapter.
+    return seathub::showEndChoiceOnQtOwner(window, [this](bool hold) {
+        handleEndChoiceAnswered(hold);
+    });
 }
 
 QString SeatHubClient::signInFailureText(const ControlPlaneResult& result, QString* reference)
@@ -3177,6 +3379,91 @@ void SeatHubClient::applyWalletResult(quint64 epoch, const ControlPlaneResult& r
     }
 }
 
+namespace {
+
+// `2026-11-30T01:00:00+03:00` -> `01:00`. Deliberately string surgery, never QDateTime: the instant
+// is already Asia/Amman wall time with its offset supplied by the server, and converting it to this
+// PC's clock or zone is exactly what the design forbids. The parse step guarantees the shape, so
+// only the supplied HH:mm is read here.
+QString suppliedClockTime(const QString& instant)
+{
+    const int separator = instant.indexOf(QLatin1Char('T'));
+    if (separator <= 0 || instant.size() < separator + 6) {
+        return QString();
+    }
+    const QString time = instant.mid(separator + 1, 5);
+    return time.at(2) == QLatin1Char(':') ? time : QString();
+}
+
+}  // namespace
+
+void SeatHubClient::refreshPublicContent()
+{
+    if (!m_signedIn) {
+        return;
+    }
+
+    startNetworkThreads();
+
+    // The newest read wins: a slow earlier answer that lands after a later one is dropped, never
+    // shown over fresher text.
+    const quint64 read = ++m_publicContentRead;
+    const quint64 epoch = m_authEpoch;
+    setPublicContentStatus(QStringLiteral("loading"));
+    m_controlPlane->fetchPublicContent([this, read, epoch](const ControlPlaneResult& result) {
+        onClientThread(this, [this, read, epoch, result]() {
+            applyPublicContentResult(read, epoch, result);
+        });
+    });
+}
+
+void SeatHubClient::applyPublicContentResult(quint64 read, quint64 epoch,
+                                             const ControlPlaneResult& result)
+{
+    if (read != m_publicContentRead || epoch != m_authEpoch || !m_signedIn) {
+        return;
+    }
+
+    PublicContent content;
+    if (!result.ok || !PublicContent::parse(result.body, &content)) {
+        // A failed or malformed read never leaves yesterday's text looking current, and it never
+        // blocks Play: only the content surface changes, and only to empty.
+        m_publicContent = PublicContent();
+        setPublicContentStatus(QStringLiteral("error"));
+        emit publicContentChanged();
+        return;
+    }
+
+    m_publicContent = content;
+    setPublicContentStatus(QStringLiteral("ready"));
+    emit publicContentChanged();
+}
+
+void SeatHubClient::setPublicContentStatus(const QString& status)
+{
+    if (m_publicContentStatus == status) {
+        return;
+    }
+    m_publicContentStatus = status;
+    emit publicContentStatusChanged();
+}
+
+QString SeatHubClient::supportAvailabilityText() const
+{
+    if (m_publicContentStatus != QLatin1String("ready") || !m_publicContent.supportHours.present) {
+        return QString();
+    }
+    const QString clock = suppliedClockTime(m_publicContent.supportHours.nextChangeAt);
+    if (clock.isEmpty()) {
+        return QString();
+    }
+    // The approved banner copy (`docs/spec/copy.md:980`): the supplied HH:mm is shown exactly as
+    // the server gave it, in Asia/Amman wall time, never converted to this PC's zone.
+    return m_publicContent.supportHours.isOpen
+               ? QStringLiteral("Support is open until %1.").arg(clock)
+               : QStringLiteral("Support is closed until %1 - leave a message.").arg(clock);
+}
+
 void SeatHubClient::setBalance(qint64 minutes)
 {
     m_balanceMinutes = minutes;
@@ -3368,6 +3655,10 @@ void SeatHubClient::handleConnectionStarted()
     // registered; the 1 Hz heartbeat re-publishes and the stream picks Time left up on its first
     // eligible read.
     m_hud.beginSession();
+    // CUST-25 / ADR-0172: the greeting carries this session's own known server balance, the same
+    // value/known pair Time left is seeded from below (never a separate read, never derived from
+    // time). Unknown stays the compositor's -1 sentinel and draws no minutes sentence at all.
+    m_hud.compositor().setStartHintMinutes(m_balanceKnown ? m_balanceMinutes : -1);
     // SC13: the start hint shows for 10 seconds in the HUD's Time left slot; the HUD's 1 Hz
     // heartbeat publishes it and hides it again when it expires.
     m_hud.compositor().showStartHint(true);
@@ -3830,6 +4121,21 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     if (!session.hostId.isEmpty()) {
         SeatHubTelemetry::setSession(m_sessionId, session.hostId);
     }
+
+    // CUST-21/ADR-0171: the place is the latest answer's own. The server sends it only while the
+    // session is a present hostless wait and nulls it otherwise, so an answer without one clears
+    // the line here - the client keeps no copy and no ordering across answers.
+    //
+    // CUST-21/T4: a non-empty `started_at` is the assignment fact - the single-OS attach keeps the
+    // session PREPARING and stamps it (`lifecycle.py:815-829`) - so the wait is over even though
+    // this answer still says PREPARING. Latch the bit before the place is applied: this answer's
+    // own place is null, and a positive read issued before the attach is refused by
+    // `setQueuePlace()`. A missing place alone never latches: a hostless wait keeps no
+    // `started_at` while its presence deadline lapses, and its rank may return next refresh.
+    if (!session.startedAt.isEmpty()) {
+        m_waitEnded = true;
+    }
+    setQueuePlace(session.queuePlace);
 
     // The connecting stages are the session's own state, as the control plane reports it.
     if (m_appState == QLatin1String(kStateConnecting)) {
@@ -4294,6 +4600,15 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
     // way whether or not a poll happened to read READY first.
     advanceConnectStage(kStageStream);
 
+    // CUST-22 / ADR-0176 (R4 F1): the customer answered the question while connecting, and that
+    // attempt's End is already on the wire. Starting the engine now would stream the session the
+    // customer just ended.
+    if (m_endDispatchedForAttempt) {
+        qCInfo(seathubClient)
+            << "pairing completed after this attempt's End was dispatched; not starting the stream";
+        return;
+    }
+
     // Pairing is done, so the stream may start. The engine session was attached by
     // `handleHostResolved()`, which the seam emitted ahead of this; when it could not be built -
     // a host that is not a paired record, or an application list that names no single application
@@ -4418,6 +4733,9 @@ void SeatHubClient::handleHostResolved(const QString& sessionId, const PairedHos
     m_hud.compositor().setEnabledStatsLabels(m_settings->enabledStatsLabels());
 
     m_engineSession = engine;
+    // CUST-22 / ADR-0176: the one answer connection is made in `onUpstreamSessionChanged()`, which
+    // also disconnects the previous attempt's before connecting this one (R4 F7). A second direct
+    // connection here would adopt the same answer twice.
     m_session->attachSession(engine);
 }
 
@@ -4555,6 +4873,13 @@ void SeatHubClient::handleAuthorizationGranted()
     // D-11: a real authorization means the rig has a pairing target - the session has moved past
     // the 409 "not ready yet" polls that are `preparing_rig`, whether or not a PIN has arrived yet.
     m_liveness->setStage(QStringLiteral("pairing"));
+
+    // CUST-21/CR-01: the same authorization means the session has left the wait, and pairing stops
+    // polling once authorized - no session answer that would clear the line is guaranteed to
+    // arrive before the stream starts. The place goes now, and the guard in `setQueuePlace()` keeps
+    // a read issued before this point from restoring it.
+    m_waitEnded = true;
+    setQueuePlace(0);
 }
 
 void SeatHubClient::handleVideoStatsParsed(VideoStats stats)

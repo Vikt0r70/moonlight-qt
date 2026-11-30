@@ -56,6 +56,11 @@ QJsonObject reportToJson(const EndReport& report)
         object.insert(QStringLiteral("port_test"), report.portTest);
     }
     object.insert(QStringLiteral("customer_quit"), report.customerQuit);
+    // CUST-22: the dialog's answer, stored as a real boolean only when the customer gave one. An
+    // entry written before this key existed has none, and reads back as "no answer" - never Hold.
+    if (report.hasHold) {
+        object.insert(QStringLiteral("hold"), report.hold);
+    }
     return object;
 }
 
@@ -71,6 +76,13 @@ EndReport reportFromJson(const QJsonObject& object)
     report.attemptStep = object.value(QStringLiteral("attempt_step")).toString();
     report.portTest = object.value(QStringLiteral("port_test")).toObject();
     report.customerQuit = object.value(QStringLiteral("customer_quit")).toBool(false);
+    // CUST-22: an entry written before the answer existed has no `hold` key at all, which must stay
+    // distinct from an explicit `false` - so the key's presence, and its type, decide `hasHold`.
+    const QJsonValue hold = object.value(QStringLiteral("hold"));
+    if (hold.isBool()) {
+        report.hasHold = true;
+        report.hold = hold.toBool();
+    }
     return report;
 }
 

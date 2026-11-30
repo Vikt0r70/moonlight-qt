@@ -9,10 +9,36 @@
 #include "backend/nvcomputer.h"
 #include "backend/nvhttp.h"
 #include "backend/nvpairingmanager.h"
+// `streaming/session.h` must precede `quit_key_hook.h`: the hook calls `Session::get()` inline and
+// deliberately includes no engine header (the fork's closed include list, AGENTS.md). This is the
+// adapter's own translation unit, one of the few allowed to include the engine.
 #include "streaming/session.h"
+#include "end_choice_dialog.h"
+#include "end_choice_trigger.h"
+#include "quit_key_hook.h"
 #include "stream_window_name.h"
 
 Q_LOGGING_CATEGORY(seathubEngine, "seathub.engine")
+
+namespace {
+
+/// ADR-0169: the one consumer of the engine's quit-key hook. The engine calls this from the thread
+/// that owns the stream window; the question is opened through a queued call (`end_choice_trigger.h`),
+/// because by the time the engine is running that thread is inside `Session::exec()` and Qt only
+/// processes events at its own `processEvents` points. No target means the engine's own quit runs
+/// unchanged.
+MoonlightEngineSession* g_quitKeyTarget = nullptr;
+
+bool handleQuitKey()
+{
+    if (g_quitKeyTarget == nullptr) {
+        return false;
+    }
+    seathub::queueEndChoice(g_quitKeyTarget);
+    return true;
+}
+
+} // namespace
 
 MoonlightPairedHost::MoonlightPairedHost(NvHTTP& http, const QString& serverInfo)
     : m_computer(new NvComputer(http, serverInfo))
@@ -176,32 +202,142 @@ void MoonlightEngineSession::run(QWindow* window)
 {
     // Blocks for the whole stream and pumps the Qt event loop itself - upstream's own contract,
     // and the reason the control-plane objects own a thread (see `SeatHubClient`'s header).
+    //
+    // CUST-22 / ADR-0169 / ADR-0176: this is the one engine run, and the end question is bound to
+    // it. The hook is installed before the engine starts (the engine checks it on `KeyComboQuit`),
+    // the answer sink is bound once so the Q, the stream's X and the Qt-path callers all reach the
+    // same recipient, and the shown-window watch is registered before `exec()` because the stream
+    // window's SHOWN event fires as the engine creates it.
+    g_quitKeyTarget = this;
+    seathub::QuitKeyHook::install(&handleQuitKey);
+    seathub::EndChoiceDialog::beginRun([this](bool hold) {
+        // The one boolean the End will carry. The facade records it, claims the attempt, saves the
+        // End and starts its first POST before it asks the adapter to stop (ADR-0176 dispatch
+        // order), so this sink never stops the stream itself.
+        emit endChoiceAnswered(hold);
+    });
+    SDL_AddEventWatch(&seathub::EndChoiceDialog::watchEvent, nullptr);
+
     m_engine->exec(window);
+
+    SDL_DelEventWatch(&seathub::EndChoiceDialog::watchEvent, nullptr);
+    seathub::EndChoiceDialog::endRun();
+    seathub::QuitKeyHook::uninstall(&handleQuitKey);
+    g_quitKeyTarget = nullptr;
+}
+
+bool MoonlightEngineSession::requestEndChoice(QWindow* owner)
+{
+    // CUST-22 / ADR-0176: one route for every deliberate exit. When the stream window exists the
+    // question is over it, on the thread that owns it (this call is already marshalled there by the
+    // engine's own delivery or by the facade on the Qt thread). Before it exists the question is
+    // owned by the visible Qt window, exactly as the connecting phase needs.
+    if (seathub::EndChoiceDialog::isOpen()) {
+        seathub::EndChoiceDialog::bringToFront();
+        return true;
+    }
+    if (seathub::EndChoiceDialog::requestOverStream() == seathub::EndRequest::Opened) {
+        return true;
+    }
+    if (owner == nullptr) {
+        return false;
+    }
+    return seathub::showEndChoiceOnQtOwner(owner, [this](bool hold) { emit endChoiceAnswered(hold); });
+}
+
+void MoonlightEngineSession::openEndChoiceOverStream()
+{
+    const seathub::EndRequest request = seathub::EndChoiceDialog::requestOverStream();
+    if (request == seathub::EndRequest::NoStream) {
+        // No stream window yet (the engine has not created it): there is nothing to ask over, and
+        // refusing to let the customer leave would be worse. `interrupt()` is the pre-stream cancel
+        // path, which never charges a hold.
+        interrupt();
+    } else if (request == seathub::EndRequest::Failed) {
+        // A live stream whose question could not be created must not be turned into a consent-free
+        // quit: the customer is left playing and can ask again.
+        qCWarning(seathubEngine) << "end question could not be created; stream left running";
+    }
+}
+
+void MoonlightEngineSession::stopAfterEndDispatched()
+{
+    // The End is already persisted and its first POST issued (the facade's handoff). A refused SDL
+    // push is retried by the dialog's event watch on every subsequent event.
+    seathub::EndChoiceDialog::requestStop([this]() { return pushQuit(); });
+}
+
+bool MoonlightEngineSession::pushQuit()
+{
+    SDL_Event quit;
+    SDL_zero(quit);
+    quit.type = SDL_QUIT;
+    if (SDL_PushEvent(&quit) == 1) {
+        return true;
+    }
+    qCWarning(seathubEngine) << "SDL_PushEvent() for SDL_QUIT was refused; will retry:"
+                             << SDL_GetError();
+    return false;
 }
 
 void MoonlightEngineSession::interrupt()
 {
-    // The engine owns the quit keystroke: `SdlInputHandler` maps Ctrl+Alt+Shift+Q to
-    // `KeyComboQuit` and, on a match, pushes `SDL_QUIT` for the engine's own event loop to handle
-    // as an ordinary session end. v6.1.0 has no `Session::interrupt()`, so handing it that exact
-    // event is how D-02 is satisfied without editing any file under `app/streaming/`.
+    // CUST-22 / ADR-0176 (R4 F13): an involuntary end never leaves the question behind. The site is
+    // here because `SessionLifecycle::interrupt()` no-ops when no engine is active, so every forced
+    // teardown that reaches the adapter closes the question at the same moment it pushes the quit.
+    seathub::dismissEndChoice();
+
+    // ADR-0169 item 5: the slot is cleared before anything is synthesised. `interrupt()` runs
+    // during the engine run, and the hook would otherwise swallow the quit this method asks for.
+    seathub::QuitKeyHook::uninstall(&handleQuitKey);
+    g_quitKeyTarget = nullptr;
+
+    // D-02: v6.1.0 has no `Session::interrupt()`, so the engine is handed its own quit event, which
+    // its loop handles as an ordinary session end. Pushed explicitly rather than synthesising the
+    // quit keystroke: the keystroke would re-enter the hook this method just cleared, and the
+    // engine's `SDL_QUIT` path is the same one the hook's default combo produces.
     SDL_Event quit;
     SDL_zero(quit);
-    quit.type = SDL_KEYDOWN;
-    quit.key.type = SDL_KEYDOWN;
-    quit.key.timestamp = SDL_GetTicks();
-    quit.key.windowID = 0;
-    quit.key.state = SDL_PRESSED;
-    quit.key.repeat = 0;
-    quit.key.keysym.scancode = SDL_SCANCODE_Q;
-    quit.key.keysym.sym = SDLK_q;
-    quit.key.keysym.mod = static_cast<Uint16>(KMOD_CTRL | KMOD_ALT | KMOD_SHIFT);
+    quit.type = SDL_QUIT;
 
     if (SDL_PushEvent(&quit) != 1) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                    "SeatHub: SDL_PushEvent() for the quit combo failed: %s", SDL_GetError());
+                    "SeatHub: SDL_PushEvent() for SDL_QUIT failed: %s", SDL_GetError());
     }
 }
+
+namespace seathub {
+
+#ifdef _WIN32
+bool showEndChoiceOnQtOwner(QWindow* owner, const std::function<void(bool)>& answered)
+{
+    if (owner == nullptr) {
+        return false;
+    }
+    const HWND hwnd = reinterpret_cast<HWND>(owner->winId());
+    return EndChoiceDialog::show(hwnd, nullptr, EndChoiceLabels::approved(),
+                                 [answered](EndChoice choice) {
+                                     if (choice != EndChoice::None && answered) {
+                                         answered(choice == EndChoice::Hold);
+                                     }
+                                 });
+}
+#else
+// ADR-0176 decision 7: the question is Windows-only; elsewhere there is nothing to open.
+bool showEndChoiceOnQtOwner(QWindow*, const std::function<void(bool)>&)
+{
+    return false;
+}
+#endif
+
+void dismissEndChoice()
+{
+#ifdef _WIN32
+    EndChoiceDialog::dismissWithoutAnswer();
+#endif
+}
+
+} // namespace seathub
 
 void MoonlightEngineSession::setDebugLineFilter(const QStringList& enabledLabels)
 {

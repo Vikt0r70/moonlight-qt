@@ -19,7 +19,8 @@
         "save_deadline_at": null,
         "grace_deadline_at": null,
         "end_blame": null,
-        "end_reference": null
+        "end_reference": null,
+        "queue_place": null
       },
       "copy": {
         "en_long": "Your PC had a problem, and no other free PC is available right now. You were not charged. Contact support.",
@@ -47,7 +48,8 @@
         "save_deadline_at": null,
         "grace_deadline_at": null,
         "end_blame": null,
-        "end_reference": null
+        "end_reference": null,
+        "queue_place": null
       },
       "copy": {
         "en_long": "We can't start a PC right now. Please try again later. You were not charged.",
@@ -75,7 +77,8 @@
         "save_deadline_at": null,
         "grace_deadline_at": null,
         "end_blame": null,
-        "end_reference": null
+        "end_reference": null,
+        "queue_place": null
       },
       "copy": {
         "en_long": "Our team cancelled your request for a PC. You were not charged.",
@@ -137,7 +140,8 @@
         "save_deadline_at": null,
         "grace_deadline_at": null,
         "end_blame": null,
-        "end_reference": null
+        "end_reference": null,
+        "queue_place": 1
       },
       "copy": null,
       "contact_support": false

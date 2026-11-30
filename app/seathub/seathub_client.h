@@ -129,6 +129,18 @@ class SeatHubClient : public QObject
     /// timer moves it.
     Q_PROPERTY(int connectStage READ connectStage NOTIFY connectStageChanged)
 
+    /// CUST-21/ADR-0171: the customer's own place while the active session is a present hostless
+    /// wait - `copy.md`'s `You are number {n} in line.` for the newest `Session.queue_place`, or
+    /// empty when there is no place. It is separate from `stageText()`: the stage names progress,
+    /// never a number. Cleared with every answer that carries no place and when the wait ends
+    /// (assigned, cancelled, failed, or a new attempt), so no number outlives its wait. Never an
+    /// ETA, the queue's length or another customer's place.
+    Q_PROPERTY(QString queuePlaceText READ queuePlaceText NOTIFY queuePlaceTextChanged)
+
+    /// The Arabic line of the same place (ADR-0043: one non-mirrored layout carries both). Empty
+    /// exactly when `queuePlaceText` is.
+    Q_PROPERTY(QString queuePlaceTextArabic READ queuePlaceTextArabic NOTIFY queuePlaceTextChanged)
+
     /// True when connecting stopped and the view is showing where. The stage that was active stays
     /// the highest one reached (it is what the view marks failed); `failure` and `reference` hold
     /// what the server or the client said, and `stalledStepText` and `stalledReasonText` are what
@@ -193,6 +205,30 @@ class SeatHubClient : public QObject
     // under the English one, non-mirrored, ADR-0043) and whether `Contact support` is offered.
     Q_PROPERTY(QString endReasonTextArabic READ endReasonTextArabic NOTIFY outcomeExtrasChanged)
     Q_PROPERTY(bool contactSupportVisible READ contactSupportVisible NOTIFY outcomeExtrasChanged)
+
+    // CUST-26 / CONT-02 (OpenAPI 3.46.0, ADR-0160): the live public content the website's operator
+    // edits, read anonymously from `GET /api/content`. Each text pair is shown only while the server
+    // carries that slot (`*Visible` for the two authored slots, a non-empty pair for the support
+    // extras); a present pair with empty strings is authored content and stays empty - no client
+    // wording is ever substituted. FAQ, metadata and every other slot are not exposed here at all.
+    Q_PROPERTY(QString publicGreetingText READ publicGreetingText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString publicGreetingTextArabic READ publicGreetingTextArabic NOTIFY publicContentChanged)
+    Q_PROPERTY(bool publicGreetingVisible READ publicGreetingVisible NOTIFY publicContentChanged)
+    Q_PROPERTY(QString publicNoticeText READ publicNoticeText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString publicNoticeTextArabic READ publicNoticeTextArabic NOTIFY publicContentChanged)
+    Q_PROPERTY(bool publicNoticeVisible READ publicNoticeVisible NOTIFY publicContentChanged)
+    /// "idle" | "loading" | "ready" | "error": the read's own state, kept apart from `homeStatus` so
+    /// content that cannot be read never blocks Play or paints an error over the home view.
+    Q_PROPERTY(QString publicContentStatus READ publicContentStatus NOTIFY publicContentStatusChanged)
+    Q_PROPERTY(bool supportOpen READ supportOpen NOTIFY publicContentChanged)
+    /// The support availability sentence (`docs/spec/copy.md:980`), from `is_open` and the supplied
+    /// `next_change_at` HH:mm. The scheduling rule behind the window stays on the server, and the
+    /// time is shown as supplied, never converted to this PC's clock or zone.
+    Q_PROPERTY(QString supportAvailabilityText READ supportAvailabilityText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportCopyText READ supportCopyText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportCopyTextArabic READ supportCopyTextArabic NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportHolidayText READ supportHolidayText NOTIFY publicContentChanged)
+    Q_PROPERTY(QString supportHolidayTextArabic READ supportHolidayTextArabic NOTIFY publicContentChanged)
 
     /// The signed-in identity: the first of phone, email, username and display name the account
     /// has. Never a credential.
@@ -323,6 +359,8 @@ public:
     QString sessionWarning() const { return m_sessionWarning; }
     bool inSettings() const { return m_inSettings; }
     QString stageText() const { return m_stageText; }
+    QString queuePlaceText() const { return m_queuePlaceText; }
+    QString queuePlaceTextArabic() const { return m_queuePlaceTextArabic; }
     int connectStage() const { return m_connectStage; }
     bool connectFailed() const { return m_connectFailed; }
     QString stalledStepText() const { return m_stalledStepText; }
@@ -342,6 +380,19 @@ public:
     bool contactSupportVisible() const { return m_contactSupportVisible; }
     /// `Contact support` opens the website home page through the same opener as every other link.
     Q_INVOKABLE void openSupport();
+    QString publicGreetingText() const { return m_publicContent.greeting.en; }
+    QString publicGreetingTextArabic() const { return m_publicContent.greeting.ar; }
+    bool publicGreetingVisible() const { return m_publicContent.greeting.present; }
+    QString publicNoticeText() const { return m_publicContent.notice.en; }
+    QString publicNoticeTextArabic() const { return m_publicContent.notice.ar; }
+    bool publicNoticeVisible() const { return m_publicContent.notice.present; }
+    QString publicContentStatus() const { return m_publicContentStatus; }
+    bool supportOpen() const { return m_publicContent.supportHours.isOpen; }
+    QString supportAvailabilityText() const;
+    QString supportCopyText() const { return m_publicContent.supportHours.copy.en; }
+    QString supportCopyTextArabic() const { return m_publicContent.supportHours.copy.ar; }
+    QString supportHolidayText() const { return m_publicContent.supportHours.holidayOverride.en; }
+    QString supportHolidayTextArabic() const { return m_publicContent.supportHours.holidayOverride.ar; }
     QVariantList countries() const { return m_countries; }
     QString defaultCountryCode() const { return m_defaultCountryCode; }
     bool animationEffects() const { return m_animationEffects; }
@@ -381,6 +432,11 @@ public:
 
     /// D-02: end the active stream immediately.
     Q_INVOKABLE void interrupt();
+
+    /// CUST-22 / ADR-0176: every deliberate exit asks one question first. The in-stream Q key, the
+    /// End action, closing the RentaPC window and Connecting's Cancel all route here; the answer is
+    /// saved with the End and the first POST starts before the stream is stopped.
+    Q_INVOKABLE bool requestEndChoice(QWindow* owner = nullptr);
 
     /// V-WAKE (ADR-0083 decision 3): the platform network came back. A wake-up hint only - never a
     /// connectivity gate. Public so a test can drive it without a platform backend.
@@ -467,6 +523,11 @@ public:
     /// itself on every return to Home; exposed so a view can refresh it too.
     Q_INVOKABLE void refreshBalance();
 
+    /// Reads `GET /api/content` once and updates the public content above. Home calls it on entry and
+    /// when it regains focus; there is no timer and no poll. A failed read clears every shown value
+    /// (nothing stale is left looking current) and changes nothing else: Play stays as it was.
+    Q_INVOKABLE void refreshPublicContent();
+
     /// Revokes the credential on the server (`POST /api/auth/logout`), deletes it locally
     /// whatever that reply is, and returns to the signed-out view. The local deletion never waits
     /// on the server: an offline sign-out still leaves nothing on this machine.
@@ -540,6 +601,7 @@ public:
 signals:
     void appStateChanged();
     void stageTextChanged();
+    void queuePlaceTextChanged();
     void connectStageChanged();
     void connectFailedChanged();
     void failureChanged();
@@ -550,6 +612,8 @@ signals:
     void homeStatusChanged();
     void endReasonTextChanged();
     void outcomeExtrasChanged();
+    void publicContentChanged();
+    void publicContentStatusChanged();
     void engineEndMessageChanged();
     void balanceChanged();
     void signedInChanged();
@@ -665,6 +729,9 @@ private slots:
 private:
     void setAppState(const QString& state);
     void setStageText(const QString& text);
+    /// CUST-21/ADR-0171: the place from the latest answer, both languages at once; 0 clears both.
+    /// Only a place of at least 1 is ever formatted, so "0" is never a line.
+    void setQueuePlace(int place);
     /// Moves the highest connecting stage forward to `stage` (1 to 3). A stage at or below the one
     /// already reached, or any move once connecting has stopped, changes nothing and says nothing:
     /// a late reply carrying an earlier state must not move the stepper back, and two states seen in
@@ -685,6 +752,8 @@ private:
     /// only time a failure becomes a stall rather than the error view.
     bool connectingSession() const;
     void setHomeStatus(const QString& status);
+    void setPublicContentStatus(const QString& status);
+    void applyPublicContentResult(quint64 read, quint64 epoch, const ControlPlaneResult& result);
     /// V-OUTBOX (L06): show Home's ending state while an End is saved but unconfirmed.
     void recomputeRetrySeconds();
     void updateHomeStatusForEndOutbox();
@@ -769,6 +838,24 @@ private:
     /// deliberately quit this attempt, so no path that fills in a failure can report that quit as
     /// one (UD-04 O01).
     EndReport newEndReport() const;
+    /// CUST-22 / ADR-0176: the customer's one answer for this attempt's End - `hold: true` (Hold for
+    /// 5 minutes) or `hold: false` (Stop now). Reachable only from this object's own slots; the
+    /// engine adapter's `endChoiceAnswered` reaches `handleEndChoiceAnswered()` below.
+    void adoptEndChoice(bool hold);
+    /// The one answer handler: records the answer, claims the attempt, writes the End to the outbox
+    /// and starts its first POST before the local stream is stopped.
+    void handleEndChoiceAnswered(bool hold);
+    /// TeardownController's post-dispatch handoff: the End POST has been issued on the network
+    /// thread, so the local stream may stop now.
+    void handleEndDispatched(const QString& sessionId);
+    /// The claim/save/dispatch half of `handleEndChoiceAnswered()`, idempotent per attempt.
+    void dispatchCustomerEnd();
+    /// Marks this attempt as the customer's own quit before any report is built (ADR-0170: a
+    /// deliberate End is never a failed one). Shared by `interrupt()` and the dialog answer.
+    void markCustomerDeliberateEnd();
+    /// Reconnects the answer signal whenever the lifecycle attaches an engine (production and
+    /// tests both attach through `SessionLifecycle`).
+    void onUpstreamSessionChanged();
     /// True when the end now being reported is the customer's own quit: a Cancel or End session
     /// press, or the in-stream quit shortcut. The shortcut is the engine ending the stream
     /// gracefully on its own: the stream had started, the engine named no failure for this
@@ -909,7 +996,7 @@ private:
     /// never reached the control plane, otherwise the server's own words, verbatim.
     static QString signInFailureText(const ControlPlaneResult& result, QString* reference);
     /// True once `beginSession()` has attached a real control-plane session.
-    bool inControlPlaneSession() const;
+    Q_INVOKABLE bool inControlPlaneSession() const;
     /// Play with no access token: there is nothing to allocate a session with, so the engine
     /// lifecycle is asked to run and - with no host attached to stream from - fails closed.
     void beginLocalAttempt();
@@ -944,6 +1031,8 @@ private:
 
     QString m_appState;
     QString m_stageText;
+    QString m_queuePlaceText;
+    QString m_queuePlaceTextArabic;
     int m_connectStage = 0;
     bool m_connectFailed = false;
     /// M002 T012: the pairing failure on screen is a refused start (HTTP 412
@@ -958,6 +1047,10 @@ private:
     QString m_endReasonText;
     QString m_endReasonTextArabic;
     bool m_contactSupportVisible = false;
+    /// 04-06/CUST-26: the last successful public content read, and the state of the latest one.
+    PublicContent m_publicContent;
+    QString m_publicContentStatus = QStringLiteral("idle");
+    quint64 m_publicContentRead = 0;
     QString m_engineEndMessage;
     QVariantMap m_failure;
     QString m_identity;
@@ -1162,6 +1255,12 @@ private:
     /// True once the control plane has reported `m_sessionId` terminal, or this client has started
     /// ending it. A late step for a session that is over (a handshake result, say) is dropped.
     bool m_sessionEnded = false;
+    /// CUST-21/CR-01: true once authorization has confirmed `m_sessionId` has a pairing target, a
+    /// non-empty `started_at` shows the server assigned a PC (the single-OS attach stamps it while
+    /// still PREPARING), or connecting has ended. A positive `queue_place` arriving after that is
+    /// stale - the wait is over - so `setQueuePlace()` ignores it and only a clear gets through.
+    /// Reset by `resetConnecting()`: a new attempt starts a new wait.
+    bool m_waitEnded = false;
     /// C1 (D-05): true once `handleConnectionStarted()` has run for `m_sessionId` - the session
     /// reached ACTIVE on this client's side. Cleared in `setAttachedSession()` whenever a
     /// genuinely new session id is attached. Gates `retry()`/`start()` (C4: a session that did not
@@ -1170,6 +1269,17 @@ private:
     /// UD-04 O01: the customer pressed Cancel or End session for the attempt now running. Cleared
     /// by `beginSession()`, so it belongs to one attempt and never reaches the next.
     bool m_customerQuit = false;
+    /// CUST-22 / ADR-0176: whether the one end question was answered for the attempt now running,
+    /// and with what (`hold`). Cleared by `beginSession()`, like `m_customerQuit`: an answer belongs
+    /// to exactly one stream, so a dismissal or a later stream can never reuse it.
+    bool m_endChoiceHas = false;
+    bool m_endChoiceHold = false;
+    /// CUST-22 / ADR-0176: one claim and one local stop per answered attempt.
+    bool m_endDispatchedForAttempt = false;
+    /// CUST-22 / ADR-0176: one local stop per answered attempt, requested only after the End POST
+    /// has been dispatched by `TeardownController` on its network thread.
+    bool m_endStopRequested = false;
+    QMetaObject::Connection m_engineAnswerConnection;
     /// True once the engine named a failure for the attempt now running (a stage failure, or a
     /// launch error). Cleared by `beginSession()`. Tells the in-stream quit shortcut, which ends
     /// the engine without naming anything, from a stream that really failed.

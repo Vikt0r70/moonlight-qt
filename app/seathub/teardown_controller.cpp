@@ -185,6 +185,7 @@ void TeardownController::teardown(const QString& sessionId, const QString& clien
     m_client->endSession(sessionId, failed, report, [this, attempt](const ControlPlaneResult& result) {
         handleEndResult(attempt, result);
     });
+    emit endDispatched(sessionId);
 }
 
 void TeardownController::cancel()

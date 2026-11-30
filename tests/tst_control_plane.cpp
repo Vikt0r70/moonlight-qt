@@ -1270,6 +1270,82 @@ private slots:
         QCOMPARE(fake->lastBody, QByteArrayLiteral("{}"));
     }
 
+    // CUST-22 (contract 3.47.3): the customer's Hold/Stop answer travels on the one End as a real
+    // boolean. `true` asks for the charged hold, `false` refuses every hold, and no answer at all
+    // keeps the legacy free hold - so an End queued before this field existed still replays.
+    void endBodyCarriesTheCustomerChoiceExactlyWhenOneWasMade()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+
+        // No answer: every pre-CUST-22 body shape is unchanged byte for byte.
+        QCOMPARE(ControlPlaneClient::buildEndRequest(true), QByteArrayLiteral("{\"failed\":true}"));
+        QVERIFY2(ControlPlaneClient::buildEndRequest(false).isEmpty(),
+                 "an End with no answer still posts no body");
+
+        EndReport stop;
+        stop.hasHold = true;
+        stop.hold = false;
+        QCOMPARE(ControlPlaneClient::buildEndRequest(false, stop),
+                 QByteArrayLiteral("{\"hold\":false}"));
+
+        EndReport hold;
+        hold.hasHold = true;
+        hold.hold = true;
+        QCOMPARE(ControlPlaneClient::buildEndRequest(false, hold),
+                 QByteArrayLiteral("{\"hold\":true}"));
+
+        // A deliberate quit that also carries a failure step still never reports `failed`; the
+        // choice rides alone.
+        EndReport quit;
+        quit.customerQuit = true;
+        quit.hasHold = true;
+        quit.hold = true;
+        quit.attemptStep = QStringLiteral("rig_wait");
+        const QJsonObject quitBody =
+            QJsonDocument::fromJson(ControlPlaneClient::buildEndRequest(true, quit)).object();
+        QCOMPARE(quitBody.size(), 1);
+        QCOMPARE(quitBody.value(QStringLiteral("hold")).toBool(), true);
+
+        // Beside a real failure the choice is one more optional field, never a replacement.
+        EndReport failed;
+        failed.stage = QStringLiteral("connecting");
+        failed.attemptStep = QStringLiteral("engine_connect");
+        failed.hasHold = true;
+        failed.hold = false;
+        const QJsonObject failedBody =
+            QJsonDocument::fromJson(ControlPlaneClient::buildEndRequest(true, failed)).object();
+        QCOMPARE(failedBody.value(QStringLiteral("failed")).toBool(), true);
+        QCOMPARE(failedBody.value(QStringLiteral("hold")).toBool(), false);
+        QCOMPARE(failedBody.value(QStringLiteral("attempt_step")).toString(),
+                 QStringLiteral("engine_connect"));
+
+        // On the wire, and identical on a replay: the same report posts the same bytes.
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 202;
+        fake->body = okBody();
+
+        bool called = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            called = false;
+            client.endSession(sessionId, false, stop, [&](const ControlPlaneResult& result) {
+                QVERIFY(result.ok);
+                called = true;
+            });
+            QTRY_VERIFY(called);
+            QCOMPARE(fake->lastBody, QByteArrayLiteral("{\"hold\":false}"));
+        }
+
+        called = false;
+        client.endSession(sessionId, false, hold, [&](const ControlPlaneResult& result) {
+            QVERIFY(result.ok);
+            called = true;
+        });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastBody, QByteArrayLiteral("{\"hold\":true}"));
+    }
+
     // UD-04 O01: a customer's own quit - a Cancel, an End session press, or the in-stream quit
     // shortcut - is not a reported failure, whatever the attempt last recorded. A real connection
     // failure still is.
@@ -1386,6 +1462,54 @@ private slots:
         QCOMPARE(info.minutesBilled, 7);
         QCOMPARE(info.authorizedThrough, QStringLiteral("2026-09-19T01:00:00Z"));
         QVERIFY2(!info.isTerminal(), "ACTIVE is not a terminal SessionState");
+
+        // CUST-21/ADR-0171: `queue_place` is the customer's own one-based place while a live
+        // hostless wait is open, and null outside it (`openapi.yaml:5685-5698`, minimum 1). Only a
+        // JSON integer of at least 1 is a place; absent, null, a string and 0/negative all mean
+        // "no place". `toInt()` on an absent key is 0, which must never be drawn as a place.
+        auto parsedPlace = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("queue_place"), value);
+            }
+            SessionInfo parsed;
+            if (!SessionInfo::parse(body, &parsed)) {
+                return -1;
+            }
+            return parsed.queuePlace;
+        };
+        QCOMPARE(parsedPlace(QJsonValue(2)), 2);
+        QCOMPARE(parsedPlace(QJsonValue(1)), 1);
+        QCOMPARE(parsedPlace(QJsonValue(QJsonValue::Undefined)), 0);  // omitted outside a wait
+        QCOMPARE(parsedPlace(QJsonValue(QJsonValue::Null)), 0);       // null outside a wait
+        QCOMPARE(parsedPlace(QJsonValue(QStringLiteral("2"))), 0);    // malformed
+        QCOMPARE(parsedPlace(QJsonValue(0)), 0);                      // nonpositive
+        QCOMPARE(parsedPlace(QJsonValue(-3)), 0);                     // nonpositive
+        // Non-integral: Qt 6.11.2's `toInt()` returns its default for a non-whole number, it does
+        // not truncate (C:/Qt/Docs/Qt-6.11.2/qtcore/qjsonvalue.html:379-383). No place.
+        QCOMPARE(parsedPlace(QJsonValue(2.5)), 0);
+
+        // CUST-21/T4: `started_at` is stamped when the session is assigned (the single-OS attach
+        // keeps PREPARING and sets it, `lifecycle.py:815-829`), so the client can tell an assigned
+        // PREPARING from a hostless wait. A supplied date-time survives unchanged; null and absent
+        // both read empty.
+        auto parsedStarted = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("started_at"), value);
+            }
+            SessionInfo parsed;
+            if (!SessionInfo::parse(body, &parsed)) {
+                return QStringLiteral("<unparsed>");
+            }
+            return parsed.startedAt;
+        };
+        QCOMPARE(parsedStarted(QJsonValue(QStringLiteral("2026-11-29T00:00:00Z"))),
+                 QStringLiteral("2026-11-29T00:00:00Z"));
+        QVERIFY(parsedStarted(QJsonValue(QJsonValue::Null)).isEmpty());
+        QVERIFY(parsedStarted(QJsonValue(QJsonValue::Undefined)).isEmpty());
     }
 
     void sessionInfo_terminalStatesAreTheFourFromTheSpec()
@@ -2857,6 +2981,256 @@ private slots:
         QCOMPARE(accepted, 2);
         QCOMPARE(transportSpy.count(), 1);
         QCOMPARE(client.connectionCacheClears(), 1);
+    }
+
+    // --- CUST-26 / CONT-02: the anonymous public content read (ADR-0160, contract 3.46.0) -----
+
+    void publicContent_isAnAnonymousGetThatKeepsNoCacheAndCarriesNoCredential()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        client.setAccessToken(QStringLiteral("opaque-access-token"));
+        fake->status = 200;
+        fake->body = QByteArrayLiteral(
+            "{\"slots\":{\"client.support_hours\":{\"is_open\":true,"
+            "\"next_change_at\":\"2026-11-30T01:00:00+03:00\"}},\"faq\":[]}");
+
+        int calls = 0;
+        ControlPlaneResult first;
+        client.fetchPublicContent([&](const ControlPlaneResult& result) {
+            first = result;
+            ++calls;
+        });
+        QTRY_COMPARE(calls, 1);
+        QVERIFY(first.ok);
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("GET"));
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/content"));
+        QVERIFY(fake->lastQuery.isEmpty());
+        QVERIFY(fake->lastBody.isEmpty());
+        QVERIFY2(fake->lastRequest.rawHeader("Authorization").isEmpty(),
+                 "the public content route is anonymous: a stored credential is never attached");
+        QVERIFY(fake->lastRequest.rawHeader("Cookie").isEmpty());
+        QCOMPARE(fake->lastRequest.attribute(QNetworkRequest::CookieLoadControlAttribute)
+                     .value<QNetworkRequest::LoadControl>(),
+                 QNetworkRequest::Manual);
+        QCOMPARE(fake->lastRequest.attribute(QNetworkRequest::CookieSaveControlAttribute)
+                     .value<QNetworkRequest::LoadControl>(),
+                 QNetworkRequest::Manual);
+        QCOMPARE(fake->lastRequest.attribute(QNetworkRequest::AuthenticationReuseAttribute)
+                     .value<QNetworkRequest::LoadControl>(),
+                 QNetworkRequest::Manual);
+
+        // No-store is honoured by holding nothing: the next Home entry asks the wire again.
+        ControlPlaneResult second;
+        client.fetchPublicContent([&](const ControlPlaneResult& result) {
+            second = result;
+            ++calls;
+        });
+        QTRY_COMPARE(calls, 2);
+        QVERIFY(second.ok);
+        QCOMPARE(fake->paths.count(QStringLiteral("/api/content")), 2);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/content"));
+    }
+
+    void publicContent_parsesTheThreeClientSlotsAndIgnoresEverythingElse()
+    {
+        const QByteArray body = QByteArrayLiteral(R"({
+            "slots": {
+                "site.banner": {"en": "website only", "ar": "الموقع فقط"},
+                "client.greeting": {"en": "Welcome back.", "ar": "مرحبا بعودتك."},
+                "client.notice": {"en": "", "ar": ""},
+                "client.support_hours": {
+                    "is_open": false,
+                    "next_change_at": "2026-11-30T09:00:00+03:00",
+                    "copy": {"en": "Support opens at 09:00.", "ar": "يفتح الدعم الساعة 09:00."},
+                    "holiday_override": {"en": "Holiday hours: 09:00 to 22:00.",
+                                         "ar": "ساعات العطلة: من 09:00 إلى 22:00."}
+                }
+            },
+            "faq": [
+                {"question": {"en": "How do I pay?", "ar": "كيف أدفع؟"},
+                 "answer": {"en": "By CliQ.", "ar": "عبر كليك."}}
+            ]
+        })");
+
+        PublicContent content;
+        QVERIFY(PublicContent::parse(QJsonDocument::fromJson(body).object(), &content));
+
+        QVERIFY(content.greeting.present);
+        QCOMPARE(content.greeting.en, QStringLiteral("Welcome back."));
+        QCOMPARE(content.greeting.ar, QString::fromUtf8("مرحبا بعودتك."));
+
+        // A present pair whose strings are empty is authored content, carried exactly as empty.
+        QVERIFY(content.notice.present);
+        QVERIFY(content.notice.en.isEmpty());
+        QVERIFY(content.notice.ar.isEmpty());
+
+        QVERIFY(content.supportHours.present);
+        QCOMPARE(content.supportHours.isOpen, false);
+        // The offset-bearing instant is retained verbatim: nothing converts it to PC time.
+        QCOMPARE(content.supportHours.nextChangeAt,
+                 QStringLiteral("2026-11-30T09:00:00+03:00"));
+        QVERIFY(content.supportHours.copy.present);
+        QCOMPARE(content.supportHours.copy.en, QStringLiteral("Support opens at 09:00."));
+        QVERIFY(content.supportHours.holidayOverride.present);
+        QCOMPARE(content.supportHours.holidayOverride.en,
+                 QStringLiteral("Holiday hours: 09:00 to 22:00."));
+    }
+
+    void publicContent_anAbsentKeyIsAbsentAndNeverBecomesFallbackText()
+    {
+        const QByteArray body = QByteArrayLiteral(R"({
+            "slots": {
+                "client.support_hours": {"is_open": true,
+                                         "next_change_at": "2026-11-30T01:00:00+03:00"}
+            },
+            "faq": []
+        })");
+
+        PublicContent content;
+        QVERIFY(PublicContent::parse(QJsonDocument::fromJson(body).object(), &content));
+
+        QVERIFY2(!content.greeting.present, "an absent greeting is absent, never invented");
+        QVERIFY(content.greeting.en.isEmpty());
+        QVERIFY(!content.notice.present);
+        QVERIFY(content.supportHours.present);
+        QCOMPARE(content.supportHours.isOpen, true);
+        QVERIFY2(!content.supportHours.copy.present,
+                 "copy is optional and absent means no authored hours copy");
+        QVERIFY(!content.supportHours.holidayOverride.present);
+    }
+
+    void publicContent_ignoredSlotsAndFaqAreNeverValidatedNeitherConsumed()
+    {
+        // RentaPC reads three keys. A malformed website slot or FAQ must not fail the read,
+        // because none of it is the client's to draw.
+        const QByteArray body = QByteArrayLiteral(R"({
+            "slots": {
+                "site.banner": "not an object",
+                "site.package.starter.blurb": {"en": 5},
+                "unknown.slot": null,
+                "client.support_hours": {"is_open": true,
+                                         "next_change_at": "2026-11-30T01:00:00+03:00"}
+            },
+            "faq": "not an array"
+        })");
+
+        PublicContent content;
+        QVERIFY(PublicContent::parse(QJsonDocument::fromJson(body).object(), &content));
+        QVERIFY(!content.greeting.present);
+        QVERIFY(!content.notice.present);
+        QCOMPARE(content.supportHours.nextChangeAt,
+                 QStringLiteral("2026-11-30T01:00:00+03:00"));
+    }
+
+    void publicContent_rejectsNullAndMalformedRequiredData_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+
+        const QByteArray support =
+            QByteArrayLiteral("\"client.support_hours\":{\"is_open\":true,"
+                              "\"next_change_at\":\"2026-11-30T01:00:00+03:00\"}");
+
+        QTest::newRow("no-slots")
+            << QByteArrayLiteral("{}");
+        QTest::newRow("slots-not-an-object")
+            << QByteArrayLiteral("{\"slots\": []}");
+        QTest::newRow("no-support-hours")
+            << QByteArrayLiteral("{\"slots\": {}}");
+        QTest::newRow("greeting-missing-ar")
+            << QByteArrayLiteral("{\"slots\": {\"client.greeting\": {\"en\": \"hello\"}, ")
+                   + support + QByteArrayLiteral("}}");
+        QTest::newRow("greeting-null")
+            << QByteArrayLiteral("{\"slots\": {\"client.greeting\": null, ") + support
+                   + QByteArrayLiteral("}}");
+        QTest::newRow("greeting-not-a-string")
+            << QByteArrayLiteral("{\"slots\": {\"client.greeting\": {\"en\": 5, \"ar\": \"\"}, ")
+                   + support + QByteArrayLiteral("}}");
+        QTest::newRow("notice-not-an-object")
+            << QByteArrayLiteral("{\"slots\": {\"client.notice\": \"hello\", ") + support
+                   + QByteArrayLiteral("}}");
+        QTest::newRow("support-is-open-not-a-boolean")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": \"true\","
+                   "\"next_change_at\": \"2026-11-30T01:00:00+03:00\"}}}");
+        QTest::newRow("support-time-missing")
+            << QByteArrayLiteral("{\"slots\": {\"client.support_hours\": {\"is_open\": true}}}");
+        QTest::newRow("support-time-empty")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"\"}}}");
+        QTest::newRow("support-time-invalid-date-time")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-02-30T25:61:00+03:00\"}}}");
+        QTest::newRow("support-time-missing-offset")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T01:00:00\"}}}");
+        QTest::newRow("support-time-not-a-timestamp")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"tomorrow\"}}}");
+        QTest::newRow("support-time-hour-24")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T24:00:00+03:00\"}}}");
+        QTest::newRow("support-copy-incomplete")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T01:00:00+03:00\","
+                   "\"copy\": {\"en\": \"Only English\"}}}}");
+        QTest::newRow("holiday-override-not-a-pair")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T01:00:00+03:00\","
+                   "\"holiday_override\": \"Holiday\"}}}");
+    }
+
+    void publicContent_rejectsNullAndMalformedRequiredData()
+    {
+        QFETCH(QByteArray, body);
+        PublicContent content;
+        QVERIFY2(!PublicContent::parse(QJsonDocument::fromJson(body).object(), &content),
+                 "a present slot that breaks the frozen shape is rejected, never drawn as fact");
+    }
+
+    void publicContent_acceptsValidSupportInstants_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("support-time-midnight-zero")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T00:00:00+03:00\"}}}");
+    }
+
+    void publicContent_acceptsValidSupportInstants()
+    {
+        QFETCH(QByteArray, body);
+        PublicContent content;
+        QVERIFY2(PublicContent::parse(QJsonDocument::fromJson(body).object(), &content),
+                 "a valid offset-bearing RFC 3339 instant is accepted");
+        QCOMPARE(content.supportHours.nextChangeAt,
+                 QStringLiteral("2026-11-30T00:00:00+03:00"));
+    }
+
+    void publicContent_transportFailureIsReportedAndCarriesNoContent()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 0;   // the transport never produced a response
+
+        bool called = false;
+        ControlPlaneResult captured;
+        client.fetchPublicContent([&](const ControlPlaneResult& result) {
+            captured = result;
+            called = true;
+        });
+        QTRY_COMPARE(called, true);
+        QVERIFY(!captured.ok);
+        QCOMPARE(captured.statusCode, 0);
     }
 };
 
