@@ -118,12 +118,18 @@ bool isPlainPackageFileName(const QString& fileName);
 bool packageMatchesSignedDigest(const QString& path, const QString& expectedSha256,
                                 QString* actualSha256);
 
-// At startup, remove staging folders whose newest file is over an hour old. Recent folders may
-// belong to another process; a successful hand-off also needs its folder after this process exits.
-// `tempRoot` defaults to the platform temp folder; it is a parameter so a suite can use its own.
-void sweepStaleStagingFolders(const QString& tempRoot = QString());
-// Removes one staging folder and everything in it. An empty path or an absent folder is nothing to
-// remove and reports success.
+// Removes one staging folder and everything in it, never following a link. A reparse point
+// (junction, symlink, mount point) found at the folder or at any level below it is removed as the
+// link itself; its target is never entered or touched. On Windows a junction is not a symlink to
+// Qt, so the walk asks the file system for FILE_ATTRIBUTE_REPARSE_POINT instead of trusting Qt's
+// directory checks. An empty path or an absent folder is nothing to remove and reports success.
 bool removeStagingFolder(const QString& path);
+
+// Starts the staging attempt of one download. `current` is the applier's own stage and `pending`
+// the stages a previous attempt failed to remove. A hand-off that already started is refused with
+// `error` set and nothing removed (Update.exe may be reading that package). Otherwise both are
+// cleared and each recorded folder is removed: a successful removal is forgotten, a failed one is
+// kept in `pending` so a later attempt can retry. Only paths the applier recorded are ever touched.
+bool startStagingAttempt(bool handedOff, QString* current, QStringList* pending, QString* error);
 
 } // namespace VelopackUpdater

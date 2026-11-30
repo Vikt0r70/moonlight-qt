@@ -21,6 +21,7 @@
 #include <QFont>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -350,9 +351,11 @@ private slots:
     void aRefusedFeedRowDoesNotSpendTheRetryBudget();
     void stagedPackageMatchesOnlyTheSignedBytes();
     void onlyAPlainPackageFileNameIsAccepted();
-    void aStaleStagingFolderIsSweptAndOtherFoldersSurvive();
-    void aStagingFolderWithAFreshFileSurvivesTheSweep();
     void removingAStagingFolderLeavesNothing();
+    void aStagingCleanupNeverFollowsAJunction();
+    void aSecondStagingAttemptDropsTheFirstStagingFolder();
+    void aSecondStagingAttemptKeepsAFolderItCouldNotRemove();
+    void aHandedOffStagingAttemptIsRefused();
     void updatesAreBlockedDuringAStream();
     void forcedUpdateModalBlocksInteraction();
     void forcedUpdateModalIsNotShownDuringAStream();
@@ -765,53 +768,40 @@ void TstUpdateFeed::onlyAPlainPackageFileNameIsAccepted()
     QVERIFY(!VelopackUpdater::isPlainPackageFileName(QStringLiteral("RentaPC-0.2.0-full.exe")));
 }
 
-void TstUpdateFeed::aStaleStagingFolderIsSweptAndOtherFoldersSurvive()
+void TstUpdateFeed::aStagingCleanupNeverFollowsAJunction()
 {
-    // WR-01 (delta review): a successful update, a crash or a failed hand-off leaves a full
-    // nupkg in %TEMP%/rentapc-update-<uuid> that nothing removed. The next startup sweeps those
-    // siblings; folders that are not ours are untouched.
-    QTemporaryDir root; QVERIFY(root.isValid());
-    const QString stale = root.filePath(QStringLiteral("rentapc-update-11111111-1111-4111-8111-111111111111"));
-    QVERIFY(QDir().mkpath(stale + QStringLiteral("/packages")));
-    QFile payload(stale + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
-    QVERIFY(payload.open(QIODevice::WriteOnly));
-    QCOMPARE(payload.write("abc"), qint64(3));
-    QVERIFY(payload.setFileTime(QDateTime::currentDateTimeUtc().addSecs(-7200),
-                                QFileDevice::FileModificationTime));
-    payload.close();
-    const QString survivor = root.filePath(QStringLiteral("rentapc-updates"));
-    const QString unrelated = root.filePath(QStringLiteral("some-other-tool"));
-    QVERIFY(QDir().mkpath(survivor));
-    QVERIFY(QDir().mkpath(unrelated));
+#ifdef Q_OS_WIN
+    // CR-01 (round 3): a junction is a directory to Qt, so removeRecursively would walk into its
+    // target. The cleanup must remove the link itself and never touch what it points at.
+    QTemporaryDir outside; QVERIFY(outside.isValid());
+    QFile sentinel(outside.filePath(QStringLiteral("sentinel.txt")));
+    QVERIFY(sentinel.open(QIODevice::WriteOnly));
+    QCOMPARE(sentinel.write("keep"), qint64(4));
+    sentinel.close();
 
-    VelopackUpdater::sweepStaleStagingFolders(root.path());
-
-    QVERIFY(!QFileInfo::exists(stale));
-    QVERIFY(QFileInfo::exists(survivor));
-    QVERIFY(QFileInfo::exists(unrelated));
-}
-
-void TstUpdateFeed::aStagingFolderWithAFreshFileSurvivesTheSweep()
-{
-    QTemporaryDir root; QVERIFY(root.isValid());
-    const QString staging = root.filePath(QStringLiteral("rentapc-update-22222222-2222-4222-8222-222222222222"));
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString staging =
+        dir.filePath(QStringLiteral("rentapc-update-33333333-3333-4333-8333-333333333333"));
     QVERIFY(QDir().mkpath(staging + QStringLiteral("/packages")));
-    const QDateTime now = QDateTime::currentDateTimeUtc();
-    QFile updater(staging + QStringLiteral("/Update.exe"));
-    QVERIFY(updater.open(QIODevice::WriteOnly));
-    QCOMPARE(updater.write("old"), qint64(3));
-    QVERIFY(updater.setFileTime(now.addSecs(-7200), QFileDevice::FileModificationTime));
-    updater.close();
-    QFile partial(staging + QStringLiteral("/packages/release.nupkg.partial"));
-    QVERIFY(partial.open(QIODevice::WriteOnly));
-    QCOMPARE(partial.write("new"), qint64(3));
-    QVERIFY(partial.setFileTime(now.addSecs(-60), QFileDevice::FileModificationTime));
-    partial.close();
+    QFile payload(staging + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    const QString link = staging + QStringLiteral("/packages/outside");
+    QProcess mklink;
+    mklink.start(QStringLiteral("cmd"),
+                 {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                  QDir::toNativeSeparators(link), QDir::toNativeSeparators(outside.path())});
+    QVERIFY(mklink.waitForFinished(10000));
+    QCOMPARE(mklink.exitCode(), 0);
+    QVERIFY(QFileInfo(link).isJunction());
 
-    VelopackUpdater::sweepStaleStagingFolders(root.path());
+    QVERIFY(VelopackUpdater::removeStagingFolder(staging));
 
-    QVERIFY(QFileInfo::exists(partial.fileName()));
-    QVERIFY(QFileInfo::exists(updater.fileName()));
+    QVERIFY(!QFileInfo::exists(staging));
+    QVERIFY(QFile::exists(outside.filePath(QStringLiteral("sentinel.txt"))));
+    QVERIFY(QDir(outside.path()).exists());
+#endif
 }
 
 void TstUpdateFeed::removingAStagingFolderLeavesNothing()
@@ -829,6 +819,81 @@ void TstUpdateFeed::removingAStagingFolderLeavesNothing()
     // Absent and empty paths are nothing left to remove, not a failure.
     QVERIFY(VelopackUpdater::removeStagingFolder(staging));
     QVERIFY(VelopackUpdater::removeStagingFolder(QString()));
+}
+
+void TstUpdateFeed::aSecondStagingAttemptDropsTheFirstStagingFolder()
+{
+    // WR-01 (round 3): the cleanup a second download runs must be exercised through the function
+    // the applier calls, not through a copy of the idea.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString first =
+        dir.filePath(QStringLiteral("rentapc-update-44444444-4444-4444-8444-444444444444"));
+    QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
+    QFile payload(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    QString current = first;
+    QStringList pending;
+    QString error;
+
+    QVERIFY(VelopackUpdater::startStagingAttempt(false, &current, &pending, &error));
+    QVERIFY(error.isEmpty());
+    QVERIFY(current.isEmpty());
+    QVERIFY(pending.isEmpty());
+    QVERIFY(!QFileInfo::exists(first));
+}
+
+void TstUpdateFeed::aSecondStagingAttemptKeepsAFolderItCouldNotRemove()
+{
+    // WR-02 (round 3): a failed removal keeps the path so a later attempt can retry; the path is
+    // cleared only when the folder is actually gone.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString first =
+        dir.filePath(QStringLiteral("rentapc-update-55555555-5555-4555-8555-555555555555"));
+    QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
+    QFile locked(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(locked.open(QIODevice::WriteOnly));
+    QCOMPARE(locked.write("abc"), qint64(3));
+    // An open handle without FILE_SHARE_DELETE keeps the file, and therefore the folder, from being
+    // removed.
+    QString current = first;
+    QStringList pending;
+    QString error;
+
+    QVERIFY(VelopackUpdater::startStagingAttempt(false, &current, &pending, &error));
+    QVERIFY(current.isEmpty());
+    QCOMPARE(pending.size(), 1);
+    QCOMPARE(pending.first(), first);
+    QVERIFY(QFileInfo::exists(first));
+
+    locked.close();
+    QVERIFY(VelopackUpdater::startStagingAttempt(false, &current, &pending, &error));
+    QVERIFY(pending.isEmpty());
+    QVERIFY(!QFileInfo::exists(first));
+}
+
+void TstUpdateFeed::aHandedOffStagingAttemptIsRefused()
+{
+    // CR-02 (round 3): once Update.exe has been handed the package, no later attempt may remove
+    // the folder under it.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString first =
+        dir.filePath(QStringLiteral("rentapc-update-66666666-6666-4666-8666-666666666666"));
+    QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
+    QFile payload(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    QString current = first;
+    QStringList pending;
+    QString error;
+
+    QVERIFY(!VelopackUpdater::startStagingAttempt(true, &current, &pending, &error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(current, first);
+    QVERIFY(pending.isEmpty());
+    QVERIFY(QFileInfo::exists(first));
 }
 
 void TstUpdateFeed::updatesAreBlockedDuringAStream()

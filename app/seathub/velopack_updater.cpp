@@ -4,9 +4,7 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
-#include <QDateTime>
 #include <QDir>
-#include <QDirListing>
 #include <QFile>
 #include <QFileInfo>
 #include <QLoggingCategory>
@@ -37,7 +35,6 @@ namespace {
 // The identity `main()` gives QCoreApplication; the D-45 paths are derived from the same two names.
 const char* const kOrganization = "Seven Hills";
 const char* const kApplication = "SeatHub";
-constexpr qint64 kStagingSweepMinAgeMs = 60 * 60 * 1000;
 
 QString appFolder(const QString& root)
 {
@@ -58,24 +55,91 @@ bool removeFolder(const QString& path)
     return QDir(path).removeRecursively();
 }
 
-bool stagingFolderIsStale(const QFileInfo& folder, const QDateTime& cutoff)
+#ifdef Q_OS_WIN
+bool deleteFileWithoutFollowing(const std::wstring& native)
 {
-    if (folder.isSymLink() || folder.isJunction())
+    if (DeleteFileW(native.c_str()))
+        return true;
+    DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        return true;
+    if (error != ERROR_ACCESS_DENIED)
         return false;
-
-    using Flag = QDirListing::IteratorFlag;
-    bool hasFiles = false;
-    for (const auto& entry : QDirListing(folder.filePath(),
-                                        Flag::FilesOnly | Flag::Recursive | Flag::IncludeHidden)) {
-        const QDateTime modified = entry.fileInfo().lastModified();
-        if (!modified.isValid() || modified >= cutoff)
-            return false;
-        hasFiles = true;
-    }
-    // An interrupted attempt can leave an empty folder before it writes its first file.
-    const QDateTime modified = folder.lastModified();
-    return hasFiles || (modified.isValid() && modified < cutoff);
+    // A read-only bit is the one access denial a staged package can carry.
+    const DWORD attributes = GetFileAttributesW(native.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_READONLY) == 0)
+        return false;
+    SetFileAttributesW(native.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+    if (DeleteFileW(native.c_str()))
+        return true;
+    error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
+
+bool removeDirectoryWithoutFollowing(const std::wstring& native)
+{
+    // RemoveDirectoryW on a junction or directory symlink removes the link, never its target.
+    if (RemoveDirectoryW(native.c_str()))
+        return true;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+// Deletes one tree with non-recursive Win32 calls: every entry is inspected on its own before it is
+// removed, and a reparse point is removed as the link itself. No step ever enumerates or deletes
+// through a link, so a junction at any depth cannot lead the walk outside the staging folder.
+bool removeTreeWithoutFollowingLinks(const QString& path)
+{
+    const std::wstring native = QDir::toNativeSeparators(path).toStdWString();
+    const DWORD attributes = GetFileAttributesW(native.c_str());
+    const QFileInfo info(path);
+    const bool linkByQt = info.isSymLink() || info.isJunction();
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            // A dangling link is still an entry to remove; an absent path is already gone.
+            if (!linkByQt)
+                return true;
+        } else if (!linkByQt) {
+            return false;
+        }
+        return info.isDir() ? removeDirectoryWithoutFollowing(native)
+                            : deleteFileWithoutFollowing(native);
+    }
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || linkByQt) {
+        const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || info.isDir();
+        return directory ? removeDirectoryWithoutFollowing(native)
+                         : deleteFileWithoutFollowing(native);
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        return deleteFileWithoutFollowing(native);
+    const QFileInfoList children = QDir(path).entryInfoList(
+        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
+    for (const QFileInfo& child : children) {
+        if (!removeTreeWithoutFollowingLinks(child.filePath()))
+            return false;
+    }
+    return removeDirectoryWithoutFollowing(native);
+}
+#else
+bool removeTreeWithoutFollowingLinks(const QString& path)
+{
+    const QFileInfo info(path);
+    if (info.isSymLink())
+        return QFile::remove(path) || QDir().rmdir(path);
+    if (!info.exists())
+        return true;
+    if (!info.isDir())
+        return QFile::remove(path);
+    const QFileInfoList children = QDir(path).entryInfoList(
+        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
+    for (const QFileInfo& child : children) {
+        if (!removeTreeWithoutFollowingLinks(child.filePath()))
+            return false;
+    }
+    return QDir().rmdir(path);
+}
+#endif
 
 } // namespace
 
@@ -174,28 +238,38 @@ bool packageMatchesSignedDigest(const QString& path, const QString& expectedSha2
     return actual.compare(expected, Qt::CaseInsensitive) == 0;
 }
 
-void sweepStaleStagingFolders(const QString& tempRoot)
-{
-    const QString root = tempRoot.isEmpty()
-        ? QStandardPaths::writableLocation(QStandardPaths::TempLocation)
-        : tempRoot;
-    if (root.isEmpty())
-        return;
-    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addMSecs(-kStagingSweepMinAgeMs);
-    const auto folders = QDir(root).entryInfoList({QStringLiteral("rentapc-update-*")},
-                                                  QDir::Dirs | QDir::NoDotAndDotDot);
-    for (const QFileInfo& folder : folders) {
-        if (stagingFolderIsStale(folder, cutoff) && !removeFolder(folder.filePath())) {
-            qCWarning(seathubVelopack) << "a stale update staging folder could not be removed";
-        }
-    }
-}
-
 bool removeStagingFolder(const QString& path)
 {
     if (path.trimmed().isEmpty())
         return true;
-    return removeFolder(path);
+    return removeTreeWithoutFollowingLinks(path);
+}
+
+bool startStagingAttempt(bool handedOff, QString* current, QStringList* pending, QString* error)
+{
+    if (handedOff) {
+        if (error != nullptr)
+            *error = QStringLiteral("An update is already being applied.");
+        return false;
+    }
+    QStringList recorded;
+    if (current != nullptr && !current->isEmpty())
+        recorded.append(*current);
+    if (pending != nullptr)
+        recorded.append(*pending);
+    if (current != nullptr)
+        current->clear();
+    if (pending != nullptr)
+        pending->clear();
+    for (const QString& path : recorded) {
+        if (removeStagingFolder(path))
+            continue;
+        qCWarning(seathubVelopack) << "an update staging folder could not be removed";
+        // Kept for the next attempt: a locked file is usually released by then.
+        if (pending != nullptr)
+            pending->append(path);
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------------- startup and apply
@@ -230,12 +304,7 @@ void onProgress(void* userData, size_t percent)
 class VelopackApplier : public UpdateApplier
 {
 public:
-    explicit VelopackApplier(const QString& controlPlaneHost) : m_host(controlPlaneHost)
-    {
-        // Subcommands and starts without the instance lock can overlap an update. Leave recent
-        // staging folders alone in case another process is still using them.
-        sweepStaleStagingFolders();
-    }
+    explicit VelopackApplier(const QString& controlPlaneHost) : m_host(controlPlaneHost) {}
     ~VelopackApplier() override { release(); }
 
     bool download(const QString& feedFolderUrl, const QString& expectedVersion,
@@ -245,9 +314,11 @@ public:
         *resolvedVersion = QString();
         *resolvedPackageSha256 = QString();
         *error = QString();
+        // CR-02: after a hand-off Update.exe owns the staged package until this process exits, so a
+        // later attempt is refused before anything is freed or removed.
+        if (!startStagingAttempt(m_handedOff, &m_stagingDir, &m_staleStagingDirs, error))
+            return false;
         release();
-        removeStagingFolder(m_stagingDir);
-        m_stagingDir.clear();
         const QUrl folder(feedFolderUrl, QUrl::StrictMode);
         if (!isTrustedFeedFolder(folder, m_host)) {
             *error = QStringLiteral("The update folder is not on the RentaPC host.");
@@ -281,17 +352,14 @@ public:
         const QString packagesDir = QDir(stagingDir).filePath(QStringLiteral("packages"));
         const QString stagedUpdate = QDir(stagingDir).filePath(QStringLiteral("Update.exe"));
         if (!QDir().mkpath(packagesDir) || !QFile::copy(realUpdate, stagedUpdate)) {
-            removeStagingFolder(m_stagingDir);
-            m_stagingDir.clear();
+            discardStaging();
             *error = QStringLiteral("The update could not be staged.");
             return false;
         }
         const auto fail = [&](const QString& message, bool cleanup) {
             release();
-            if (cleanup) {
-                removeStagingFolder(m_stagingDir);
-                m_stagingDir.clear();
-            }
+            if (cleanup)
+                discardStaging();
             *error = message;
             return false;
         };
@@ -393,17 +461,25 @@ public:
         if (!vpkc_wait_exit_then_apply_updates(m_manager, m_info->TargetFullRelease, false, true,
                                                nullptr, 0)) {
             *error = lastError();
-            // WR-01 (delta review): the hand-off did not start, so the full package in %TEMP% is
-            // dead weight. Remove it now; a successful hand-off keeps it, because Update.exe reads
-            // it after this process exits.
-            removeStagingFolder(m_stagingDir);
-            m_stagingDir.clear();
+            // The hand-off did not start, so the full package in %TEMP% is dead weight. Remove it
+            // now; a successful hand-off keeps it, because Update.exe reads it after this process
+            // exits.
+            discardStaging();
             return false;
         }
+        // Update.exe is waiting for this process to exit and owns the staged package from here on.
+        m_handedOff = true;
         return true;
     }
 
 private:
+    // Removes the stage this applier still carries. A folder that cannot be removed is kept in
+    // m_staleStagingDirs so the next download retries it.
+    void discardStaging()
+    {
+        startStagingAttempt(false, &m_stagingDir, &m_staleStagingDirs, nullptr);
+    }
+
     void release()
     {
         if (m_info != nullptr) {
@@ -417,10 +493,12 @@ private:
     }
 
     QString m_host;
-    // WR-01 (delta review): the staging folder of the download this applier is carrying. Cleared
-    // when the folder is removed (failed download or failed hand-off); a successful hand-off keeps
-    // both, because Update.exe reads the package after this process exits.
+    // The staging folder of the download this applier is carrying, and the folders an earlier
+    // removal could not delete. A successful hand-off keeps both, because Update.exe reads the
+    // package after this process exits.
     QString m_stagingDir;
+    QStringList m_staleStagingDirs;
+    bool m_handedOff = false;
     vpkc_update_manager_t* m_manager = nullptr;
     vpkc_update_info_t* m_info = nullptr;
 };
