@@ -1,6 +1,7 @@
 #include "velopack_updater.h"
 
 #include "release_signature.h"
+#include "seathub_version.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -296,7 +297,13 @@ QString handedOffStagingPathKey()
     return QStringLiteral("update/handedOffStagingFolder");
 }
 
-bool cleanHandedOffStaging(QSettings* settings)
+QString handedOffStagingVersionKey()
+{
+    return QStringLiteral("update/handedOffStagingVersion");
+}
+
+bool cleanHandedOffStaging(QSettings* settings, const QString& stagingRoot,
+                           const QString& runningVersion)
 {
     // WR-02 (round 4): a successful hand-off cannot remove its own package, because Update.exe
     // reads it after this process exits. The next start removes exactly the recorded folder; a
@@ -304,11 +311,45 @@ bool cleanHandedOffStaging(QSettings* settings)
     if (settings == nullptr)
         return false;
     const QString path = settings->value(handedOffStagingPathKey()).toString().trimmed();
-    if (path.isEmpty())
+    if (path.isEmpty()) {
+        settings->remove(handedOffStagingVersionKey());
+        settings->sync();
         return true;
+    }
+
+    // CR-02/WR-01 (round 5): the record names a staging folder this app created, never an ordinary
+    // directory. Anything that is not an absolute direct child of the staging root with the
+    // applier's own `rentapc-update-<uuid>` name is forgotten without deleting anything.
+    const QFileInfo info(path);
+    const QString root = stagingRoot.isEmpty()
+                             ? QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                             : stagingRoot;
+    const QString prefix = QStringLiteral("rentapc-update-");
+    const QString suffix = info.fileName().mid(prefix.size());
+    if (!info.isAbsolute()
+        || QDir::cleanPath(info.absolutePath()).compare(QDir::cleanPath(root),
+                                                        Qt::CaseInsensitive) != 0
+        || !info.fileName().startsWith(prefix) || QUuid::fromString(suffix).isNull()) {
+        settings->remove(handedOffStagingPathKey());
+        settings->remove(handedOffStagingVersionKey());
+        settings->sync();
+        return true;
+    }
+
+    // CR-01 (round 5): the record describes the update that was handed off. Until that version is
+    // the one running, Update.exe may still be waiting to read the package, and the `stream`,
+    // `pair` and `quit` subcommands (which skip the instance guard) can construct this applier.
+    // Keep the record and the folder; a later start of the new version removes them.
+    const QString version = settings->value(handedOffStagingVersionKey()).toString().trimmed();
+    const QString running =
+        runningVersion.isEmpty() ? QString::fromLatin1(SEATHUB_VERSION) : runningVersion;
+    if (version.isEmpty() || version != running)
+        return true;
+
     if (!removeStagingFolder(path))
         return false;
     settings->remove(handedOffStagingPathKey());
+    settings->remove(handedOffStagingVersionKey());
     settings->sync();
     return true;
 }
@@ -523,6 +564,13 @@ public:
         if (!m_stagingDir.isEmpty()) {
             QSettings settings;
             settings.setValue(handedOffStagingPathKey(), m_stagingDir);
+            // CR-01 (round 5): record the version being applied too. Only a process of that
+            // version may remove the package; an old-version launch during Update.exe's wait keeps
+            // it, because the updater has not read it yet.
+            if (m_info->TargetFullRelease->Version != nullptr) {
+                settings.setValue(handedOffStagingVersionKey(),
+                                  QString::fromUtf8(m_info->TargetFullRelease->Version));
+            }
             settings.sync();
         }
         return true;

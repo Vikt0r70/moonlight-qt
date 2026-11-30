@@ -138,9 +138,18 @@ bool startStagingAttempt(bool handedOff, QString* current, QStringList* pending,
 // successful hand-off left for Update.exe, so the next app start can remove it.
 QString handedOffStagingPathKey();
 
-// Removes the recorded hand-off stage and clears the record only when the folder is gone. A
-// failure keeps the record so the next start retries. `settings` is the app's settings; tests
-// pass an isolated INI file.
-bool cleanHandedOffStaging(QSettings* settings);
+// The QSettings key beside it that records the version being applied. The folder is only removed
+// once that version is the one running: until then Update.exe may still be waiting to read the
+// package, and a launch of the old version (the subcommands skip the instance guard) must keep it.
+QString handedOffStagingVersionKey();
+
+// Removes the recorded hand-off stage and clears the record only when the folder is gone and the
+// version the record names is the one running. A failure keeps the record so the next start
+// retries. A record that is not an absolute direct child of `stagingRoot` named
+// `rentapc-update-<uuid>` is forgotten without deleting anything. `settings` is the app's settings;
+// tests pass an isolated INI file. An empty `stagingRoot` means the user's temp folder; an empty
+// `runningVersion` means this build's SeatHub version.
+bool cleanHandedOffStaging(QSettings* settings, const QString& stagingRoot = QString(),
+                           const QString& runningVersion = QString());
 
 } // namespace VelopackUpdater
