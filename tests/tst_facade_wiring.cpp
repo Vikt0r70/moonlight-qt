@@ -5390,9 +5390,10 @@ private slots:
 
     void everyMethodQmlCallsOnSeatHubIsPubliclyInvokable()
     {
-        // 0.1.41 defect (probe run 46466382532): `inControlPlaneSession()` was Q_INVOKABLE in
-        // SeatHubClient's private section. QML cannot call a private invokable, so `main.qml`'s
-        // onClosing threw "Property 'inControlPlaneSession' ... is not a function" and the close
+        // 0.1.41 defect: `inControlPlaneSession()` was Q_INVOKABLE in SeatHubClient's private
+        // section. QML cannot call a private invokable, so `main.qml`'s onClosing threw
+        // "qrc:/gui/main.qml:44: TypeError: Property 'inControlPlaneSession' ... is not a
+        // function" (recorded in the log of probe run 46466382532, a non-live run) and the close
         // guard never ran. The close-guard test above uses QMetaObject::invokeMethod, which reaches
         // private methods, so no C++ test could see it: this one reads the QML call sites instead.
         QDir dir(QCoreApplication::applicationDirPath());
