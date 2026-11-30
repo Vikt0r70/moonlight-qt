@@ -29,6 +29,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QSemaphore>
+#include <QSettings>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -356,6 +357,10 @@ private slots:
     void aSecondStagingAttemptDropsTheFirstStagingFolder();
     void aSecondStagingAttemptKeepsAFolderItCouldNotRemove();
     void aHandedOffStagingAttemptIsRefused();
+    void aStagingFolderBeyondMaxPathIsRemoved();
+    void anAbsentStagingFolderCountsAsRemoved();
+    void aRecordedHandedOffStagingFolderIsRemovedOnTheNextStart();
+    void downloadUsesTheStagingGateAndRecordsTheHandOff();
     void updatesAreBlockedDuringAStream();
     void forcedUpdateModalBlocksInteraction();
     void forcedUpdateModalIsNotShownDuringAStream();
@@ -894,6 +899,120 @@ void TstUpdateFeed::aHandedOffStagingAttemptIsRefused()
     QCOMPARE(current, first);
     QVERIFY(pending.isEmpty());
     QVERIFY(QFileInfo::exists(first));
+}
+
+void TstUpdateFeed::aStagingFolderBeyondMaxPathIsRemoved()
+{
+#ifdef Q_OS_WIN
+    // WR-03 (round 4): Qt creates the staging tree with extended-length support, so the native
+    // remover must use the same \\?\ form or a deep stage can never be removed and every retry
+    // keeps it.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QString deep = dir.path();
+    for (int i = 0; i < 10; ++i)
+        deep += QStringLiteral("/staged-package-segment-%1").arg(i);
+    QVERIFY2(deep.length() > 260, "the fixture must be longer than MAX_PATH");
+    QVERIFY(QDir().mkpath(deep));
+    QFile payload(deep + QStringLiteral("/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+
+    QVERIFY(VelopackUpdater::removeStagingFolder(deep));
+    QVERIFY(!QFileInfo::exists(deep));
+#endif
+}
+
+void TstUpdateFeed::anAbsentStagingFolderCountsAsRemoved()
+{
+    // WR-03 (round 4): an absent path is nothing to remove and must report success from that
+    // failing call's own error, before any later call can replace it. A real failure keeps the
+    // path for retry; aSecondStagingAttemptKeepsAFolderItCouldNotRemove pins that row.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString absent =
+        dir.filePath(QStringLiteral("rentapc-update-77777777-7777-4777-8777-777777777777"));
+    QString current = absent;
+    QStringList pending;
+    QString error;
+
+    QVERIFY(VelopackUpdater::startStagingAttempt(false, &current, &pending, &error));
+    QVERIFY(error.isEmpty());
+    QVERIFY(current.isEmpty());
+    QVERIFY(pending.isEmpty());
+    QVERIFY(VelopackUpdater::removeStagingFolder(absent));
+}
+
+void TstUpdateFeed::aRecordedHandedOffStagingFolderIsRemovedOnTheNextStart()
+{
+    // WR-02 (round 4): a successful hand-off records its exact staging folder, and the next app
+    // start removes that recorded path. The record clears only when the folder is gone, so a
+    // folder the updater still holds is retried on the start after.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QSettings settings(dir.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
+
+    const QString first =
+        dir.filePath(QStringLiteral("rentapc-update-88888888-8888-4888-8888-888888888888"));
+    QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
+    QFile payload(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    settings.setValue(VelopackUpdater::handedOffStagingPathKey(), first);
+    settings.sync();
+
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings));
+    QVERIFY(!QFileInfo::exists(first));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingPathKey()));
+
+    const QString second =
+        dir.filePath(QStringLiteral("rentapc-update-99999999-9999-4999-8999-999999999999"));
+    QVERIFY(QDir().mkpath(second + QStringLiteral("/packages")));
+    QFile locked(second + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(locked.open(QIODevice::WriteOnly));
+    QCOMPARE(locked.write("abc"), qint64(3));
+    settings.setValue(VelopackUpdater::handedOffStagingPathKey(), second);
+    settings.sync();
+
+    // A handle without delete sharing stands in for an updater still using the package.
+    QVERIFY(!VelopackUpdater::cleanHandedOffStaging(&settings));
+    QCOMPARE(settings.value(VelopackUpdater::handedOffStagingPathKey()).toString(), second);
+    QVERIFY(QFileInfo::exists(second));
+
+    locked.close();
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings));
+    QVERIFY(!QFileInfo::exists(second));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingPathKey()));
+
+    // Nothing recorded is nothing to remove.
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings));
+}
+
+void TstUpdateFeed::downloadUsesTheStagingGateAndRecordsTheHandOff()
+{
+#ifdef FORK_ROOT
+    // WR-01/IN-02 (round 4): the suite builds without SEATHUB_VELOPACK, so the real applier is
+    // not in this binary. This pin is deliberately narrow: it guards the two production lines a
+    // future edit could drop with every other test still green.
+    QFile source(QStringLiteral(FORK_ROOT "/app/seathub/velopack_updater.cpp"));
+    QVERIFY2(source.open(QIODevice::ReadOnly), "the applier source must be readable");
+    const QString text = QString::fromUtf8(source.readAll());
+
+    const int download = text.indexOf(QStringLiteral("bool download("));
+    QVERIFY(download >= 0);
+    const int gate = text.indexOf(QStringLiteral("startStagingAttempt(m_handedOff"), download);
+    const int release = text.indexOf(QStringLiteral("release();"), download);
+    const int trusted = text.indexOf(QStringLiteral("isTrustedFeedFolder(folder, m_host)"), download);
+    QVERIFY2(gate > download, "download() must begin with the staging-attempt gate");
+    QVERIFY(release > gate);
+    QVERIFY(trusted > gate);
+
+    const int apply = text.indexOf(QStringLiteral("bool applyAfterExit"), download);
+    QVERIFY(apply >= 0);
+    const int handedOff = text.indexOf(QStringLiteral("m_handedOff = true;"), apply);
+    const int recorded = text.indexOf(QStringLiteral("handedOffStagingPathKey()"), apply);
+    QVERIFY2(handedOff > apply, "a successful hand-off must set m_handedOff");
+    QVERIFY2(recorded > handedOff, "a successful hand-off must record its staging path");
+#endif
 }
 
 void TstUpdateFeed::updatesAreBlockedDuringAStream()

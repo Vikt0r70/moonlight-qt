@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLoggingCategory>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QUuid>
 
@@ -56,6 +57,19 @@ bool removeFolder(const QString& path)
 }
 
 #ifdef Q_OS_WIN
+// WR-03 (round 4): Qt creates and reads paths beyond MAX_PATH through its own \\?\ handling; the
+// Win32 calls here need the same form or a deep staging tree can never be removed. UNC paths take
+// the \\?\UNC\ form; an already extended path is left as it is.
+QString extendedLengthPath(const QString& path)
+{
+    QString native = QDir::toNativeSeparators(QDir::cleanPath(QFileInfo(path).absoluteFilePath()));
+    if (native.startsWith(QStringLiteral("\\\\?\\")))
+        return native;
+    if (native.startsWith(QStringLiteral("\\\\")))
+        return QStringLiteral("\\\\?\\UNC\\") + native.mid(2);
+    return QStringLiteral("\\\\?\\") + native;
+}
+
 bool deleteFileWithoutFollowing(const std::wstring& native)
 {
     if (DeleteFileW(native.c_str()))
@@ -90,12 +104,16 @@ bool removeDirectoryWithoutFollowing(const std::wstring& native)
 // through a link, so a junction at any depth cannot lead the walk outside the staging folder.
 bool removeTreeWithoutFollowingLinks(const QString& path)
 {
-    const std::wstring native = QDir::toNativeSeparators(path).toStdWString();
+    const std::wstring native = extendedLengthPath(path).toStdWString();
     const DWORD attributes = GetFileAttributesW(native.c_str());
+    // WR-03 (round 4): the failing call's own error, read before Qt's metadata queries can replace
+    // it. The absent-path decision must not depend on what another API left in the error slot.
+    const DWORD attributeError =
+        attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
     const QFileInfo info(path);
     const bool linkByQt = info.isSymLink() || info.isJunction();
     if (attributes == INVALID_FILE_ATTRIBUTES) {
-        const DWORD error = GetLastError();
+        const DWORD error = attributeError;
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
             // A dangling link is still an entry to remove; an absent path is already gone.
             if (!linkByQt)
@@ -246,8 +264,7 @@ bool removeStagingFolder(const QString& path)
 }
 
 bool startStagingAttempt(bool handedOff, QString* current, QStringList* pending, QString* error)
-{
-    if (handedOff) {
+{    if (handedOff) {
         if (error != nullptr)
             *error = QStringLiteral("An update is already being applied.");
         return false;
@@ -269,6 +286,30 @@ bool startStagingAttempt(bool handedOff, QString* current, QStringList* pending,
         if (pending != nullptr)
             pending->append(path);
     }
+    return true;
+}
+
+QString handedOffStagingPathKey()
+{
+    // Inside the app's own settings group (organisation and application are the ones `main()`
+    // sets), so it lives beside the other SeatHub settings and nowhere else.
+    return QStringLiteral("update/handedOffStagingFolder");
+}
+
+bool cleanHandedOffStaging(QSettings* settings)
+{
+    // WR-02 (round 4): a successful hand-off cannot remove its own package, because Update.exe
+    // reads it after this process exits. The next start removes exactly the recorded folder; a
+    // folder the updater still holds fails here, the record stays, and the start after retries.
+    if (settings == nullptr)
+        return false;
+    const QString path = settings->value(handedOffStagingPathKey()).toString().trimmed();
+    if (path.isEmpty())
+        return true;
+    if (!removeStagingFolder(path))
+        return false;
+    settings->remove(handedOffStagingPathKey());
+    settings->sync();
     return true;
 }
 
@@ -304,7 +345,15 @@ void onProgress(void* userData, size_t percent)
 class VelopackApplier : public UpdateApplier
 {
 public:
-    explicit VelopackApplier(const QString& controlPlaneHost) : m_host(controlPlaneHost) {}
+    explicit VelopackApplier(const QString& controlPlaneHost) : m_host(controlPlaneHost)
+    {
+        // WR-02 (round 4): the one staging folder a successful hand-off recorded last run is
+        // removed now, after the previous process and its updater have exited. Only that recorded
+        // path is touched; if it is still held, the record stays and the start after retries.
+        QSettings settings;
+        if (!cleanHandedOffStaging(&settings))
+            qCWarning(seathubVelopack) << "a staging folder recorded by the last update is still in use";
+    }
     ~VelopackApplier() override { release(); }
 
     bool download(const QString& feedFolderUrl, const QString& expectedVersion,
@@ -469,6 +518,13 @@ public:
         }
         // Update.exe is waiting for this process to exit and owns the staged package from here on.
         m_handedOff = true;
+        // The next app start removes this exact folder once Update.exe has finished with it. A
+        // folder still held by the updater stays recorded and is retried on the start after.
+        if (!m_stagingDir.isEmpty()) {
+            QSettings settings;
+            settings.setValue(handedOffStagingPathKey(), m_stagingDir);
+            settings.sync();
+        }
         return true;
     }
 

@@ -7,6 +7,8 @@
 #include <functional>
 #include <memory>
 
+class QSettings;
+
 // SeatHub's Velopack seam (ADR-0086, I-SEATHUB; update source `url-folder`, Velopack and vpk 1.2.161
 // as docs/evidence/m001/velopack-proof.md recorded them).
 //
@@ -131,5 +133,14 @@ bool removeStagingFolder(const QString& path);
 // cleared and each recorded folder is removed: a successful removal is forgotten, a failed one is
 // kept in `pending` so a later attempt can retry. Only paths the applier recorded are ever touched.
 bool startStagingAttempt(bool handedOff, QString* current, QStringList* pending, QString* error);
+
+// The QSettings key (inside the app's own settings group) that records the staging folder a
+// successful hand-off left for Update.exe, so the next app start can remove it.
+QString handedOffStagingPathKey();
+
+// Removes the recorded hand-off stage and clears the record only when the folder is gone. A
+// failure keeps the record so the next start retries. `settings` is the app's settings; tests
+// pass an isolated INI file.
+bool cleanHandedOffStaging(QSettings* settings);
 
 } // namespace VelopackUpdater
