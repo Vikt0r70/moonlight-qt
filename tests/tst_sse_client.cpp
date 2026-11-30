@@ -109,6 +109,9 @@ public:
 
     void setHttpStatus(int status) { setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status); }
 
+    // ADR-0179: the 2xx response metadata arrives, exactly like a real reply's header block.
+    void sendHeaders() { emit metaDataChanged(); }
+
     // Surfaces as readyRead(), exactly like a real streaming response's next chunk.
     void pushBytes(const QByteArray& bytes)
     {
@@ -593,13 +596,18 @@ private slots:
     {
         for (int attempt = 0; attempt <= 6; ++attempt) {
             const int base = SessionWebSocket::reconnectDelayMs(attempt);
-            QCOMPARE(SseClient::reconnectDelayMs(attempt, 0.0), base);
-            QCOMPARE(SseClient::reconnectDelayMs(attempt, 0.2), static_cast<int>(base * 1.2));
+            // ADR-0179: the account stream's first three delays are capped at 1000 ms after jitter;
+            // attempt 3 and beyond keep V15's schedule unchanged.
+            const int capped = attempt < 3 ? std::min(base, 1000) : base;
+            QCOMPARE(SseClient::reconnectDelayMs(attempt, 0.0), capped);
+            const int jittered = static_cast<int>(base * 1.2);
+            QCOMPARE(SseClient::reconnectDelayMs(attempt, 0.2),
+                     attempt < 3 ? std::min(jittered, 1000) : jittered);
         }
         // A jitter above 0.2 is clamped to 0.2, never applied unclamped.
         const int base = SessionWebSocket::reconnectDelayMs(2);
-        QCOMPARE(SseClient::reconnectDelayMs(2, 0.5), static_cast<int>(base * 1.2));
-        QCOMPARE(SseClient::reconnectDelayMs(2, 1.0), static_cast<int>(base * 1.2));
+        QCOMPARE(SseClient::reconnectDelayMs(2, 0.5), std::min(static_cast<int>(base * 1.2), 1000));
+        QCOMPARE(SseClient::reconnectDelayMs(2, 1.0), std::min(static_cast<int>(base * 1.2), 1000));
     }
 
     void revokedStopsForGood()
@@ -672,7 +680,8 @@ private slots:
             "^sse event=(connect attempt=[0-9]+|reconnect attempt=[0-9]+ delay_ms=[0-9]+|"
             "hello alive_ms=[0-9]+ elapsed_ms=[0-9]+|"
             "loss reason=(transport|revoked|replaced|shutdown|other) http_status=[0-9]+ "
-            "helloed=(true|false) elapsed_ms=-?[0-9]+|stopped reason=revoked)$"));
+            "helloed=(true|false) elapsed_ms=-?[0-9]+ headers_ms=-?[0-9]+ first_byte_ms=-?[0-9]+|"
+            "stopped reason=revoked)$"));
         QVERIFY(!lines.isEmpty());
         for (const QString& line : lines) {
             QVERIFY2(closed.match(line).hasMatch(), qPrintable(line));
@@ -739,9 +748,10 @@ private slots:
         client.start();
         QCOMPARE(net.replies.count(), 1);
 
-        // Ordinary failures walk the schedule: the 1 s floor, then doubling. Each armed wait
-        // elapsing opens the next attempt, which the test then fails again.
-        const int waitsMs[] = { 1000, 2000, 4000, 8000, 16000 };
+        // Ordinary failures walk the schedule: the 1 s floor for the first three retries of the
+        // episode (ADR-0179), then V15's doubling. Each armed wait elapsing opens the next attempt,
+        // which the test then fails again.
+        const int waitsMs[] = { 1000, 1000, 1000, 8000, 16000 };
         for (int i = 0; i < 5; ++i) {
             net.replies.last()->finishStream();
             QTRY_COMPARE_WITH_TIMEOUT(client.nextRetrySeconds(), waitsMs[i] / 1000, 5000);
@@ -1000,6 +1010,99 @@ private slots:
         QCOMPARE(net.requests.count(), 2);
         QCOMPARE(net.requests.last().attribute(
                      QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute), QVariant(-1));
+    }
+
+    // ADR-0179 / DEP-08: the server answered with 2xx headers and then the body stayed silent for
+    // the whole V-L4 hello bound. A headered connection that never dispatches a frame must be
+    // retried at the first-frame deadline instead, well inside the hello bound.
+    void aSilentHeaderedConnectionIsAbortedWithinTheFirstFrameBound()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        sseLogLines().clear();
+        const QtMessageHandler previous = qInstallMessageHandler(captureSseLog);
+        {
+            SseClient client;
+            client.setControlPlane(&controlPlane);
+            client.setHelloTimeoutMs(5000);       // the V-L4 bound, deliberately far above
+            client.setFirstFrameTimeoutMs(100);   // stands for the 2 s first-frame deadline
+            client.setJitterProvider([]() { return 0.0; });
+            client.start();
+            QCOMPARE(net.replies.count(), 1);
+
+            // Headers, then no bytes at all: the deadline aborts and the ordinary path reconnects.
+            net.replies.first()->sendHeaders();
+            QTRY_VERIFY_WITH_TIMEOUT(net.replies.first()->wasAborted(), 2000);
+            QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 2000);
+
+            // A comment line is not a frame: it must not stop the deadline.
+            net.replies.last()->sendHeaders();
+            net.replies.last()->pushBytes(QByteArrayLiteral(": ping\n\n"));
+            QVERIFY(!net.replies.last()->wasAborted());
+            QTRY_VERIFY_WITH_TIMEOUT(net.replies.last()->wasAborted(), 2000);
+
+            // A real frame inside the bound stops it; the connection stays open. The wait below is
+            // a negative check against a one-shot product timer: four times the 100 ms bound.
+            QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 3, 2000);
+            auto* framed = net.replies.last();
+            QSignalSpy helloSpy(&client, &SseClient::hello);
+            framed->sendHeaders();
+            framed->pushBytes(helloFrame(20000));
+            QCOMPARE(helloSpy.count(), 1);
+            QTest::qWait(400);
+            QVERIFY(!framed->wasAborted());
+            QCOMPARE(net.replies.count(), 3);
+            client.stop();
+        }
+        qInstallMessageHandler(previous);
+
+        const QStringList lines = sseLogLines();
+        const QRegularExpression loss(QStringLiteral(
+            "^sse event=loss reason=transport http_status=200 helloed=false elapsed_ms=-?[0-9]+ "
+            "headers_ms=-?[0-9]+ first_byte_ms=-?[0-9]+$"));
+        bool silentBodyLoss = false;
+        bool commentedBodyLoss = false;
+        for (const QString& line : lines) {
+            const QRegularExpressionMatch m = loss.match(line);
+            if (!m.hasMatch()) {
+                continue;
+            }
+            const QString headers = line.section(QStringLiteral("headers_ms="), 1).section(' ', 0, 0);
+            const QString bytes = line.section(QStringLiteral("first_byte_ms="), 1).section(' ', 0, 0);
+            const int headersMs = headers.toInt();
+            const int firstByteMs = bytes.toInt();
+            QVERIFY2(headersMs >= 0, qPrintable(line));
+            if (firstByteMs < 0) {
+                silentBodyLoss = true;
+            }
+            else {
+                commentedBodyLoss = true;
+            }
+        }
+        QVERIFY2(silentBodyLoss, "a silent body must log first_byte_ms=-1");
+        QVERIFY2(commentedBodyLoss, "a comment body must log its first_byte_ms");
+
+        // ADR-0179: the first three reconnect delays are capped at 1000 ms after jitter; attempt 4
+        // and beyond keep V15's doubling (covered by reconnectDelayUsesTheScheduleWithJitter).
+        const QRegularExpression reconnect(QStringLiteral(
+            "^sse event=reconnect attempt=([0-9]+) delay_ms=([0-9]+)$"));
+        bool sawEarlyReconnect = false;
+        for (const QString& line : lines) {
+            const QRegularExpressionMatch m = reconnect.match(line);
+            if (!m.hasMatch()) {
+                continue;
+            }
+            const int attempt = m.captured(1).toInt();
+            const int delay = m.captured(2).toInt();
+            if (attempt <= 3) {
+                QVERIFY2(delay <= 1000, qPrintable(line));
+                sawEarlyReconnect = true;
+            }
+        }
+        QVERIFY(sawEarlyReconnect);
     }
 
     // --- V-L5 (ADR-0083 decision 5): the loss clock runs from the close of the last connection

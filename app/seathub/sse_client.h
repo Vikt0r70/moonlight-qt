@@ -109,6 +109,10 @@ public:
     /// existing connect timeout). `stream.alive` is not a substitute - only `stream.hello` stops
     /// this timer.
     void setHelloTimeoutMs(int ms);
+    /// ADR-0179 (`docs/spec/timing.md` L4): 2 000 ms by default. Armed when 2xx response metadata
+    /// arrives on an attempt; the first dispatched frame stops it (a comment line is not a frame).
+    /// On expiry the connection is aborted and retried through the ordinary loss path.
+    void setFirstFrameTimeoutMs(int ms);
     /// L5: 10 000 ms by default (`docs/spec/timing.md` L5) - not live this long starts the fallback
     /// read (`pausedChanged`); with no hello this long the live-updates indicator shows
     /// (`liveUpdatesLostChanged`, R7).
@@ -192,6 +196,7 @@ private:
     double jitterValue() const;
 
     void handleReadyRead();
+    void handleMetaDataChanged();
     void handleFinished();
     void onHello(int aliveMs);
     void onAlive();
@@ -216,6 +221,16 @@ private:
     /// R7: true once the current attempt has received any `stream.hello`; clears at the start of every
     /// new attempt. A close of a connection with this set starts the loss clock.
     bool m_connectionHelloed = false;
+    /// ADR-0179: true once 2xx metadata has armed this attempt's first-frame deadline, so later
+    /// metadata signals (redirects, a second header block) cannot re-arm it.
+    bool m_firstFrameArmed = false;
+    /// ADR-0179: true once this attempt has dispatched a frame; a frame stops the deadline and no
+    /// later metadata signal may arm it again.
+    bool m_firstFrameSeen = false;
+    /// ADR-0179: elapsed ms at 2xx metadata and at the first body bytes of this attempt, `-1` when
+    /// absent; the loss line logs both as durations only.
+    int m_headersMs = -1;
+    int m_firstByteMs = -1;
     /// R7: the indicator is showing (`liveUpdatesLostChanged(true)` was the last one emitted).
     bool m_updatesLost = false;
     /// The `reason` from the most recent `stream.closing` frame on the current attempt, consumed
@@ -232,6 +247,10 @@ private:
     /// V-L4: single-shot, `m_helloTimeoutMs`; armed on every attempt, stopped by `stream.hello`.
     /// A connection that never hellos this long is aborted and retried.
     QTimer* m_helloTimer = nullptr;
+    /// ADR-0179: single-shot, `m_firstFrameTimeoutMs`; armed once per attempt when 2xx response
+    /// metadata arrives, stopped by the first dispatched frame. A headered connection that stays
+    /// silent is aborted and retried through the ordinary loss path.
+    QTimer* m_firstFrameTimer = nullptr;
     /// R7: single-shot, `m_pausedDelayMs` (L5's 10 s - the only duration); see `liveUpdatesLostChanged`.
     QTimer* m_lostTimer = nullptr;
     QTimer* m_reconnectTimer = nullptr;
@@ -246,6 +265,7 @@ private:
     int m_pausedDelayMs = 10000;
     int m_reconnectCapMs = 30000;
     int m_helloTimeoutMs = 15000;
+    int m_firstFrameTimeoutMs = 2000;
     std::function<double()> m_jitterProvider;
 
     static const int kLiveResetMs = 60000;
