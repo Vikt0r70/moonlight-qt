@@ -475,14 +475,19 @@ private slots:
         QElapsedTimer clock;
         clock.start();
         int completions = 0;
+        qint64 completedAtMs = -1;
         client.fetchSessionAuthorization(QStringLiteral("s"), [&](const auto& result) {
+            // The callback's own reading is the product's completion time. `clock.elapsed()`
+            // after the QTRY below is the time of the poll that observed it: the QTRY budget is
+            // a count of 50 ms waits, not wall time, so it inflates the reading (run 46475612553).
+            completedAtMs = clock.elapsed();
             ++completions;
             QVERIFY(!result.ok);
             QCOMPARE(result.statusCode, 0);
         });
-        QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 1950);
-        QVERIFY(clock.elapsed() < 2000);
-        QVERIFY(clock.elapsed() >= 1700);
+        QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 3000);  // hang guard only, not the measurement
+        QVERIFY2(completedAtMs >= 1700 && completedAtMs < 2000,
+                 qPrintable(QStringLiteral("pairing completed at %1 ms").arg(completedAtMs)));
         QCOMPARE(server.connections, 1);
         QTest::qWait(50);
         QCOMPARE(completions, 1);

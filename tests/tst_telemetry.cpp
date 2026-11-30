@@ -2180,11 +2180,37 @@ private slots:
                  QStringLiteral("pin_rejected"));
 
         // The child built an `engineError` holding the PIN sentinel `4821`; the emission never
-        // receives it, so not one byte of it may appear anywhere in what was sent
-        // (ADR-0072 item 2, T-06.7-35). The wider hostile fixture over every emitter is plan 22.
-        for (const QByteArray& envelope : envelopes) {
-            QVERIFY2(!envelope.contains("4821"),
-                     "the PIN sentinel reached the envelope bytes");
+        // receives it, so neither the sentinel phrase nor the PIN may appear in what was sent
+        // (ADR-0072 item 2, T-06.7-35). The key allow-list above cannot catch a value, so check
+        // the decoded attribute values and the body, where a leak would actually ride. The raw
+        // byte scan looks for the full phrase, not the bare digits: trace ids, timestamps and the
+        // ephemeral port are random, and a four-digit coincidence failed release run 46475612553
+        // on a healthy envelope. The wider hostile fixture over every emitter is plan 22.
+        const QString pinPhrase = QStringLiteral("pairing PIN 4821");
+        const auto attributeValue = [](const QJsonValue& attribute) {
+            return attribute.toObject().value(QStringLiteral("value")).toVariant().toString();
+        };
+        for (auto it = item.attributes.constBegin(); it != item.attributes.constEnd(); ++it) {
+            // The bare digits are safe here: attribute values are fixed tokens and counts, unlike
+            // the envelope's hex trace id and decimal timestamps. `seathub.logged_at` is the one
+            // wall-clock value, so it is the one value a bare-digit scan could collide with. The
+            // shipper's scrub turns a PIN written as "PIN 4821" into "PIN REDACTED", so this
+            // checks the digits that would survive it.
+            if (it.key() == QLatin1String("seathub.logged_at")) {
+                continue;
+            }
+            const QString value = attributeValue(it.value());
+            QVERIFY2(!value.contains(QStringLiteral("4821")),
+                     qPrintable(QStringLiteral("attribute %1 carries the PIN: %2")
+                                    .arg(it.key(), value)));
+        }
+        QVERIFY2(!item.body.contains(QStringLiteral("4821")),
+                 qPrintable(QStringLiteral("the play.step body carries the PIN: %1").arg(item.body)));
+        for (int i = 0; i < envelopes.size(); ++i) {
+            const int at = envelopes.at(i).indexOf(pinPhrase.toUtf8());
+            QVERIFY2(at < 0,
+                     qPrintable(QStringLiteral("the PIN phrase reached envelope %1 at byte %2")
+                                    .arg(i).arg(at)));
         }
     }
 
