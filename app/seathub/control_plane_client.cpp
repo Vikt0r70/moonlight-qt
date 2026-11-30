@@ -1520,6 +1520,13 @@ QNetworkReply* ControlPlaneClient::openAccountStream()
     // on the server's own `: ping` keep-alive exactly like a genuinely live connection does, so
     // it detects only a dead TCP connection, never a hub whose dispatcher died. `SseClient` owns
     // the application-level L3 timer that actually covers that gap.
+    // V39 (docs/spec/timing.md:201) applied to the push stream: never retrieve a pooled
+    // connection. A connection opened while the API was restarting can deliver the response
+    // headers and then hold the body past the V-L4 deadline (DEP-08 2026-11-29: 15.189 s,
+    // http_status=200, helloed=false). -1 = neither retrieved from nor stored in the cache,
+    // and closed when the request completes (Qt 6.3+, QNetworkRequest::
+    // ConnectionCacheExpiryTimeoutSecondsAttribute).
+    request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, -1);
     return m_streamNetwork->get(request);
 }
 

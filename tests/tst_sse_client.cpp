@@ -158,12 +158,13 @@ class StreamNetworkAccessManager : public QNetworkAccessManager
 
 public:
     QList<StreamReply*> replies;
+    QList<QNetworkRequest> requests;
 
 protected:
     QNetworkReply* createRequest(Operation, const QNetworkRequest& request,
                                  QIODevice* = nullptr) override
     {
-        Q_UNUSED(request);
+        requests.append(request);
         auto* reply = new StreamReply(this);
         replies.append(reply);
         return reply;
@@ -970,6 +971,35 @@ private slots:
         // Alive is not a substitute for hello: the hello time limit still expires and retries.
         QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 2000);
         QCOMPARE(helloSpy.count(), 0);
+    }
+
+    // DEP-08 re-measure 2026-11-29: attempt 3 was answered by the restarted API (server hello
+    // 96 ms after the request) but the client saw only headers and ended at the V-L4 deadline
+    // (15189 ms, http_status=200, helloed=false). V39 (docs/spec/timing.md:201) already requires
+    // a fresh connection after a transport failure; the push stream must never inherit a pooled
+    // one, on the first attempt or a retry.
+    void theAccountStreamIsNeverOpenedOnAPooledConnection()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        SseClient client;
+        client.setControlPlane(&controlPlane);
+        client.setJitterProvider([]() { return 0.0; });
+        client.start();
+
+        QCOMPARE(net.requests.count(), 1);
+        QCOMPARE(net.requests.first().attribute(
+                     QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute), QVariant(-1));
+
+        // The real stall happened on a reconnect, so the retry must carry the same exclusion.
+        net.replies.first()->finishStream();
+        QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 5000);
+        QCOMPARE(net.requests.count(), 2);
+        QCOMPARE(net.requests.last().attribute(
+                     QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute), QVariant(-1));
     }
 
     // --- V-L5 (ADR-0083 decision 5): the loss clock runs from the close of the last connection
