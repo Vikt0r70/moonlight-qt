@@ -38,6 +38,7 @@
 
 #include <QtTest>
 #include <QBuffer>
+#include <openssl/evp.h>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -85,12 +86,14 @@
 #include "seathub/pairing_handshake.h"
 #include "seathub/port_test_relay.h"
 #include "seathub/quality_outbox.h"
+#include "seathub/release_signature.h"
 #include "seathub/reporting_consent.h"
 #include "seathub/seathub_client.h"
 #include "seathub/session_lifecycle.h"
 #include "seathub/teardown_controller.h"
 #include "seathub/telemetry.h"
 #include "seathub/token_store.h"
+#include "seathub/update_feed_client.h"
 #include "seathub/web_origin.h"
 #include "settings/streamingpreferences.h"
 
@@ -287,6 +290,43 @@ namespace {
 
 const char* kAccessToken = "opaque-access-token";
 const char* kPlaintextMarker = "sb_rt_PLAINTEXT-MARKER-4F7K";
+
+// REL-06: the suite's own Ed25519 key (RFC 8032 test vector 1). The feed rows this suite writes
+// are signed exactly as the release pipeline signs them, and the client is handed this public key
+// through setReleasePublicKeyForTesting(). The real private key exists only in Infisical.
+const char* const kReleaseTestSeedHex =
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+
+QByteArray releaseTestPublicKey()
+{
+    return QByteArray::fromHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+}
+
+QString signReleaseRow(const QString& version, const QString& url, const QString& sha256)
+{
+    const QByteArray payload = ReleaseSignature::payload(version, url, sha256);
+    const QByteArray seed = QByteArray::fromHex(kReleaseTestSeedHex);
+    EVP_PKEY* key = EVP_PKEY_new_raw_private_key(
+        EVP_PKEY_ED25519, nullptr, reinterpret_cast<const unsigned char*>(seed.constData()),
+        size_t(seed.size()));
+    QByteArray signature;
+    if (key) {
+        EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+        if (ctx) {
+            unsigned char out[64];
+            size_t outLen = sizeof(out);
+            if (EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, key) == 1
+                && EVP_DigestSign(ctx, out, &outLen,
+                                  reinterpret_cast<const unsigned char*>(payload.constData()),
+                                  size_t(payload.size())) == 1) {
+                signature = QByteArray(reinterpret_cast<const char*>(out), int(outLen));
+            }
+        }
+        EVP_MD_CTX_free(ctx);
+        EVP_PKEY_free(key);
+    }
+    return QString::fromLatin1(signature.toBase64());
+}
 
 /// Plan 09 correction: stops the process-wide `LogShipper` on EVERY exit path of the test that
 /// starts it (a `QVERIFY` failure returns early), so its worker - and the lambda it captured
@@ -1886,6 +1926,7 @@ private slots:
             QVERIFY(QDir().mkpath(feedPath));
             client.updates()->setBaseUrl(QUrl::fromLocalFile(m_dir->path() + "/feed").toString());
             client.updates()->setInstalledVersion("2.0.0");
+            client.updates()->setReleasePublicKeyForTesting(releaseTestPublicKey());
             client.updates()->setRetryStatePath(m_dir->path() + "/retry.json");
             client.updates()->setJournalFolder(m_dir->path() + "/journal");
             client.openSettings(); QVERIFY(!client.property("diagnosticsNoticePending").toBool());
@@ -1922,10 +1963,18 @@ private slots:
             // Drive actual feed replies. ADR-0077: every offer is mandatory, so a feed row that
             // still carries an old min_version is mandatory too (the floor is the newest release).
             for (const bool withMinVersion : {false, true}) {
+                const QString setupUrl = QStringLiteral("https://example.invalid/setup.exe");
+                const QString digest =
+                    QStringLiteral("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                QJsonObject row;
+                row.insert("version", "3.0.0");
+                row.insert("url", setupUrl);
+                row.insert("sha256", digest);
+                if (withMinVersion)
+                    row.insert("min_version", "1.0.0");
+                row.insert("signature", signReleaseRow("3.0.0", setupUrl, digest));
                 QFile feed(feedPath + "/client"); QVERIFY(feed.open(QIODevice::WriteOnly));
-                feed.write(!withMinVersion
-                    ? QByteArrayLiteral("{\"version\":\"3.0.0\",\"url\":\"https://example.invalid/setup.exe\"}")
-                    : QByteArrayLiteral("{\"version\":\"3.0.0\",\"min_version\":\"1.0.0\",\"url\":\"https://example.invalid/setup.exe\"}"));
+                feed.write(QJsonDocument(row).toJson());
                 feed.close();
                 QSignalSpy checked(client.updates(), &UpdateFeedClient::checkFinished);
                 QTRY_VERIFY(client.updates()->state() != QStringLiteral("checking"));

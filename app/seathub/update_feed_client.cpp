@@ -117,7 +117,7 @@ UpdateFeedClient::UpdateFeedClient(QObject* parent)
     m_urlOpener = &QDesktopServices::openUrl;
     if (!m_retry.lastOffer.isEmpty()) {
         m_available = parseRelease(QJsonDocument(QJsonObject::fromVariantMap(m_retry.lastOffer)).toJson(),
-                                   m_installedVersion, m_pinnedSha256);
+                                   m_installedVersion, m_releasePublicKey);
         if (!m_available.isEmpty())
             m_state = QString::fromLatin1(m_retry.lastClass.isEmpty() ? kStateAvailable : kStateFailed);
     }
@@ -198,8 +198,10 @@ bool UpdateFeedClient::isSameVersion(const QString& left, const QString& right)
 }
 
 QVariantMap UpdateFeedClient::parseRelease(const QByteArray& json, const QString& installedVersion,
-                                           const QString& pinnedSha256)
+                                           const QByteArray& publicKeyRaw32, bool* signatureRefused)
 {
+    if (signatureRefused != nullptr)
+        *signatureRefused = false;
     const QJsonDocument document = QJsonDocument::fromJson(json);
     if (!document.isObject()) {
         // A 404 body ("Nothing published for this app yet") and a malformed body both mean
@@ -222,20 +224,29 @@ QVariantMap UpdateFeedClient::parseRelease(const QByteArray& json, const QString
         return {};
     }
 
-    // D-43: the checksum is the whole integrity story, since nothing is code-signed. The frozen
-    // `Release` schema (ADR-0026, `openapi.yaml` §Release) has no digest field - its only
-    // integrity field is `signature`, which is a detached signature and stays null - so the
-    // applicable digest is read from the feed when a `sha256` field is ever added, and
-    // otherwise from the pin carried in from `seathub-ops/pins.yaml` at release prep.
-    QString sha256 = release.value(QStringLiteral("sha256")).toString().trimmed();
-    if (sha256.isEmpty()) {
-        sha256 = pinnedSha256.trimmed();
+    // REL-06 (D-43, now carried by the signature): the row is acted on only when the feed's
+    // signature verifies over exactly this version, URL and `sha256`. An unsigned row, a row signed
+    // by another key, and a row changed after signing are all refused here, before any download.
+    // The digest names the full package Velopack applies (D-04), not the Setup.exe.
+    const QString sha256 = release.value(QStringLiteral("sha256")).toString().trimmed();
+    const QString signature = release.value(QStringLiteral("signature")).toString();
+    if (sha256.isEmpty() || !ReleaseSignature::isSha256Hex(sha256)
+        || !ReleaseSignature::verify(version, url, sha256, signature, publicKeyRaw32)) {
+        // One warning, naming only the version: no key bytes and no signature bytes in a log.
+        qCWarning(seathubUpdates) << "refused release row" << version
+                                  << ": its signature or digest does not verify";
+        if (signatureRefused != nullptr)
+            *signatureRefused = true;
+        return {};
     }
 
     QVariantMap offer;
     offer.insert(QStringLiteral("version"), version);
     offer.insert(QStringLiteral("url"), url);
     offer.insert(QStringLiteral("sha256"), sha256);
+    // The signature travels with the offer: the retry path re-reads a cached offer through this
+    // same function, and a cached row without its signature would be refused after a restart.
+    offer.insert(QStringLiteral("signature"), signature);
     offer.insert(QStringLiteral("notes"), release.value(QStringLiteral("notes")).toString());
     QList<quint64> parts;
     if (!numericParts(version, parts) || !numericParts(installedVersion, parts)) return {};
@@ -258,24 +269,6 @@ QString UpdateFeedClient::fileSha256(const QString& path)
         return {};
     }
     return QString::fromLatin1(hash.result().toHex());
-}
-
-bool UpdateFeedClient::verifyFileChecksum(const QString& path, const QString& expectedSha256)
-{
-    const QString expected = expectedSha256.trimmed();
-    if (expected.isEmpty()) {
-        // D-43, fail closed: without an expected digest there is nothing to verify against, so
-        // the package is not installable.
-        qCWarning(seathubUpdates) << "no expected checksum - refusing to treat the download as "
-                                     "verified";
-        return false;
-    }
-
-    const QString actual = fileSha256(path);
-    if (actual.isEmpty()) {
-        return false;
-    }
-    return actual.compare(expected, Qt::CaseInsensitive) == 0;
 }
 
 // ------------------------------------------------------------------------------------- checks
@@ -343,7 +336,7 @@ void UpdateFeedClient::setRetryStatePath(const QString& path)
     m_retryStatePath = path; m_retry = UpdateRetryState::load(path); m_outcomeChecked = false;
     m_offerFresh = false;
     m_available = parseRelease(QJsonDocument(QJsonObject::fromVariantMap(m_retry.lastOffer)).toJson(),
-                               m_installedVersion, m_pinnedSha256);
+                               m_installedVersion, m_releasePublicKey);
     emit availableUpdateChanged(); emit retryChanged();
     setState(m_available.isEmpty() ? kStateIdle : m_retry.lastClass.isEmpty() ? kStateAvailable : kStateFailed);
 }
@@ -364,7 +357,6 @@ void UpdateFeedClient::adoptOffer(const QVariantMap& offer)
         m_staged = false;
         emit readyToInstallChanged();
     }
-    m_expectedSha256 = offer.value("sha256").toString();
     m_retry.reset(offer.value("version").toString(), m_installedVersion);
     if (changed) m_outcomeChecked = true;
     m_retry.lastOffer = offer; persistRetry();
@@ -458,7 +450,6 @@ bool UpdateFeedClient::checkForUpdates()
 
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray body = reply->readAll();
-        const QString expected = m_pinnedSha256;
 
         if (status == 404) {
             // "Nothing published for this app yet" is the ordinary answer in a fresh
@@ -477,7 +468,7 @@ bool UpdateFeedClient::checkForUpdates()
             finishWithError(pressed ? QString::fromLatin1(kUnreachable) : reply->errorString(), QString());
             if (!m_retry.lastOffer.isEmpty()) {
                 const auto cached = parseRelease(QJsonDocument(QJsonObject::fromVariantMap(m_retry.lastOffer)).toJson(),
-                                                  m_installedVersion, m_pinnedSha256);
+                                                  m_installedVersion, m_releasePublicKey);
                 // ADR-0077 item 3: a cached offer keeps the window up, but it never launches an installer
                 // and never feeds Download or Try again.
                 if (!cached.isEmpty()) adoptOffer(cached);
@@ -489,11 +480,23 @@ bool UpdateFeedClient::checkForUpdates()
             return;
         }
 
-        const QVariantMap offer = parseRelease(body, m_installedVersion, expected);
+        bool refused = false;
+        const QVariantMap offer = parseRelease(body, m_installedVersion, m_releasePublicKey, &refused);
         if (offer.isEmpty()) {
-            clearOffer();
-            setState(QString::fromLatin1(kStateIdle));
-            finishPendingActions(true);
+            // CR-03: a row whose signature or digest does not verify is a feed failure, not an
+            // install failure. An offer that was already authenticated stays exactly as it was, so
+            // the mandatory update (and Play staying paused) is not erased by answering with junk;
+            // pressing again re-reads. With no such offer there is nothing to show, as before.
+            if (refused && !m_available.isEmpty()) {
+                qCWarning(seathubUpdates) << "the release feed's row did not verify; keeping the offer already accepted";
+                m_offerFresh = false;
+                setState(QString::fromLatin1(kStateFailed));
+                finishPendingActions(false);
+            } else {
+                clearOffer();
+                setState(QString::fromLatin1(kStateIdle));
+                finishPendingActions(true);
+            }
         }
         else {
             m_offerFresh = true;
@@ -513,12 +516,6 @@ bool UpdateFeedClient::checkForUpdates()
 
 bool UpdateFeedClient::downloadUpdate()
 {
-    return downloadUpdate(m_available.value(QStringLiteral("url")).toString(),
-                          m_available.value(QStringLiteral("sha256")).toString());
-}
-
-bool UpdateFeedClient::downloadUpdate(const QString& url, const QString& expectedSha256)
-{
     if (m_streaming) {
         qCWarning(seathubUpdates) << "refused a download during an active stream";
         setFailure(SeatHubFailure::local(QString::fromLatin1(kWhileStreaming)).toVariantMap());
@@ -528,15 +525,23 @@ bool UpdateFeedClient::downloadUpdate(const QString& url, const QString& expecte
     if (m_reply != nullptr || m_downloading) {
         return false;
     }
-    if (!m_available.isEmpty() && !m_offerFresh && url == m_available.value(QStringLiteral("url")).toString()) {
+    if (m_available.isEmpty()) {
+        // WR-01: there is no authenticated release to download, and no argument can name one.
+        qCWarning(seathubUpdates) << "refused a download with no authenticated release";
+        return false;
+    }
+    if (!m_offerFresh) {
         // ADR-0077 items 3 and 5: this offer was restored from the last known state, so it only keeps the
         // window up. An install attempt downloads the row read now: read the feed first, then come back.
         m_pendingTryAgain = true;
         if (!checkForUpdates()) { m_pendingTryAgain = false; return false; }
         return true;
     }
-    if (url.isEmpty() || expectedSha256.trimmed().isEmpty()) {
-        // D-43: a release row with no digest is never downloaded as an update candidate.
+
+    const QString url = m_available.value(QStringLiteral("url")).toString();
+    const QString expectedSha256 = m_available.value(QStringLiteral("sha256")).toString().trimmed();
+    if (url.isEmpty() || !ReleaseSignature::isSha256Hex(expectedSha256)) {
+        // D-43: a release row with no usable digest is never downloaded as an update candidate.
         qCWarning(seathubUpdates) << "refused a download with no expected checksum";
         setFailure(SeatHubFailure::local(QString::fromLatin1(kNoChecksum)).toVariantMap());
         setState(QString::fromLatin1(kStateFailed));
@@ -552,7 +557,9 @@ bool UpdateFeedClient::downloadUpdate(const QString& url, const QString& expecte
     }
 
     clearFailure();
-    m_expectedSha256 = expectedSha256.trimmed();
+    // The authenticated values are fixed for this download; nothing a caller passes can change them.
+    m_expectedVersion = m_available.value(QStringLiteral("version")).toString();
+    m_expectedSha256 = expectedSha256;
     if (m_staged) {
         m_staged = false;
         emit readyToInstallChanged();
@@ -564,22 +571,26 @@ bool UpdateFeedClient::downloadUpdate(const QString& url, const QString& expecte
     m_downloading = true;
 
     // Velopack downloads from the folder that holds the row's Setup.exe and reports progress as it goes.
-    // The call blocks, so it runs on its own thread; everything it reports is posted back here.
+    // The call blocks, so it runs on its own thread; everything it reports is posted back here. The
+    // applier receives the authenticated version and digest, and hashes the bytes it staged itself
+    // (REL-06, CR-01/CR-02); the bytes never reach the installation before that check passes.
     const QString folder = VelopackUpdater::feedFolderOf(setup).toString();
+    const QString version = m_expectedVersion;
+    const QString digest = m_expectedSha256;
     const std::shared_ptr<VelopackUpdater::UpdateApplier> applier = m_applier;
     const std::shared_ptr<WorkerLink> link = m_link;
-    std::thread([applier, link, folder]() {
-        QString resolvedVersion, error;
-        const bool ok = applier->download(folder, [link](int percent) {
+    std::thread([applier, link, folder, version, digest]() {
+        QString resolvedVersion, resolvedPackageSha256, error;
+        const bool ok = applier->download(folder, version, digest, [link](int percent) {
             QMutexLocker lock(&link->mutex);
             if (UpdateFeedClient* client = link->target)
                 QMetaObject::invokeMethod(client, [client, percent]() { client->onDownloadProgress(percent); },
                                           Qt::QueuedConnection);
-        }, &resolvedVersion, &error);
+        }, &resolvedVersion, &resolvedPackageSha256, &error);
         QMutexLocker lock(&link->mutex);
         if (UpdateFeedClient* client = link->target)
-            QMetaObject::invokeMethod(client, [client, ok, resolvedVersion, error]() {
-                client->onDownloadFinished(ok, resolvedVersion, error);
+            QMetaObject::invokeMethod(client, [client, ok, resolvedVersion, resolvedPackageSha256, error]() {
+                client->onDownloadFinished(ok, resolvedVersion, resolvedPackageSha256, error);
             }, Qt::QueuedConnection);
     }).detach();
 
@@ -595,7 +606,8 @@ void UpdateFeedClient::onDownloadProgress(int percent)
     emit progressChanged();
 }
 
-void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersion, const QString& error)
+void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersion,
+                                          const QString& resolvedPackageSha256, const QString& error)
 {
     m_downloading = false;
     if (!ok) {
@@ -604,11 +616,24 @@ void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersio
         recordFailure("installer.unknown");
         return;
     }
-    const QString offered = m_available.value(QStringLiteral("version")).toString();
+    const QString offered = m_expectedVersion;
     if (!isSameVersion(resolvedVersion, offered)) {
         // The release folder does not carry the release the row names (for example the row was updated
         // before the folder was). Nothing was applied; it is an ordinary failed attempt.
         qCWarning(seathubUpdates) << "the release folder carries" << resolvedVersion << "but the row names" << offered;
+        finishWithError(QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."),
+                        QString());
+        recordFailure("installer.unknown");
+        return;
+    }
+
+    // REL-06: the signed row names the full package Velopack applies. A package whose digest is
+    // missing, or is not the row's, is not installed even though Velopack checked it against the
+    // feed: a feed an attacker rewrote could otherwise name their package in both places. Same
+    // refusal and same failed-attempt accounting as a folder carrying another version.
+    const QString stagedPackage = resolvedPackageSha256.trimmed();
+    if (stagedPackage.isEmpty() || stagedPackage.compare(m_expectedSha256, Qt::CaseInsensitive) != 0) {
+        qCWarning(seathubUpdates) << "the downloaded package does not match the signed row for" << offered;
         finishWithError(QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."),
                         QString());
         recordFailure("installer.unknown");

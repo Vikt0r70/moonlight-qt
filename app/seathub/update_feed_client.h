@@ -6,6 +6,7 @@
 #include <QUrl>
 #include "update_retry_state.h"
 #include "install_journal.h"
+#include "release_signature.h"
 #include "velopack_updater.h"
 
 #include <functional>
@@ -28,9 +29,12 @@ class QNetworkReply;
 //
 // Two rules this class exists to hold, both of which fail closed:
 //
-//   * Integrity (D-43). A release row with no SHA-256 is refused before anything is downloaded; the
-//     digest comes from the feed row or the pin baked in at release prep. The package itself is
-//     verified by Velopack against the digest in the release manifest it downloads. Code signing is
+//   * Integrity (REL-06, D-43, D-44). The feed publishes an Ed25519 signature over the row's
+//     version, URL and package digest, and the client verifies it with the key compiled in
+//     `release_public_key.h` before the row becomes an offer. The digest must be 64 hex characters
+//     and is compared to the actual bytes of the package the updater staged, so a rewritten feed
+//     cannot name a package it did not sign. A row that does not verify is not an offer, and a feed
+//     response that fails verification never erases an offer that already verified. Code signing is
 //     deliberately absent and its absence is expected (D-43).
 //   * Timing (D-41, Pitfall 8, T-03-17). While a stream is running nothing is offered and
 //     nothing is installed: replacing the binary a live session is running from would be
@@ -44,7 +48,7 @@ class UpdateFeedClient : public QObject
     /// `ready` is transient: a downloaded release moves on to `installing` by itself. `installing`
     /// is set only when the hand-off to Velopack's updater is actually attempted.
     Q_PROPERTY(QString state READ state NOTIFY stateChanged)
-    /// version, url, sha256, notes, mandatory. Empty when there is nothing to offer.
+    /// version, url, sha256, signature, notes, mandatory. Empty when there is nothing to offer.
     Q_PROPERTY(QVariantMap availableUpdate READ availableUpdate NOTIFY availableUpdateChanged)
     Q_PROPERTY(int progress READ progress NOTIFY progressChanged)
     Q_PROPERTY(QVariantMap failure READ failure NOTIFY failureChanged)
@@ -81,18 +85,23 @@ public:
     static bool isSameVersion(const QString& left, const QString& right);
 
     /// Parses a feed response into an offer, or an empty map when there is nothing to do.
-    /// A 404 body ("nothing published yet") and a same-version row both land here as empty.
+    /// A 404 body ("nothing published yet"), a same-version row, a row whose `signature` does
+    /// not verify over its version, URL and `sha256`, and a row whose `sha256` is not exactly 64
+    /// hex characters all land here as empty (REL-06). `signatureRefused`, when given, is set true
+    /// only for a row that was refused because it did not verify - the caller keeps an offer it
+    /// already authenticated instead of treating the response as "nothing published". The key is a
+    /// parameter so tests can verify rows signed with the suite's own key; the application uses
+    /// the compiled one.
     static QVariantMap parseRelease(const QByteArray& json, const QString& installedVersion,
-                                    const QString& pinnedSha256);
-    /// D-43: the whole integrity check. Returns false when either side is empty.
-    static bool verifyFileChecksum(const QString& path, const QString& expectedSha256);
+                                    const QByteArray& publicKeyRaw32 =
+                                        ReleaseSignature::releasePublicKey(),
+                                    bool* signatureRefused = nullptr);
     static QString fileSha256(const QString& path);
 
     Q_INVOKABLE bool checkForUpdates();
-    /// Downloads the offered release through Velopack, with progress. `expectedSha256` overrides the
-    /// digest the offer carries; it exists so the caller can hand in the release pin from
-    /// `seathub-ops/pins.yaml` at release prep time. An empty expected digest is a refusal.
-    Q_INVOKABLE bool downloadUpdate(const QString& url, const QString& expectedSha256);
+    /// Downloads the release the authenticated offer names through Velopack, with progress. The
+    /// URL, version and digest are the offer's own; there is no argument a caller could substitute
+    /// for them (REL-06, WR-01). Nothing is downloaded when there is no offer.
     Q_INVOKABLE bool downloadUpdate();
     /// Hands the downloaded release to Velopack's updater and asks the application to quit so it can
     /// replace the app folder (no administrator prompt, ADR-0086). Runs by itself once a download
@@ -138,7 +147,9 @@ public:
     void setExitHandler(ExitHandler handler) { m_exit = std::move(handler); }
 
     void setInstalledVersion(const QString& version);
-    void setPinnedSha256(const QString& sha256) { m_pinnedSha256 = sha256; }
+    /// The release public key rows are verified with. The application keeps the compiled key; a
+    /// test suite, which cannot hold the release private key, replaces it with its own.
+    void setReleasePublicKeyForTesting(const QByteArray& publicKeyRaw32) { m_releasePublicKey = publicKeyRaw32; }
     void setBaseUrl(const QString& baseUrl) { m_baseUrl = baseUrl; }
     QString baseUrl() const { return m_baseUrl; }
 
@@ -167,7 +178,8 @@ signals:
 private:
     struct WorkerLink;
     void onDownloadProgress(int percent);
-    void onDownloadFinished(bool ok, const QString& resolvedVersion, const QString& error);
+    void onDownloadFinished(bool ok, const QString& resolvedVersion,
+                            const QString& resolvedPackageSha256, const QString& error);
     void startFreshDownload();
     void finishPendingActions(bool feedRead);
     void adoptOffer(const QVariantMap& offer);
@@ -196,8 +208,12 @@ private:
 
     QString m_baseUrl;
     QString m_installedVersion;
-    QString m_pinnedSha256;
+    // The version and digest the authenticated offer named when the download started.
+    QString m_expectedVersion;
     QString m_expectedSha256;
+    // REL-06: the public key a feed row's signature is verified with (compiled in; replaced only
+    // by the test suite).
+    QByteArray m_releasePublicKey = ReleaseSignature::releasePublicKey();
     QString m_state;
 
     bool m_streaming = false;

@@ -21,6 +21,7 @@
 #include <QFont>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -28,15 +29,21 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QSemaphore>
+#include <QSettings>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QUrl>
+
+#include <openssl/evp.h>
 
 #include <atomic>
 #include <functional>
 #include <memory>
 
+#include "seathub/release_signature.h"
 #include "seathub/update_feed_client.h"
+#include "seathub/update_retry_state.h"
 #include "seathub/velopack_updater.h"
 
 namespace {
@@ -53,15 +60,78 @@ QString guiDir()
         .absolutePath();
 }
 
-QByteArray feedRow(const QString& version, const QString& url = QStringLiteral("https://example.invalid/RentaPC-0.2.0.exe"),
-                   const QString& notes = QString())
+// NIST's published SHA-256 vector for "abc". Every row in this suite names it unless a test says
+// otherwise, so a test that compared a hash against itself cannot pass.
+const char* const kAbcSha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+// REL-06: the suite's own Ed25519 key, RFC 8032 section 7.1 test vector 1. The real private key
+// exists only in Infisical and the owner's offline copy, so a unit suite cannot sign like the
+// release pipeline does; it signs with this key and hands the client its public half through
+// setReleasePublicKeyForTesting(). The refusal cases sign with vector 2 or change a field after
+// signing, which is exactly what an attacker editing the feed would do.
+const char* const kTestReleaseSeed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const char* const kOtherReleaseSeed = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
+
+QByteArray testReleasePublicKey()
 {
+    return QByteArray::fromHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+}
+
+// One-shot Ed25519 signing (no digest, one call), exactly what the release pipeline does.
+QString signRow(const QString& version, const QString& url, const QString& sha256,
+                const QByteArray& seed = QByteArray::fromHex(kTestReleaseSeed))
+{
+    const QByteArray message = ReleaseSignature::payload(version, url, sha256);
+    QByteArray signature;
+    EVP_PKEY* key = EVP_PKEY_new_raw_private_key(
+        EVP_PKEY_ED25519, nullptr, reinterpret_cast<const unsigned char*>(seed.constData()),
+        size_t(seed.size()));
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (key != nullptr && ctx != nullptr
+        && EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, key) == 1) {
+        size_t length = 0;
+        if (EVP_DigestSign(ctx, nullptr, &length,
+                           reinterpret_cast<const unsigned char*>(message.constData()),
+                           size_t(message.size())) == 1
+            && length == 64) {
+            signature.resize(64);
+            if (EVP_DigestSign(ctx, reinterpret_cast<unsigned char*>(signature.data()), &length,
+                               reinterpret_cast<const unsigned char*>(message.constData()),
+                               size_t(message.size())) != 1
+                || length != 64)
+                signature.clear();
+        }
+    }
+    if (ctx != nullptr)
+        EVP_MD_CTX_free(ctx);
+    if (key != nullptr)
+        EVP_PKEY_free(key);
+    return QString::fromLatin1(signature.toBase64());
+}
+
+// A release row, signed like the pipeline signs it. `signatureJson` is the raw JSON value when a
+// test wants the row refused: the literal `null`, `""`, or a quoted signature made by another key.
+QByteArray feedRow(const QString& version, const QString& url = QStringLiteral("https://example.invalid/RentaPC-0.2.0.exe"),
+                   const QString& notes = QString(),
+                   const QString& sha256 = QString::fromLatin1(kAbcSha256),
+                   const QString& signatureJson = QString())
+{
+    const QString signature = signatureJson.isNull()
+        ? QStringLiteral("\"%1\"").arg(signRow(version, url, sha256))
+        : signatureJson;
     return QStringLiteral("{\"app\":\"client\",\"platform\":\"windows-x86_64\",\"version\":\"%1\","
-                          "\"url\":\"%2\",\"signature\":null,\"notes\":%3,"
+                          "\"url\":\"%2\",\"sha256\":\"%3\",\"signature\":%4,\"notes\":%5,"
                           "\"published_at\":\"2026-09-19T00:00:00Z\"}")
-        .arg(version, url,
+        .arg(version, url, sha256, signature,
              notes.isEmpty() ? QStringLiteral("null") : QStringLiteral("\"%1\"").arg(notes))
         .toUtf8();
+}
+
+// The static parse tests pass the suite's public key. The client's own path uses the compiled key,
+// which those tests replace with setReleasePublicKeyForTesting().
+QVariantMap parseRow(const QByteArray& row, const QString& installed)
+{
+    return UpdateFeedClient::parseRelease(row, installed, testReleasePublicKey());
 }
 
 // The modal is a full-window overlay and says `anchors.fill: parent`; in the product it is
@@ -80,9 +150,6 @@ QQuickItem* hostItem(QObject* modal)
     return item;
 }
 
-// NIST's published SHA-256 vector for "abc".
-const char* const kAbcSha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-
 // The release row the tests publish: Setup.exe sits in a folder on the control plane's host, and the
 // Velopack feed (releases.win.json and the full package) is the folder beside it.
 const char* const kSetupUrl = "https://api.rentapc.online/releases/client/RentaPC-Setup-0.2.0.exe";
@@ -96,18 +163,25 @@ public:
     bool downloadOk = true;
     bool applyOk = true;
     QString carries = QStringLiteral("0.2.0"); // the version the release folder actually carries
+    // REL-06: the digest Velopack reports for the package it staged. Defaults to the digest the
+    // fixture rows are signed with; a test changes it to prove a package that is not the row's is
+    // never applied.
+    QString packageSha256 = QString::fromLatin1(kAbcSha256);
     QSemaphore* hold = nullptr;
     std::function<void()> onApply;
     std::atomic<int> downloads{0};
     std::atomic<int> applies{0};
 
-    bool download(const QString& folder, const std::function<void(int)>& progress, QString* version,
-                  QString* error) override
+    bool download(const QString& folder, const QString& expectedVersion, const QString& expectedSha256,
+                  const std::function<void(int)>& progress, QString* version,
+                  QString* resolvedPackageSha256, QString* error) override
     {
         ++downloads;
         {
             QMutexLocker lock(&m_mutex);
             m_folders.append(folder);
+            m_expectedVersion = expectedVersion;
+            m_expectedSha256 = expectedSha256;
         }
         if (hold != nullptr)
             hold->acquire();
@@ -118,6 +192,8 @@ public:
         }
         progress(100);
         *version = carries;
+        if (resolvedPackageSha256 != nullptr)
+            *resolvedPackageSha256 = packageSha256;
         return true;
     }
 
@@ -139,9 +215,23 @@ public:
         return m_folders;
     }
 
+    QString seenExpectedVersion()
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_expectedVersion;
+    }
+
+    QString seenExpectedSha256()
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_expectedSha256;
+    }
+
 private:
     QMutex m_mutex;
     QStringList m_folders;
+    QString m_expectedVersion;
+    QString m_expectedSha256;
 };
 
 // Puts a fake applier and a counting exit handler on `client`: the application quitting is what the
@@ -201,7 +291,6 @@ public:
     bool readyToInstall() const { return m_readyToInstall; }
     void setReadyToInstall(bool ready) { m_readyToInstall = ready; emit readyToInstallChanged(); }
 
-    Q_INVOKABLE bool downloadUpdate(const QString&, const QString&) { ++m_downloads; return true; }
     Q_INVOKABLE bool downloadUpdate() { ++m_downloads; return true; }
     Q_INVOKABLE bool installDownloaded() { ++m_installs; return true; }
 
@@ -232,17 +321,49 @@ private:
     int m_installs = 0;
 };
 
+// Defined below, after the tests that use them.
+QString writeLocalFeed(const QString& folder, const QString& url, const QString& floor,
+                       const QString& digest = QString::fromLatin1(kAbcSha256));
+bool writeRawFeed(const QString& folder, const QString& path, const QByteArray& body);
+
 class TstUpdateFeed : public QObject
 {
     Q_OBJECT
 
 private slots:
+    void initTestCase();
+    void init();
     void feedAddressesAreTheFrozenOnes();
     void versionComparisonIsSemantic();
     void checkForUpdatesOffersAnAvailableRelease();
     void checkForUpdatesStaysQuietWhenTheVersionMatches();
-    void downloadUpdateVerifiesTheChecksum();
-    void downloadUpdateRefusesWithoutADigest();
+    void anUnsignedRowIsNotAnOffer();
+    void aRowSignedByAnotherKeyIsNotAnOffer();
+    void aRowChangedAfterSigningIsNotAnOffer();
+    void aRowWithoutADigestIsNotAnOffer();
+    void aNonHexDigestIsNotAnOffer();
+    void aRowWithAMalformedSignatureIsNotAnOffer();
+    void anUnsignedCachedOfferIsNotAvailable();
+    void fileSha256HashesTheFilesBytes();
+    void downloadUpdatePassesTheAuthenticatedIdentityToTheApplier();
+    void downloadUpdateRefusesWithoutACachedOffer();
+    void aTamperedFeedRowDoesNotHideAnAuthenticatedUpdate();
+    void aTamperedFeedRowWithoutAnOfferStaysIdle();
+    void aRefusedFeedRowDoesNotSpendTheRetryBudget();
+    void stagedPackageMatchesOnlyTheSignedBytes();
+    void onlyAPlainPackageFileNameIsAccepted();
+    void removingAStagingFolderLeavesNothing();
+    void aStagingCleanupNeverFollowsAJunction();
+    void aSecondStagingAttemptDropsTheFirstStagingFolder();
+    void aSecondStagingAttemptKeepsAFolderItCouldNotRemove();
+    void aHandedOffStagingAttemptIsRefused();
+    void aStagingFolderBeyondMaxPathIsRemoved();
+    void anAbsentStagingFolderCountsAsRemoved();
+    void aRecordedHandedOffStagingFolderIsRemovedOnTheNextStart();
+    void aRecordedHandOffForANewerVersionIsKept();
+    void aRecordedPathOutsideTheStagingRootIsClearedWithoutDeleting();
+    void aRecordWithExtraCharactersAfterItsUuidIsRejected();
+    void downloadUsesTheStagingGateAndRecordsTheHandOff();
     void updatesAreBlockedDuringAStream();
     void forcedUpdateModalBlocksInteraction();
     void forcedUpdateModalIsNotShownDuringAStream();
@@ -253,11 +374,13 @@ private slots:
     void tryAgainDownloadsTheRowJustRead();
     void aCachedOfferNeverLaunchesAnInstaller();
     void aCachedOfferIsReReadBeforeUpdateDownloads();
-    void integrityExhaustionIsReportedOnceAcrossRestart();
     void theLastKnownOfferWorksOfflineAndFormatsTheRetryTime();
     void anAvailableReleaseIsAppliedThroughVelopack();
     void aFailedApplyKeepsTheOldVersionAndTheRetryBudget();
     void aFolderThatCarriesAnotherVersionIsNotApplied();
+    void aPackageWhoseDigestDiffersIsNotApplied();
+    void aPackageWithoutADigestIsNotApplied();
+    void aPackageDigestIsComparedCaseInsensitively();
     void aPendingHandOffThatLeftTheOldVersionIsOneFailedAttempt();
     void aManualPendingHandOffDoesNotSpendAutomaticBudget();
     void theReleaseFolderIsTheOneBesideSetupAndMustBeTrusted();
@@ -266,6 +389,23 @@ private slots:
 private:
     QTemporaryDir m_dir;
 };
+
+void TstUpdateFeed::initTestCase()
+{
+    // Each client defaults to the retry state under the user's app-data folder. A suite must not
+    // read or write the state of an installed RentaPC (or of an earlier run of this suite): a
+    // leftover offer with a failed class would make the next client retry by itself. Qt's test
+    // mode redirects every standard location to a throwaway folder, and the stale file is removed
+    // so each run starts from a clean state.
+    QStandardPaths::setTestModeEnabled(true);
+    QFile::remove(UpdateRetryState::defaultPath());
+}
+
+void TstUpdateFeed::init()
+{
+    // One test's persisted offer must never be the next test's starting state.
+    QFile::remove(UpdateRetryState::defaultPath());
+}
 
 void TstUpdateFeed::feedAddressesAreTheFrozenOnes()
 {
@@ -306,10 +446,10 @@ void TstUpdateFeed::versionComparisonIsSemantic()
 
 void TstUpdateFeed::checkForUpdatesOffersAnAvailableRelease()
 {
-    const QVariantMap offer = UpdateFeedClient::parseRelease(
+    const QVariantMap offer = parseRow(
         feedRow(QStringLiteral("0.2.0"), QStringLiteral("https://example.invalid/a.exe"),
                 QStringLiteral("Fixes the settings page.")),
-        QStringLiteral("0.1.0"), QStringLiteral("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        QStringLiteral("0.1.0"));
 
     QCOMPARE(offer.value(QStringLiteral("version")).toString(), QStringLiteral("0.2.0"));
     QCOMPARE(offer.value(QStringLiteral("url")).toString(), QStringLiteral("https://example.invalid/a.exe"));
@@ -320,18 +460,18 @@ void TstUpdateFeed::checkForUpdatesOffersAnAvailableRelease()
     QVERIFY(!offer.contains(QStringLiteral("rollback")));
 
     // An earlier row is no offer: a newer install is never moved down (ADR-0077 Amendment R5).
-    QVERIFY(UpdateFeedClient::parseRelease(feedRow(QStringLiteral("0.0.9")),
-                                           QStringLiteral("0.1.0"), QString()).isEmpty());
+    QVERIFY(parseRow(feedRow(QStringLiteral("0.0.9")),
+                                           QStringLiteral("0.1.0")).isEmpty());
 }
 
 void TstUpdateFeed::aNewerInstalledBuildIsCurrentAndGetsNoOffer()
 {
     // F-LIVE-1: installed 0.1.28 against a current release of 0.1.27 gets no offer and no window.
-    QVERIFY(UpdateFeedClient::parseRelease(feedRow("0.1.27"), "0.1.28", {}).isEmpty());
-    QVERIFY(UpdateFeedClient::parseRelease(feedRow("0.10.0"), "0.10.1", {}).isEmpty());
-    QVERIFY(UpdateFeedClient::parseRelease(feedRow("0.10.0"), "5.0.0", {}).isEmpty());
+    QVERIFY(parseRow(feedRow("0.1.27"), "0.1.28").isEmpty());
+    QVERIFY(parseRow(feedRow("0.10.0"), "0.10.1").isEmpty());
+    QVERIFY(parseRow(feedRow("0.10.0"), "5.0.0").isEmpty());
     // An older install still gets the mandatory window, targeting the current release.
-    const auto older = UpdateFeedClient::parseRelease(feedRow("0.1.27"), "0.1.26", {});
+    const auto older = parseRow(feedRow("0.1.27"), "0.1.26");
     QCOMPARE(older.value("version").toString(), QString("0.1.27"));
     QVERIFY(older.value("mandatory").toBool());
     QVERIFY(!older.contains("rollback"));
@@ -342,36 +482,142 @@ void TstUpdateFeed::aNewerInstalledBuildIsCurrentAndGetsNoOffer()
     cached.lastOffer = QJsonDocument::fromJson(feedRow("0.1.27")).object().toVariantMap();
     const auto path = dir.filePath("retry-state.json"); QVERIFY(cached.save(path));
 
-    UpdateFeedClient newer; newer.setInstalledVersion("0.1.28"); newer.setRetryStatePath(path);
+    UpdateFeedClient newer; newer.setReleasePublicKeyForTesting(testReleasePublicKey());
+    newer.setInstalledVersion("0.1.28"); newer.setRetryStatePath(path);
     QVERIFY(!newer.mandatory()); QVERIFY(newer.availableUpdate().isEmpty());
     QCOMPARE(newer.state(), QString("idle"));
 
-    UpdateFeedClient upgraded; upgraded.setInstalledVersion("0.1.26"); upgraded.setRetryStatePath(path);
+    UpdateFeedClient upgraded; upgraded.setReleasePublicKeyForTesting(testReleasePublicKey());
+    upgraded.setInstalledVersion("0.1.26"); upgraded.setRetryStatePath(path);
     QVERIFY(upgraded.mandatory()); QCOMPARE(upgraded.state(), QString("failed"));
     upgraded.setInstalledVersion("0.1.28");
     QVERIFY(!upgraded.mandatory()); QVERIFY(upgraded.availableUpdate().isEmpty());
 
-    UpdateFeedClient older2; older2.setInstalledVersion("0.1.26"); older2.setRetryStatePath(path);
+    UpdateFeedClient older2; older2.setReleasePublicKeyForTesting(testReleasePublicKey());
+    older2.setInstalledVersion("0.1.26"); older2.setRetryStatePath(path);
     QVERIFY(older2.mandatory());
 }
 
 void TstUpdateFeed::checkForUpdatesStaysQuietWhenTheVersionMatches()
 {
     // Test 2: the installed version is the published one, so there is nothing to do.
-    QVERIFY(UpdateFeedClient::parseRelease(feedRow(QStringLiteral("0.1.0")),
-                                           QStringLiteral("0.1.0"), QString()).isEmpty());
+    QVERIFY(parseRow(feedRow(QStringLiteral("0.1.0")),
+                                           QStringLiteral("0.1.0")).isEmpty());
     // The feed answers 404 with an error body when nothing has been published yet; that is the
     // ordinary state of a fresh environment and must not become an offer or a failure.
-    QVERIFY(UpdateFeedClient::parseRelease(QByteArray("{\"status_code\":404}"),
-                                           QStringLiteral("0.1.0"), QString()).isEmpty());
-    QVERIFY(UpdateFeedClient::parseRelease(QByteArray("not json at all"),
-                                           QStringLiteral("0.1.0"), QString()).isEmpty());
+    QVERIFY(parseRow(QByteArray("{\"status_code\":404}"),
+                                           QStringLiteral("0.1.0")).isEmpty());
+    QVERIFY(parseRow(QByteArray("not json at all"),
+                                           QStringLiteral("0.1.0")).isEmpty());
     // A row missing its download address cannot be acted on.
-    QVERIFY(UpdateFeedClient::parseRelease(QByteArray("{\"version\":\"0.2.0\",\"url\":\"\"}"),
-                                           QStringLiteral("0.1.0"), QString()).isEmpty());
+    QVERIFY(parseRow(QByteArray("{\"version\":\"0.2.0\",\"url\":\"\"}"),
+                                           QStringLiteral("0.1.0")).isEmpty());
 }
 
-void TstUpdateFeed::downloadUpdateVerifiesTheChecksum()
+void TstUpdateFeed::anUnsignedRowIsNotAnOffer()
+{
+    // REL-06 / T-08-03: an unsigned row is refused before anything is read from it. A feed an
+    // attacker can rewrite still cannot name a package: without a signature there is no offer.
+    const QString url = QStringLiteral("https://example.invalid/a.exe");
+    QVERIFY(parseRow(feedRow("0.2.0", url, QString(), QString::fromLatin1(kAbcSha256),
+                             QStringLiteral("null")), "0.1.0").isEmpty());
+    // No `signature` field at all, and an empty one, are the same refusal.
+    const QByteArray missingSignature =
+        QStringLiteral("{\"version\":\"0.2.0\",\"url\":\"%1\",\"sha256\":\"%2\"}")
+            .arg(url).toUtf8();
+    QVERIFY(parseRow(missingSignature, "0.1.0").isEmpty());
+    QVERIFY(parseRow(feedRow("0.2.0", url, QString(), QString::fromLatin1(kAbcSha256),
+                             QStringLiteral("\"\"")), "0.1.0").isEmpty());
+}
+
+void TstUpdateFeed::aRowSignedByAnotherKeyIsNotAnOffer()
+{
+    // A valid signature over the right payload, made by a key that is not the compiled one.
+    const QString url = QStringLiteral("https://example.invalid/a.exe");
+    const QString foreign = signRow("0.2.0", url, QString::fromLatin1(kAbcSha256),
+                                    QByteArray::fromHex(kOtherReleaseSeed));
+    QVERIFY(!foreign.isEmpty());
+    QVERIFY(parseRow(feedRow("0.2.0", url, QString(), QString::fromLatin1(kAbcSha256),
+                             QStringLiteral("\"%1\"").arg(foreign)), "0.1.0").isEmpty());
+}
+
+void TstUpdateFeed::aRowChangedAfterSigningIsNotAnOffer()
+{
+    // The signature covers the version, the URL and the digest. Changing any one of them after the
+    // signature was made leaves a row that must not be acted on, even though every field is
+    // individually well-formed.
+    const QString url = QStringLiteral("https://example.invalid/a.exe");
+    const QString quoted =
+        QStringLiteral("\"%1\"").arg(signRow("0.2.0", url, QString::fromLatin1(kAbcSha256)));
+
+    QVERIFY(parseRow(feedRow("0.2.1", url, QString(), QString::fromLatin1(kAbcSha256), quoted),
+                     "0.1.0").isEmpty());
+    QVERIFY(parseRow(feedRow("0.2.0", QStringLiteral("https://evil.invalid/a.exe"), QString(),
+                             QString::fromLatin1(kAbcSha256), quoted), "0.1.0").isEmpty());
+    QVERIFY(parseRow(feedRow("0.2.0", url, QString(),
+                             QStringLiteral("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+                             quoted), "0.1.0").isEmpty());
+    // The unchanged row with the same signature is an offer: the refusals above are not the suite
+    // refusing everything.
+    QVERIFY(!parseRow(feedRow("0.2.0", url, QString(), QString::fromLatin1(kAbcSha256), quoted),
+                      "0.1.0").isEmpty());
+}
+
+void TstUpdateFeed::aRowWithoutADigestIsNotAnOffer()
+{
+    // D-43 is now carried by the signature: the digest is a signed field, so a row without one can
+    // never verify and is refused; the old pinned-digest fallback is gone.
+    const QString url = QStringLiteral("https://example.invalid/a.exe");
+    QVERIFY(parseRow(feedRow("0.2.0", url, QString(), QString(), QStringLiteral("\"\"")),
+                     "0.1.0").isEmpty());
+    const QByteArray missingDigest =
+        QStringLiteral("{\"version\":\"0.2.0\",\"url\":\"%1\",\"signature\":\"%2\"}")
+            .arg(url, signRow("0.2.0", url, QString())).toUtf8();
+    QVERIFY(parseRow(missingDigest, "0.1.0").isEmpty());
+}
+
+void TstUpdateFeed::anUnsignedCachedOfferIsNotAvailable()
+{
+    // The retry path re-reads its cached offer through parseRelease too. A cache written while its
+    // row was unsigned (or edited on disk) is not an offer, even though the retry state names it.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateRetryState state; state.target = "0.2.0"; state.attemptsFailed = 1;
+    state.lastClass = "installer.locked_file";
+    state.lastOffer = QJsonDocument::fromJson(
+        feedRow("0.2.0", QString::fromLatin1(kSetupUrl), QString(), QString::fromLatin1(kAbcSha256),
+                QStringLiteral("null"))).object().toVariantMap();
+    const auto path = dir.filePath("retry-state.json"); QVERIFY(state.save(path));
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    QVERIFY(client.availableUpdate().isEmpty());
+    QVERIFY(!client.mandatory());
+    QCOMPARE(client.state(), QStringLiteral("idle"));
+}
+
+void TstUpdateFeed::aNonHexDigestIsNotAnOffer()
+{
+    // Signed and well-formed, but the digest is not 64 hex characters: a value that can never
+    // equal a package's SHA-256 cannot be an offer, whatever the signature says (CR-05).
+    const QString url = QStringLiteral("https://example.invalid/a.exe");
+    QVERIFY(parseRow(feedRow("0.2.0", url, QString(), QString(64, QLatin1Char('z'))), "0.1.0").isEmpty());
+    QVERIFY(parseRow(feedRow("0.2.0", url, QString(), QString(63, QLatin1Char('a'))), "0.1.0").isEmpty());
+}
+
+void TstUpdateFeed::aRowWithAMalformedSignatureIsNotAnOffer()
+{
+    // CR-05: Qt's default base64 decoder skips characters it does not know, so a signature with
+    // junk inserted still decodes to the real 64 bytes. The client must refuse it: strict base64
+    // or nothing.
+    const QString url = QStringLiteral("https://example.invalid/a.exe");
+    const QString signature = signRow("0.2.0", url, QString::fromLatin1(kAbcSha256));
+    const QString withJunk = signature.left(4) + QStringLiteral("!") + signature.mid(4);
+    // What the lenient decoder does: the junk is skipped and the signed bytes remain.
+    QCOMPARE(QByteArray::fromBase64(withJunk.toLatin1()), QByteArray::fromBase64(signature.toLatin1()));
+    QVERIFY(parseRow(feedRow("0.2.0", url, QString(), QString::fromLatin1(kAbcSha256),
+                             QStringLiteral("\"%1\"").arg(withJunk)), "0.1.0").isEmpty());
+}
+
+void TstUpdateFeed::fileSha256HashesTheFilesBytes()
 {
     QVERIFY(m_dir.isValid());
     const QString path = m_dir.path() + QStringLiteral("/payload.bin");
@@ -379,59 +625,497 @@ void TstUpdateFeed::downloadUpdateVerifiesTheChecksum()
     QVERIFY(file.open(QIODevice::WriteOnly));
     file.write(QByteArrayLiteral("abc"));
     file.close();
-
-    // NIST's published SHA-256 test vector for "abc": a hash that returned anything else - or that
-    // compared a value against itself - fails here.
-    const QString abc =
-        QStringLiteral("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    QCOMPARE(UpdateFeedClient::fileSha256(path), abc);
-    QVERIFY(UpdateFeedClient::verifyFileChecksum(path, abc));
-    // Digests are hex, and a feed row may publish them in either case.
-    QVERIFY(UpdateFeedClient::verifyFileChecksum(path, abc.toUpper()));
-
-    // D-43: a mismatch is a refusal, and so is having nothing to compare against.
-    QVERIFY(!UpdateFeedClient::verifyFileChecksum(
-        path, QStringLiteral("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")));
-    QVERIFY(!UpdateFeedClient::verifyFileChecksum(path, QString()));
-    QVERIFY(!UpdateFeedClient::verifyFileChecksum(m_dir.path() + QStringLiteral("/absent"), abc));
-
-    // The empty file's vector, for completeness.
-    const QString emptyPath = m_dir.path() + QStringLiteral("/empty.bin");
-    QFile empty(emptyPath);
-    QVERIFY(empty.open(QIODevice::WriteOnly));
-    empty.close();
-    QVERIFY(UpdateFeedClient::verifyFileChecksum(
-        emptyPath, QStringLiteral("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")));
+    QCOMPARE(UpdateFeedClient::fileSha256(path), QString::fromLatin1(kAbcSha256));
+    QVERIFY(UpdateFeedClient::fileSha256(m_dir.path() + QStringLiteral("/absent")).isEmpty());
 }
 
-void TstUpdateFeed::downloadUpdateRefusesWithoutADigest()
+void TstUpdateFeed::downloadUpdatePassesTheAuthenticatedIdentityToTheApplier()
 {
-    UpdateFeedClient client;
-    // Nothing here talks to the network: the refusal happens before any request is made.
-    client.setBaseUrl(QStringLiteral("http://127.0.0.1:1"));
+    // WR-01: there is one way to download, and the version and digest it uses are the ones the
+    // authenticated offer carries - not arguments a caller could substitute.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString base = writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setBaseUrl(base); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
 
+    client.checkForUpdates();
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate());
+    QTRY_COMPARE(client.state(), QStringLiteral("installing"));
+    QCOMPARE(applier->seenFolders().last(), QString::fromLatin1(kSetupFolder));
+    QCOMPARE(applier->seenExpectedVersion(), QStringLiteral("0.2.0"));
+    QCOMPARE(applier->seenExpectedSha256(), QString::fromLatin1(kAbcSha256));
+}
+
+void TstUpdateFeed::downloadUpdateRefusesWithoutACachedOffer()
+{
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setBaseUrl(QStringLiteral("http://127.0.0.1:1"));
     int exits = 0;
     const auto applier = useFake(client, &exits);
 
     QCOMPARE(client.state(), QStringLiteral("idle"));
-    QVERIFY(!client.downloadUpdate(QStringLiteral("https://example.invalid/a.exe"), QString()));
-    QCOMPARE(client.state(), QStringLiteral("failed"));
-    QCOMPARE(applier->downloads.load(), 0); // a row with no digest never reaches Velopack
-    QVERIFY(!client.failure().value(QStringLiteral("error")).toString().isEmpty());
-    // ADR-0008: the client never generates a reference code, so a refusal it makes itself (no
-    // digest, no URL) carries none - a code support cannot resolve is worse than no code.
-    QVERIFY2(client.failure().value(QStringLiteral("reference")).toString().isEmpty(),
-             "the client must not invent an ADR-0008 reference code");
-    QVERIFY(!client.readyToInstall());
-
-    // An empty URL is equally unactionable.
-    QVERIFY(!client.downloadUpdate(QString(), QStringLiteral("ba7816bf")));
+    QVERIFY(!client.downloadUpdate());
+    // Nothing to download is not a failure the person must be told about, and it never reaches
+    // Velopack.
+    QCOMPARE(client.state(), QStringLiteral("idle"));
     QCOMPARE(applier->downloads.load(), 0);
+    QVERIFY(client.availableUpdate().isEmpty());
+}
+
+void TstUpdateFeed::aTamperedFeedRowDoesNotHideAnAuthenticatedUpdate()
+{
+    // CR-03 / docs/spec/client.md: a failed update never hides the mandatory window and never
+    // unblocks Play. A later feed response that does not verify leaves the authenticated offer in
+    // place instead of clearing it and going idle.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString base = writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setBaseUrl(base); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    useFake(client, &exits);
+
+    QSignalSpy finished(&client, &UpdateFeedClient::checkFinished);
+    client.checkForUpdates();
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.mandatory());
+    const QVariantMap authenticated = client.availableUpdate();
+    QCOMPARE(authenticated.value("version").toString(), QStringLiteral("0.2.0"));
+
+    // The feed now serves the same row unsigned.
+    QVERIFY(writeRawFeed(dir.path(), QStringLiteral("/api/releases/client"),
+                         feedRow("0.2.0", QString::fromLatin1(kSetupUrl), QString(),
+                                 QString::fromLatin1(kAbcSha256), QStringLiteral("null"))));
+    finished.clear();
+    client.checkForUpdates();
+    QVERIFY(finished.wait(5000));
+
+    QCOMPARE(client.state(), QStringLiteral("failed"));
+    QCOMPARE(client.availableUpdate(), authenticated);
+    QVERIFY(client.mandatory());
+    QVERIFY(!client.readyToInstall());
+}
+
+void TstUpdateFeed::aTamperedFeedRowWithoutAnOfferStaysIdle()
+{
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QVERIFY(writeRawFeed(dir.path(), QStringLiteral("/api/releases/client"),
+                         feedRow("0.2.0", QString::fromLatin1(kSetupUrl), QString(),
+                                 QString::fromLatin1(kAbcSha256), QStringLiteral("null"))));
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setBaseUrl(QUrl::fromLocalFile(dir.path()).toString());
+    client.setInstalledVersion("0.1.0");
+    QSignalSpy finished(&client, &UpdateFeedClient::checkFinished);
+    client.checkForUpdates();
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(client.state(), QStringLiteral("idle"));
+    QVERIFY(client.availableUpdate().isEmpty());
+    QVERIFY(!client.mandatory());
+}
+
+void TstUpdateFeed::aRefusedFeedRowDoesNotSpendTheRetryBudget()
+{
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString base = writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setBaseUrl(base); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    useFake(client, &exits);
+    QSignalSpy finished(&client, &UpdateFeedClient::checkFinished);
+    client.checkForUpdates();
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(client.state(), QStringLiteral("available"));
+    QCOMPARE(client.retryState().attemptsFailed, 0);
+
+    QVERIFY(writeRawFeed(dir.path(), QStringLiteral("/api/releases/client"),
+                         feedRow("0.2.0", QString::fromLatin1(kSetupUrl), QString(),
+                                 QString::fromLatin1(kAbcSha256), QStringLiteral("null"))));
+    finished.clear();
+    client.checkForUpdates();
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(client.state(), QStringLiteral("failed"));
+    // ADR-0077 item 3: a feed that cannot be verified is not an install failure; the automatic
+    // budget is spent by installs, not by reads.
+    QCOMPARE(client.retryState().attemptsFailed, 0);
+    QVERIFY(client.retryState().lastClass.isEmpty());
+}
+
+void TstUpdateFeed::stagedPackageMatchesOnlyTheSignedBytes()
+{
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("RentaPC-0.2.0-full.nupkg"));
+    QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("abc"); file.close();
+
+    QString actual;
+    QVERIFY(VelopackUpdater::packageMatchesSignedDigest(path, QString::fromLatin1(kAbcSha256), &actual));
+    QCOMPARE(actual.toLower(), QString::fromLatin1(kAbcSha256));
+
+    // One changed byte is a different package.
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write("abd"); file.close();
+    actual.clear();
+    QVERIFY(!VelopackUpdater::packageMatchesSignedDigest(path, QString::fromLatin1(kAbcSha256), &actual));
+    QVERIFY(!actual.isEmpty());
+    QVERIFY(actual.compare(QString::fromLatin1(kAbcSha256), Qt::CaseInsensitive) != 0);
+
+    QVERIFY(!VelopackUpdater::packageMatchesSignedDigest(dir.filePath(QStringLiteral("missing.nupkg")),
+                                                         QString::fromLatin1(kAbcSha256), nullptr));
+}
+
+void TstUpdateFeed::onlyAPlainPackageFileNameIsAccepted()
+{
+    QVERIFY(VelopackUpdater::isPlainPackageFileName(QStringLiteral("RentaPC-0.2.0-full.nupkg")));
+    QVERIFY(!VelopackUpdater::isPlainPackageFileName(QString()));
+    QVERIFY(!VelopackUpdater::isPlainPackageFileName(QStringLiteral("../RentaPC-0.2.0-full.nupkg")));
+    QVERIFY(!VelopackUpdater::isPlainPackageFileName(QStringLiteral("sub/RentaPC-0.2.0-full.nupkg")));
+    QVERIFY(!VelopackUpdater::isPlainPackageFileName(QStringLiteral("C:\\RentaPC-0.2.0-full.nupkg")));
+    QVERIFY(!VelopackUpdater::isPlainPackageFileName(QStringLiteral("RentaPC-0.2.0-full.exe")));
+}
+
+void TstUpdateFeed::aStagingCleanupNeverFollowsAJunction()
+{
+#ifdef Q_OS_WIN
+    // CR-01 (round 3): a junction is a directory to Qt, so removeRecursively would walk into its
+    // target. The cleanup must remove the link itself and never touch what it points at.
+    QTemporaryDir outside; QVERIFY(outside.isValid());
+    QFile sentinel(outside.filePath(QStringLiteral("sentinel.txt")));
+    QVERIFY(sentinel.open(QIODevice::WriteOnly));
+    QCOMPARE(sentinel.write("keep"), qint64(4));
+    sentinel.close();
+
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString staging =
+        dir.filePath(QStringLiteral("rentapc-update-33333333-3333-4333-8333-333333333333"));
+    QVERIFY(QDir().mkpath(staging + QStringLiteral("/packages")));
+    QFile payload(staging + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    const QString link = staging + QStringLiteral("/packages/outside");
+    QProcess mklink;
+    mklink.start(QStringLiteral("cmd"),
+                 {QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                  QDir::toNativeSeparators(link), QDir::toNativeSeparators(outside.path())});
+    QVERIFY(mklink.waitForFinished(10000));
+    QCOMPARE(mklink.exitCode(), 0);
+    QVERIFY(QFileInfo(link).isJunction());
+
+    QVERIFY(VelopackUpdater::removeStagingFolder(staging));
+
+    QVERIFY(!QFileInfo::exists(staging));
+    QVERIFY(QFile::exists(outside.filePath(QStringLiteral("sentinel.txt"))));
+    QVERIFY(QDir(outside.path()).exists());
+#endif
+}
+
+void TstUpdateFeed::removingAStagingFolderLeavesNothing()
+{
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString staging = dir.filePath(QStringLiteral("rentapc-update-22222222-2222-4222-8222-222222222222"));
+    QVERIFY(QDir().mkpath(staging + QStringLiteral("/packages")));
+    QFile payload(staging + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+
+    QVERIFY(VelopackUpdater::removeStagingFolder(staging));
+    QVERIFY(!QFileInfo::exists(staging));
+    // Absent and empty paths are nothing left to remove, not a failure.
+    QVERIFY(VelopackUpdater::removeStagingFolder(staging));
+    QVERIFY(VelopackUpdater::removeStagingFolder(QString()));
+}
+
+void TstUpdateFeed::aSecondStagingAttemptDropsTheFirstStagingFolder()
+{
+    // WR-01 (round 3): the cleanup a second download runs must be exercised through the function
+    // the applier calls, not through a copy of the idea.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString first =
+        dir.filePath(QStringLiteral("rentapc-update-44444444-4444-4444-8444-444444444444"));
+    QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
+    QFile payload(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    QString current = first;
+    QStringList pending;
+    QString error;
+
+    QVERIFY(VelopackUpdater::startStagingAttempt(false, &current, &pending, &error));
+    QVERIFY(error.isEmpty());
+    QVERIFY(current.isEmpty());
+    QVERIFY(pending.isEmpty());
+    QVERIFY(!QFileInfo::exists(first));
+}
+
+void TstUpdateFeed::aSecondStagingAttemptKeepsAFolderItCouldNotRemove()
+{
+    // WR-02 (round 3): a failed removal keeps the path so a later attempt can retry; the path is
+    // cleared only when the folder is actually gone.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString first =
+        dir.filePath(QStringLiteral("rentapc-update-55555555-5555-4555-8555-555555555555"));
+    QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
+    QFile locked(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(locked.open(QIODevice::WriteOnly));
+    QCOMPARE(locked.write("abc"), qint64(3));
+    // An open handle without FILE_SHARE_DELETE keeps the file, and therefore the folder, from being
+    // removed.
+    QString current = first;
+    QStringList pending;
+    QString error;
+
+    QVERIFY(VelopackUpdater::startStagingAttempt(false, &current, &pending, &error));
+    QVERIFY(current.isEmpty());
+    QCOMPARE(pending.size(), 1);
+    QCOMPARE(pending.first(), first);
+    QVERIFY(QFileInfo::exists(first));
+
+    locked.close();
+    QVERIFY(VelopackUpdater::startStagingAttempt(false, &current, &pending, &error));
+    QVERIFY(pending.isEmpty());
+    QVERIFY(!QFileInfo::exists(first));
+}
+
+void TstUpdateFeed::aHandedOffStagingAttemptIsRefused()
+{
+    // CR-02 (round 3): once Update.exe has been handed the package, no later attempt may remove
+    // the folder under it.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString first =
+        dir.filePath(QStringLiteral("rentapc-update-66666666-6666-4666-8666-666666666666"));
+    QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
+    QFile payload(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    QString current = first;
+    QStringList pending;
+    QString error;
+
+    QVERIFY(!VelopackUpdater::startStagingAttempt(true, &current, &pending, &error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(current, first);
+    QVERIFY(pending.isEmpty());
+    QVERIFY(QFileInfo::exists(first));
+}
+
+void TstUpdateFeed::aStagingFolderBeyondMaxPathIsRemoved()
+{
+#ifdef Q_OS_WIN
+    // WR-03 (round 4): Qt creates the staging tree with extended-length support, so the native
+    // remover must use the same \\?\ form or a deep stage can never be removed and every retry
+    // keeps it.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QString deep = dir.path();
+    for (int i = 0; i < 10; ++i)
+        deep += QStringLiteral("/staged-package-segment-%1").arg(i);
+    QVERIFY2(deep.length() > 260, "the fixture must be longer than MAX_PATH");
+    QVERIFY(QDir().mkpath(deep));
+    QFile payload(deep + QStringLiteral("/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+
+    QVERIFY(VelopackUpdater::removeStagingFolder(deep));
+    QVERIFY(!QFileInfo::exists(deep));
+#endif
+}
+
+void TstUpdateFeed::anAbsentStagingFolderCountsAsRemoved()
+{
+    // WR-03 (round 4): an absent path is nothing to remove and must report success from that
+    // failing call's own error, before any later call can replace it. A real failure keeps the
+    // path for retry; aSecondStagingAttemptKeepsAFolderItCouldNotRemove pins that row.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const QString absent =
+        dir.filePath(QStringLiteral("rentapc-update-77777777-7777-4777-8777-777777777777"));
+    QString current = absent;
+    QStringList pending;
+    QString error;
+
+    QVERIFY(VelopackUpdater::startStagingAttempt(false, &current, &pending, &error));
+    QVERIFY(error.isEmpty());
+    QVERIFY(current.isEmpty());
+    QVERIFY(pending.isEmpty());
+    QVERIFY(VelopackUpdater::removeStagingFolder(absent));
+}
+
+void TstUpdateFeed::aRecordedHandedOffStagingFolderIsRemovedOnTheNextStart()
+{
+    // WR-02 (round 4) and CR-01 (round 6): the hand-off record is one value, "<uuid>|<version>",
+    // and the next start removes exactly that staging folder once the recorded version runs. The
+    // record clears only when the folder is gone, so a folder the updater still holds is retried.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QSettings settings(dir.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
+
+    const QString firstUuid = QStringLiteral("88888888-8888-4888-8888-888888888888");
+    const QString first = dir.filePath(QStringLiteral("rentapc-update-") + firstUuid);
+    QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
+    QFile payload(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(payload.open(QIODevice::WriteOnly));
+    payload.write("abc");
+    payload.close();
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      firstUuid + QStringLiteral("|0.1.40"));
+    settings.sync();
+
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
+                                                   QStringLiteral("0.1.40")));
+    QVERIFY(!QFileInfo::exists(first));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
+
+    const QString secondUuid = QStringLiteral("99999999-9999-4999-8999-999999999999");
+    const QString second = dir.filePath(QStringLiteral("rentapc-update-") + secondUuid);
+    QVERIFY(QDir().mkpath(second + QStringLiteral("/packages")));
+    QFile locked(second + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
+    QVERIFY(locked.open(QIODevice::WriteOnly));
+    QCOMPARE(locked.write("abc"), qint64(3));
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      secondUuid + QStringLiteral("|0.1.40"));
+    settings.sync();
+
+    // A handle without delete sharing stands in for an updater still using the package.
+    QVERIFY(!VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
+                                                    QStringLiteral("0.1.40")));
+    QCOMPARE(settings.value(VelopackUpdater::handedOffStagingRecordKey()).toString(),
+             secondUuid + QStringLiteral("|0.1.40"));
+    QVERIFY(QFileInfo::exists(second));
+
+    locked.close();
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
+                                                   QStringLiteral("0.1.40")));
+    QVERIFY(!QFileInfo::exists(second));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
+
+    // Nothing recorded is nothing to remove.
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
+                                                   QStringLiteral("0.1.40")));
+}
+
+void TstUpdateFeed::aRecordedHandOffForANewerVersionIsKept()
+{
+    // CR-01 (round 6): the record can belong to an update that has not applied yet. A launch of the
+    // old version (the stream, pair and quit subcommands skip the instance guard) must not delete
+    // the package Update.exe is still waiting to read.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QSettings settings(dir.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
+    const QString uuid = QStringLiteral("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    const QString folder = dir.filePath(QStringLiteral("rentapc-update-") + uuid);
+    QVERIFY(QDir().mkpath(folder + QStringLiteral("/packages")));
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      uuid + QStringLiteral("|9.9.9"));
+    settings.sync();
+
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
+                                                   QStringLiteral("0.1.40")));
+    QVERIFY2(QFileInfo::exists(folder), "a stage for a version that has not applied must be kept");
+    QVERIFY(settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
+
+    VelopackUpdater::removeStagingFolder(folder);
+}
+
+void TstUpdateFeed::aRecordedPathOutsideTheStagingRootIsClearedWithoutDeleting()
+{
+    // CR-02 (round 6): the record is only ever a UUID; the delete target is built under the
+    // staging root. An identically named folder outside the root is never touched.
+    QTemporaryDir staging; QVERIFY(staging.isValid());
+    QTemporaryDir outside; QVERIFY(outside.isValid());
+    const QString uuid = QStringLiteral("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    const QString outsideFolder = outside.filePath(QStringLiteral("rentapc-update-") + uuid);
+    QVERIFY(QDir().mkpath(outsideFolder));
+    const QString sentinel = outsideFolder + QStringLiteral("/sentinel.txt");
+    QFile file(sentinel);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("keep");
+    file.close();
+
+    QSettings settings(staging.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      uuid + QStringLiteral("|0.1.40"));
+    settings.sync();
+
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, staging.path(),
+                                                   QStringLiteral("0.1.40")));
+    QVERIFY2(QFile::exists(sentinel),
+             "a staging-shaped folder outside the staging root must not be deleted");
+    QVERIFY(QFileInfo::exists(outsideFolder));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
+
+    VelopackUpdater::removeStagingFolder(outside.path());
+}
+
+void TstUpdateFeed::aRecordWithExtraCharactersAfterItsUuidIsRejected()
+{
+    // CR-02 (round 6): QUuid::fromString accepts a valid prefix with trailing characters, so the
+    // record must be an exact full UUID. A malformed record is cleared and deletes nothing.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QSettings settings(dir.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
+    const QString uuid = QStringLiteral("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+    const QString folder = dir.filePath(QStringLiteral("rentapc-update-") + uuid);
+    QVERIFY(QDir().mkpath(folder));
+    const QString sentinel = folder + QStringLiteral("/sentinel.txt");
+    QFile file(sentinel);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("keep");
+    file.close();
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      uuid + QStringLiteral("-extra|0.1.40"));
+    settings.sync();
+
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
+                                                   QStringLiteral("0.1.40")));
+    QVERIFY2(QFile::exists(sentinel), "a record with extra characters must delete nothing");
+    QVERIFY(QFileInfo::exists(folder));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
+
+    VelopackUpdater::removeStagingFolder(folder);
+}
+
+void TstUpdateFeed::downloadUsesTheStagingGateAndRecordsTheHandOff()
+{
+#ifdef FORK_ROOT
+    // WR-01/IN-02 (round 4): the suite builds without SEATHUB_VELOPACK, so the real applier is
+    // not in this binary. This pin is deliberately narrow: it guards the two production lines a
+    // future edit could drop with every other test still green.
+    QFile source(QStringLiteral(FORK_ROOT "/app/seathub/velopack_updater.cpp"));
+    QVERIFY2(source.open(QIODevice::ReadOnly), "the applier source must be readable");
+    const QString text = QString::fromUtf8(source.readAll());
+
+    const int download = text.indexOf(QStringLiteral("bool download("));
+    QVERIFY(download >= 0);
+    const int gate = text.indexOf(QStringLiteral("startStagingAttempt(m_handedOff"), download);
+    const int release = text.indexOf(QStringLiteral("release();"), download);
+    const int trusted = text.indexOf(QStringLiteral("isTrustedFeedFolder(folder, m_host)"), download);
+    QVERIFY2(gate > download, "download() must begin with the staging-attempt gate");
+    QVERIFY(release > gate);
+    QVERIFY(trusted > gate);
+
+    const int apply = text.indexOf(QStringLiteral("bool applyAfterExit"), download);
+    QVERIFY(apply >= 0);
+    const int handedOff = text.indexOf(QStringLiteral("m_handedOff = true;"), apply);
+    const int recorded = text.indexOf(QStringLiteral("handedOffStagingRecordKey()"), apply);
+    QVERIFY2(handedOff > apply, "a successful hand-off must set m_handedOff");
+    QVERIFY2(recorded > handedOff,
+             "a successful hand-off must write one staging record after m_handedOff");
+    QVERIFY2(!text.contains(QStringLiteral("handedOffStagingPathKey")),
+             "the two-key hand-off record must not return");
+    QVERIFY2(!text.contains(QStringLiteral("handedOffStagingVersionKey")),
+             "the two-key hand-off record must not return");
+    QVERIFY2(text.contains(QStringLiteral("QSettings::NativeFormat")),
+             "the hand-off record must use native per-user settings");
+    QVERIFY2(text.contains(QStringLiteral("setFallbacksEnabled(false)")),
+             "the hand-off record must not read portable settings fallbacks");
+#endif
 }
 
 void TstUpdateFeed::updatesAreBlockedDuringAStream()
 {
-    UpdateFeedClient client;
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
     client.setBaseUrl(QStringLiteral("http://127.0.0.1:1"));
     int exits = 0;
     const auto applier = useFake(client, &exits);
@@ -442,9 +1126,8 @@ void TstUpdateFeed::updatesAreBlockedDuringAStream()
     QVERIFY(client.blockedBySession());
     QCOMPARE(client.checkForUpdates(), false);
 
-    // Refused before the URL or the digest is even looked at.
-    QVERIFY(!client.downloadUpdate(QStringLiteral("https://example.invalid/a.exe"),
-                                   QStringLiteral("ba7816bf")));
+    // Refused while the session runs, before any offer or download is looked at.
+    QVERIFY(!client.downloadUpdate());
     QVERIFY(!client.installDownloaded());
     QCOMPARE(applier->downloads.load(), 0); QCOMPARE(applier->applies.load(), 0); QCOMPARE(exits, 0);
 
@@ -665,26 +1348,26 @@ void TstUpdateFeed::latestReleaseIsMandatoryFloor()
     for (const QJsonValue& floor : floors) {
         row.insert("min_version", floor);
         for (const char* installed : {"0.1.0", "0.9.0", "0.9.9"}) {
-            const auto offer = UpdateFeedClient::parseRelease(QJsonDocument(row).toJson(), installed, {});
+            const auto offer = parseRow(QJsonDocument(row).toJson(), installed);
             QVERIFY2(offer.value("mandatory").toBool(), installed);
             QVERIFY2(!offer.contains("min_version"), "no independent floor is carried");
         }
         // A newer install is current whatever the row's floor says (ADR-0077 Amendment R5).
         for (const char* installed : {"0.10.1", "5.0.0"})
-            QVERIFY2(UpdateFeedClient::parseRelease(QJsonDocument(row).toJson(), installed, {}).isEmpty(), installed);
+            QVERIFY2(parseRow(QJsonDocument(row).toJson(), installed).isEmpty(), installed);
         // Equal means current, however the version is spelled: no window.
-        QVERIFY(UpdateFeedClient::parseRelease(QJsonDocument(row).toJson(), "0.10.0", {}).isEmpty());
-        QVERIFY(UpdateFeedClient::parseRelease(QJsonDocument(row).toJson(), "v0.10", {}).isEmpty());
+        QVERIFY(parseRow(QJsonDocument(row).toJson(), "0.10.0").isEmpty());
+        QVERIFY(parseRow(QJsonDocument(row).toJson(), "v0.10").isEmpty());
     }
     row.remove("min_version");
-    QVERIFY(UpdateFeedClient::parseRelease(QJsonDocument(row).toJson(), "0.9.9", {}).value("mandatory").toBool());
+    QVERIFY(parseRow(QJsonDocument(row).toJson(), "0.9.9").value("mandatory").toBool());
     // The operator re-pinned the current row to an older release: the newer build stays (roll forward).
-    QVERIFY(UpdateFeedClient::parseRelease(QJsonDocument(row).toJson(), "0.11.0", {}).isEmpty());
+    QVERIFY(parseRow(QJsonDocument(row).toJson(), "0.11.0").isEmpty());
     QVERIFY(UpdateFeedClient::isSameVersion("0.10.0", "0.10"));
     QVERIFY(!UpdateFeedClient::isSameVersion("0.10.0", "0.10.1"));
 
     // The client has no optional path left at all.
-    UpdateFeedClient client;
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
     QCOMPARE(client.metaObject()->indexOfProperty("optionalOffer"), -1);
     QCOMPARE(client.metaObject()->indexOfMethod("dismissOptional()"), -1);
 
@@ -694,20 +1377,30 @@ void TstUpdateFeed::latestReleaseIsMandatoryFloor()
     cached.lastOffer = QJsonDocument::fromJson(feedRow("0.10.0")).object().toVariantMap();
     cached.lastOffer.insert("min_version", "0.1.0");
     const auto path = dir.filePath("retry-state.json"); QVERIFY(cached.save(path));
-    UpdateFeedClient older; older.setRetryStatePath(path); older.setInstalledVersion("0.5.0");
+    UpdateFeedClient older; older.setReleasePublicKeyForTesting(testReleasePublicKey());
+    older.setRetryStatePath(path); older.setInstalledVersion("0.5.0");
     QVERIFY(older.mandatory()); QCOMPARE(older.state(), QString("failed"));
 }
-namespace {
 QString writeLocalFeed(const QString& folder, const QString& url, const QString& floor,
-                       const QString& digest = QString::fromLatin1(kAbcSha256))
+                       const QString& digest)
 {
     QDir().mkpath(folder + "/api/releases");
     QFile file(folder + "/api/releases/client");
     if (!file.open(QIODevice::WriteOnly)) return {};
-    const QJsonObject row{{"version", "0.2.0"}, {"url", url}, {"min_version", floor}, {"sha256", digest}};
+    const QJsonObject row{{"version", "0.2.0"}, {"url", url}, {"min_version", floor}, {"sha256", digest},
+                          {"signature", signRow("0.2.0", url, digest)}};
     if (file.write(QJsonDocument(row).toJson()) <= 0) return {};
     return QUrl::fromLocalFile(folder).toString();
 }
+
+// Writes exactly the body a test wants at the feed's one route, so a test can serve a row a real
+// feed would never produce (unsigned, edited, not JSON at all).
+bool writeRawFeed(const QString& folder, const QString& path, const QByteArray& body)
+{
+    QDir().mkpath(folder + QStringLiteral("/api/releases"));
+    QFile file(folder + path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    return file.write(body) == body.size();
 }
 namespace {
 const char* const kTrustedOld = "https://api.rentapc.online/releases/client/RentaPC-Setup-OLD.exe";
@@ -717,8 +1410,7 @@ void exhaustedState(const QString& path)
 {
     UpdateRetryState state; state.target = "0.2.0"; state.attemptsFailed = 4;
     state.lastClass = "installer.locked_file"; state.exhaustedReported = true;
-    state.lastOffer = UpdateFeedClient::parseRelease(feedRow("0.2.0", QString::fromLatin1(kTrustedOld)), "0.1.0",
-                                                     QString::fromLatin1(kAbcSha256));
+    state.lastOffer = parseRow(feedRow("0.2.0", QString::fromLatin1(kTrustedOld)), "0.1.0");
     QVERIFY(state.save(path));
 }
 }
@@ -727,7 +1419,7 @@ void TstUpdateFeed::persistentFailureReReadsTheFeedForReinstall()
     QTemporaryDir dir; QVERIFY(dir.isValid());
     const auto path = dir.filePath("retry-state.json");
     exhaustedState(path);
-    UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
     // Blocked, with the in-house reinstall available: the window is up and the budget is spent.
     QVERIFY(client.mandatory()); QVERIFY(client.exhausted());
     QCOMPARE(client.manualDownloadUrl(), QString::fromLatin1(kTrustedOld));
@@ -765,7 +1457,7 @@ void TstUpdateFeed::tryAgainDownloadsTheRowJustRead()
     QTemporaryDir dir; QVERIFY(dir.isValid());
     const auto path = dir.filePath("retry-state.json");
     exhaustedState(path);
-    UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
     int exits = 0;
     const auto applier = useFake(client, &exits);
     client.setBaseUrl("http://127.0.0.1:1");
@@ -787,9 +1479,9 @@ void TstUpdateFeed::aCachedOfferNeverLaunchesAnInstaller()
 {
     QTemporaryDir dir; QVERIFY(dir.isValid());
     UpdateRetryState state; state.target = "0.2.0"; state.attemptsFailed = 1; state.lastClass = "installer.locked_file";
-    state.lastOffer = UpdateFeedClient::parseRelease(feedRow("0.2.0"), "0.1.0", QString::fromLatin1(kAbcSha256));
+    state.lastOffer = parseRow(feedRow("0.2.0"), "0.1.0");
     const auto path = dir.filePath("retry-state.json"); QVERIFY(state.save(path));
-    UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
     int exits = 0;
     const auto applier = useFake(client, &exits);
     int downloads = 0;
@@ -809,17 +1501,16 @@ void TstUpdateFeed::aCachedOfferIsReReadBeforeUpdateDownloads()
     QTemporaryDir dir; QVERIFY(dir.isValid());
     const auto path = dir.filePath("retry-state.json");
     UpdateRetryState state; state.target = "0.2.0";
-    state.lastOffer = UpdateFeedClient::parseRelease(feedRow("0.2.0", "https://example.invalid/CACHED-OLD.exe"),
-                                                     "0.1.0", QString::fromLatin1(kAbcSha256));
+    state.lastOffer = parseRow(feedRow("0.2.0", "https://example.invalid/CACHED-OLD.exe"),
+                                                     "0.1.0");
     QVERIFY(state.save(path));
-    UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
     QCOMPARE(client.state(), QString("available"));
     int exits = 0;
     const auto applier = useFake(client, &exits);
     // Offline: the press starts a read, finds nothing reachable, downloads and applies nothing.
     client.setBaseUrl("http://127.0.0.1:1");
-    QVERIFY(client.downloadUpdate(client.availableUpdate().value("url").toString(),
-                                  client.availableUpdate().value("sha256").toString()));
+    QVERIFY(client.downloadUpdate());
     QTRY_COMPARE(client.state(), QString("failed"));
     QTest::qWait(100);
     QCOMPARE(applier->downloads.load(), 0); QVERIFY(!client.readyToInstall());
@@ -827,30 +1518,10 @@ void TstUpdateFeed::aCachedOfferIsReReadBeforeUpdateDownloads()
     QCOMPARE(client.retryState().attemptsFailed, 0);
     // Online: the same press downloads what the feed says now, whatever the cache said.
     client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
-    QVERIFY(client.downloadUpdate(client.availableUpdate().value("url").toString(),
-                                  client.availableUpdate().value("sha256").toString()));
+    QVERIFY(client.downloadUpdate());
     QTRY_COMPARE(applier->applies.load(), 1);
     QCOMPARE(applier->seenFolders(), QStringList{QString::fromLatin1(kSetupFolder)});
     QTRY_COMPARE(exits, 1);
-}
-void TstUpdateFeed::integrityExhaustionIsReportedOnceAcrossRestart()
-{
-    QTemporaryDir dir; QVERIFY(dir.isValid());
-    const auto path = dir.filePath("retry-state.json");
-    const auto base = writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.2.0", {});
-    int reports = 0;
-    for (int launch = 0; launch < 2; ++launch) {
-        UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
-        client.setBaseUrl(base);
-        client.setInstallerReporter([&](const InstallJournalRecord& r){
-            if (r.failureClass == "installer.retries_exhausted") ++reports;
-            return true;
-        });
-        QVERIFY(client.checkForUpdates()); QTRY_VERIFY(client.state() != "checking");
-        if (launch == 0) QVERIFY(!client.downloadUpdate());
-        QVERIFY(client.exhausted()); QVERIFY(client.mandatory());
-        QCOMPARE(reports, 1); QVERIFY(UpdateRetryState::load(path).exhaustedReported);
-    }
 }
 
 void TstUpdateFeed::theLastKnownOfferWorksOfflineAndFormatsTheRetryTime()
@@ -859,9 +1530,9 @@ void TstUpdateFeed::theLastKnownOfferWorksOfflineAndFormatsTheRetryTime()
     const auto at = QDateTime::fromString("2026-09-30T12:00:00Z", Qt::ISODate);
     UpdateRetryState state; state.target = "0.2.0"; state.attemptsFailed = 2;
     state.lastClass = "installer.locked_file"; state.nextAllowedAt = at.addSecs(5400);
-    state.lastOffer = UpdateFeedClient::parseRelease(feedRow("0.2.0"), "0.1.0", QString::fromLatin1(kAbcSha256));
+    state.lastOffer = parseRow(feedRow("0.2.0"), "0.1.0");
     const auto path = dir.filePath("retry-state.json"); QVERIFY(state.save(path));
-    UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
     client.setRetryClock([at]{ return at; }); client.setBaseUrl("http://127.0.0.1:1");
     QVERIFY(client.mandatory()); QCOMPARE(client.nextAttemptText(), QString("in about 90 minutes"));
     QVERIFY(client.checkForUpdates()); QTRY_COMPARE(client.state(), QString("failed"));
@@ -869,7 +1540,8 @@ void TstUpdateFeed::theLastKnownOfferWorksOfflineAndFormatsTheRetryTime()
     state.nextAllowedAt = at.addSecs(10800); QVERIFY(state.save(path)); client.setRetryStatePath(path);
     client.setRetryClock([at]{ return at; }); QCOMPARE(client.nextAttemptText(), QString("in about 3 hours"));
     state.lastOffer.insert("min_version", "0.1.0"); QVERIFY(state.save(path));
-    UpdateFeedClient older; older.setRetryStatePath(path); older.setInstalledVersion("0.1.5");
+    UpdateFeedClient older; older.setReleasePublicKeyForTesting(testReleasePublicKey());
+    older.setRetryStatePath(path); older.setInstalledVersion("0.1.5");
     QVERIFY(older.mandatory()); QCOMPARE(older.state(), QString("failed")); // the cached floor is ignored (ADR-0077)
     older.setInstalledVersion("0.2.0"); QVERIFY(!older.retryState().exhausted()); // equal to the target: done
 }
@@ -881,7 +1553,7 @@ void TstUpdateFeed::anAvailableReleaseIsAppliedThroughVelopack()
     // person pressed Update once.
     QTemporaryDir dir; QVERIFY(dir.isValid());
     const auto path = dir.filePath("retry-state.json");
-    UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
     int exits = 0;
     const auto applier = useFake(client, &exits);
     bool markerDurableAtApply = false;
@@ -903,8 +1575,7 @@ void TstUpdateFeed::anAvailableReleaseIsAppliedThroughVelopack()
     QVERIFY(client.mandatory());
     QCOMPARE(applier->downloads.load(), 0); // an offer alone starts nothing
 
-    QVERIFY(client.downloadUpdate(client.availableUpdate().value("url").toString(),
-                                  client.availableUpdate().value("sha256").toString()));
+    QVERIFY(client.downloadUpdate());
     QTRY_COMPARE(requested.count(), 1);
     QCOMPARE(downloaded.count(), 1);
     QCOMPARE(downloaded.first().first().toString(), QStringLiteral("0.2.0"));
@@ -953,12 +1624,11 @@ void TstUpdateFeed::aFailedApplyKeepsTheOldVersionAndTheRetryBudget()
 
     // Launch 1: the person presses Update and the updater refuses.
     {
-        UpdateFeedClient client; int exits = 0;
+        UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); int exits = 0;
         const auto applier = launch(client, &exits);
         QVERIFY(client.checkForUpdates());
         QTRY_COMPARE(client.state(), QStringLiteral("available"));
-        QVERIFY(client.downloadUpdate(client.availableUpdate().value("url").toString(),
-                                      client.availableUpdate().value("sha256").toString()));
+        QVERIFY(client.downloadUpdate());
         QTRY_COMPARE(applier->applies.load(), 1);
         QCOMPARE(client.state(), QStringLiteral("failed"));
         QCOMPARE(exits, 0);                                              // the app did not quit
@@ -983,7 +1653,7 @@ void TstUpdateFeed::aFailedApplyKeepsTheOldVersionAndTheRetryBudget()
 
     // Launch 2 (no wait): the first automatic retry runs at once and fails.
     {
-        UpdateFeedClient client; int exits = 0;
+        UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); int exits = 0;
         const auto applier = launch(client, &exits);
         QVERIFY(client.checkForUpdates());
         QTRY_COMPARE(applier->applies.load(), 1);
@@ -997,7 +1667,7 @@ void TstUpdateFeed::aFailedApplyKeepsTheOldVersionAndTheRetryBudget()
     // Launch 3, too early: nothing is downloaded or applied, and nothing is spent.
     {
         clock = clock.addSecs(60);
-        UpdateFeedClient client; int exits = 0;
+        UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); int exits = 0;
         const auto applier = launch(client, &exits);
         QSignalSpy checked(&client, &UpdateFeedClient::checkFinished);
         QVERIFY(client.checkForUpdates());
@@ -1010,7 +1680,7 @@ void TstUpdateFeed::aFailedApplyKeepsTheOldVersionAndTheRetryBudget()
     // Launch 3, after the wait: the second retry runs and fails.
     {
         clock = clock.addSecs(7200);
-        UpdateFeedClient client; int exits = 0;
+        UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); int exits = 0;
         const auto applier = launch(client, &exits);
         QVERIFY(client.checkForUpdates());
         QTRY_COMPARE(applier->applies.load(), 1);
@@ -1023,7 +1693,7 @@ void TstUpdateFeed::aFailedApplyKeepsTheOldVersionAndTheRetryBudget()
     // Launch 4: the last attempt fails, the budget is spent, one report is sent, and the window stays.
     {
         clock = clock.addSecs(14400);
-        UpdateFeedClient client; int exits = 0;
+        UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); int exits = 0;
         const auto applier = launch(client, &exits);
         QVERIFY(client.checkForUpdates());
         QTRY_COMPARE(applier->applies.load(), 1);
@@ -1037,7 +1707,7 @@ void TstUpdateFeed::aFailedApplyKeepsTheOldVersionAndTheRetryBudget()
     // Launch 5, a year later: no automatic attempt and no second report - only the target changing resets it.
     {
         clock = clock.addDays(365);
-        UpdateFeedClient client; int exits = 0;
+        UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); int exits = 0;
         const auto applier = launch(client, &exits);
         QSignalSpy checked(&client, &UpdateFeedClient::checkFinished);
         QVERIFY(client.checkForUpdates());
@@ -1055,7 +1725,7 @@ void TstUpdateFeed::aFolderThatCarriesAnotherVersionIsNotApplied()
     // The row names 0.2.0 but the release folder carries 0.3.0 (for example the row was updated before the
     // folder was): nothing is applied, the old version keeps running, and it is an ordinary failed attempt.
     QTemporaryDir dir; QVERIFY(dir.isValid());
-    UpdateFeedClient client; client.setRetryStatePath(dir.filePath("retry-state.json"));
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(dir.filePath("retry-state.json"));
     client.setInstalledVersion("0.1.0");
     int exits = 0;
     const auto applier = useFake(client, &exits);
@@ -1063,8 +1733,7 @@ void TstUpdateFeed::aFolderThatCarriesAnotherVersionIsNotApplied()
     client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
     QVERIFY(client.checkForUpdates());
     QTRY_COMPARE(client.state(), QStringLiteral("available"));
-    QVERIFY(client.downloadUpdate(client.availableUpdate().value("url").toString(),
-                                  client.availableUpdate().value("sha256").toString()));
+    QVERIFY(client.downloadUpdate());
     QTRY_COMPARE(client.state(), QStringLiteral("failed"));
     QCOMPARE(applier->downloads.load(), 1);
     QCOMPARE(applier->applies.load(), 0);
@@ -1072,6 +1741,76 @@ void TstUpdateFeed::aFolderThatCarriesAnotherVersionIsNotApplied()
     QVERIFY(!client.readyToInstall());
     QVERIFY(client.mandatory());
     QCOMPARE(client.retryState().attemptsFailed, 1);
+}
+
+void TstUpdateFeed::aPackageWhoseDigestDiffersIsNotApplied()
+{
+    // REL-06: the signed row names the full package Velopack applies. A package that is not the one
+    // the row names stays out of "ready", is never handed to the updater, and is an ordinary failed
+    // attempt - the same refusal as a folder carrying another version.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(dir.filePath("retry-state.json")); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
+    applier->packageSha256 =
+        QStringLiteral("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
+    QVERIFY(client.checkForUpdates());
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate());
+    QTRY_COMPARE(client.state(), QStringLiteral("failed"));
+    QCOMPARE(applier->downloads.load(), 1);
+    QCOMPARE(applier->applies.load(), 0);
+    QCOMPARE(exits, 0);
+    QVERIFY(!client.readyToInstall());
+    QCOMPARE(client.failure().value("error").toString(),
+             QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."));
+    QCOMPARE(client.retryState().attemptsFailed, 1);
+    QCOMPARE(client.retryState().lastClass, QStringLiteral("installer.unknown"));
+}
+
+void TstUpdateFeed::aPackageWithoutADigestIsNotApplied()
+{
+    // The applier could not tell what it staged (no SHA256 on the release), so the row cannot be
+    // proven to name it. Refused exactly like a different package.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(dir.filePath("retry-state.json")); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
+    applier->packageSha256.clear();
+    client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
+    QVERIFY(client.checkForUpdates());
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate());
+    QTRY_COMPARE(client.state(), QStringLiteral("failed"));
+    QCOMPARE(applier->downloads.load(), 1);
+    QCOMPARE(applier->applies.load(), 0);
+    QCOMPARE(exits, 0);
+    QVERIFY(!client.readyToInstall());
+    QCOMPARE(client.failure().value("error").toString(),
+             QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."));
+    QCOMPARE(client.retryState().attemptsFailed, 1);
+    QCOMPARE(client.retryState().lastClass, QStringLiteral("installer.unknown"));
+}
+
+void TstUpdateFeed::aPackageDigestIsComparedCaseInsensitively()
+{
+    // SHA-256 hex has two spellings; the feed may publish either, so the comparison folds case.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(dir.filePath("retry-state.json")); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
+    applier->packageSha256 = QString::fromLatin1(kAbcSha256).toUpper();
+    client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
+    QVERIFY(client.checkForUpdates());
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate());
+    QTRY_COMPARE(client.state(), QStringLiteral("installing"));
+    QCOMPARE(applier->applies.load(), 1);
+    QCOMPARE(exits, 1);
 }
 
 void TstUpdateFeed::aPendingHandOffThatLeftTheOldVersionIsOneFailedAttempt()
@@ -1082,7 +1821,7 @@ void TstUpdateFeed::aPendingHandOffThatLeftTheOldVersionIsOneFailedAttempt()
     QTemporaryDir dir; QVERIFY(dir.isValid());
     const auto path = dir.filePath("retry-state.json");
     UpdateRetryState pending; pending.target = "0.2.0"; pending.launched = true; QVERIFY(pending.save(path));
-    UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
     int exits = 0;
     const auto applier = useFake(client, &exits);
     QSemaphore gate;
@@ -1114,7 +1853,7 @@ void TstUpdateFeed::aManualPendingHandOffDoesNotSpendAutomaticBudget()
     const auto path = dir.filePath("retry-state.json");
     UpdateRetryState state; state.target = "0.2.0"; state.launched = state.launchedManual = true;
     QVERIFY(state.save(path));
-    UpdateFeedClient client; client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey()); client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
     int exits = 0;
     const auto applier = useFake(client, &exits);
     QSemaphore gate;
