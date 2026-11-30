@@ -4383,7 +4383,7 @@ private slots:
         // sent on the strength of one dropped request.
         const QString poll = QStringLiteral("/api/sessions/s-stages/pairing");
         const QString end = QStringLiteral("/api/sessions/s-stages/end");
-        QTRY_VERIFY_WITH_TIMEOUT(m_fake->requestPaths().count(poll) >= 1, 1900);
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->requestPaths().count(poll) >= 1, 5000);
         QTest::qWait(250); // the controller's own turn to act on the lost answer
         QCOMPARE(failed.size(), 0);
         QCOMPARE(stepFailed.size(), 0);

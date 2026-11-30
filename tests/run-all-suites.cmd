@@ -199,6 +199,8 @@ set "RC=!ERRORLEVEL!"
 findstr /r /c:"^Totals:.*, 0 failed" "%~1-out.txt" >nul 2>&1
 if errorlevel 1 (
     echo [SUITE FAILED] %~1 exit=!RC! - no ", 0 failed" line in %~1-out.txt
+    rem The file is deleted at the start of this suite's next run: print the failure now.
+    findstr /b /c:"FAIL!" "%~1-out.txt"
     set "FAILED=1"
     goto :eof
 )
@@ -207,6 +209,7 @@ findstr /r /c:"^Totals:" "%~1-out.txt"
 
 if !RC! neq 0 (
     echo [NONZERO EXIT] %~1 exited !RC!
+    findstr /b /c:"FAIL!" "%~1-out.txt"
     set "FAILED=1"
     goto :eof
 )

@@ -1809,8 +1809,9 @@ void TstUpdateFeed::aPackageDigestIsComparedCaseInsensitively()
     QTRY_COMPARE(client.state(), QStringLiteral("available"));
     QVERIFY(client.downloadUpdate());
     QTRY_COMPARE(client.state(), QStringLiteral("installing"));
-    QCOMPARE(applier->applies.load(), 1);
-    QCOMPARE(exits, 1);
+    // "installing" is set before the hand-off and the exit is a queued call, so wait for both.
+    QTRY_COMPARE(applier->applies.load(), 1);
+    QTRY_COMPARE(exits, 1);
 }
 
 void TstUpdateFeed::aPendingHandOffThatLeftTheOldVersionIsOneFailedAttempt()

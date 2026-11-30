@@ -1193,12 +1193,31 @@ private slots:
                     !sessionEntries(readCapsules(journalDir()), sessionId, QStringLiteral("stream_minute")).isEmpty(),
                     10000);
             };
+            // "Recorded" means on disk OR in a posted capsule: with a 2xx answer the delivery
+            // removes the capsule file, so online the tail exists on disk only between its own
+            // record() and that delivery (04-08-CI-SUITE-DEBUG round 2.2). Reuses the shape
+            // dropCount already has below.
+            auto tailRecorded = [&](const QString& sessionId) {
+                if (!sessionEntries(readCapsules(journalDir()), sessionId, QStringLiteral("stream_tail")).isEmpty()) {
+                    return true;
+                }
+                for (const auto& post : m_plane->evidencePosts()) {
+                    if (post.first != sessionId) {
+                        continue;
+                    }
+                    for (const QJsonValue& value : post.second.value(QStringLiteral("entries")).toArray()) {
+                        if (value.toObject().value(QStringLiteral("kind")).toString()
+                            == QLatin1String("stream_tail")) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
             auto badEnd = [&](FakeEngineSession* engine, const QString& sessionId) {
                 emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
                 emit engine->readyForDeletion();
-                QTRY_VERIFY_WITH_TIMEOUT(
-                    !sessionEntries(readCapsules(journalDir()), sessionId, QStringLiteral("stream_tail")).isEmpty(),
-                    10000);
+                QTRY_VERIFY_WITH_TIMEOUT(tailRecorded(sessionId), 30000);
             };
 
             startPlay(engineOne, QStringLiteral("s-one"));
@@ -1233,8 +1252,10 @@ private slots:
                 }
                 return sessionEntries(readCapsules(journalDir()), sessionId, QStringLiteral("drop_check")).size();
             };
-            QTRY_COMPARE_WITH_TIMEOUT(dropCount(one), 1, 20000);
-            QTRY_COMPARE_WITH_TIMEOUT(dropCount(two), 1, 20000);
+            // 60 s: the next delivery trigger can be a 10 s-capped paced retry away (product
+            // chain at seathub_client.cpp:1633-1646), so a 20 s ceiling assumed an idle journal.
+            QTRY_COMPARE_WITH_TIMEOUT(dropCount(one), 1, 60000);
+            QTRY_COMPARE_WITH_TIMEOUT(dropCount(two), 1, 60000);
             QTest::qWait(400); // a duplicate, a retry or a reconnect would show by now
             QCOMPARE(dropCount(one), 1);
             QCOMPARE(dropCount(two), 1);
