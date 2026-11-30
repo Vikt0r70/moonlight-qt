@@ -1105,6 +1105,93 @@ private slots:
         QVERIFY(sawEarlyReconnect);
     }
 
+    // --- Review pins (04-20-T1 review, WR-01/WR-02/IN-01): the guard and the shipped defaults
+    // --- ADR-0179 relies on, each observable without waiting the shipped duration. ---------------
+
+    static QList<QTimer*> activeSingleShotTimers(QObject* owner, int intervalMs)
+    {
+        QList<QTimer*> matches;
+        const QList<QTimer*> timers = owner->findChildren<QTimer*>();
+        for (QTimer* timer : timers) {
+            if (timer->isSingleShot() && timer->isActive() && timer->interval() == intervalMs) {
+                matches.append(timer);
+            }
+        }
+        return matches;
+    }
+
+    // WR-01: `handleMetaDataChanged()` arms the deadline once per attempt. A later metadata signal
+    // (a redirect, a second header block) must not restart it, or a hop that re-sends headers just
+    // before each deadline could keep an otherwise silent connection alive indefinitely.
+    void aSecondMetaDataSignalDoesNotMoveTheFirstFrameDeadline()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        SseClient client;
+        client.setControlPlane(&controlPlane);
+        client.setHelloTimeoutMs(5000);      // far above, so only the first-frame deadline can abort
+        client.setFirstFrameTimeoutMs(800);  // stands for the 2,000 ms shipped bound
+        client.setJitterProvider([]() { return 0.0; });
+        client.start();
+        QCOMPARE(net.replies.count(), 1);
+
+        auto* first = net.replies.first();
+        first->sendHeaders();
+        // A second header block at half the bound. Guarded, the original 800 ms deadline still
+        // fires; a re-armed timer would instead fire at 400 + 800 = 1200 ms, past this window.
+        QTimer::singleShot(400, first, [first]() { first->sendHeaders(); });
+        QTRY_VERIFY_WITH_TIMEOUT(first->wasAborted(), 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 2000);
+        client.stop();
+    }
+
+    // WR-02: the shipped first-frame bound is 2,000 ms (`docs/spec/timing.md` L4, ADR-0179). A
+    // fresh client with no setter call must arm exactly that interval, observed on the live timer
+    // rather than by waiting it out.
+    void aFreshClientArmsTheFirstFrameDeadlineAtItsTwoSecondDefault()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        SseClient client;
+        client.setControlPlane(&controlPlane);
+        // Both bounds stay at their shipped defaults; only jitter is fixed so nothing else varies.
+        client.setJitterProvider([]() { return 0.0; });
+        client.start();
+        QCOMPARE(net.replies.count(), 1);
+
+        net.replies.first()->sendHeaders();
+        QTRY_VERIFY_WITH_TIMEOUT(activeSingleShotTimers(&client, 2000).count() == 1, 1000);
+        client.stop();
+    }
+
+    // IN-01: the replaced-connection cap default is 30,000 ms (V15's cap; the 04-20-T1 early cap
+    // applies to the ordinary schedule only). A fresh client's replaced close must arm exactly that
+    // interval, observed on the live reconnect timer.
+    void aReplacedConnectionWaitsTheThirtySecondCapByDefault()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        SseClient client;
+        client.setControlPlane(&controlPlane);
+        client.setJitterProvider([]() { return 0.0; });
+        client.start();
+        QCOMPARE(net.replies.count(), 1);
+
+        net.replies.first()->pushBytes(closingFrame(QStringLiteral("replaced")));
+        net.replies.first()->finishStream();
+        QTRY_VERIFY_WITH_TIMEOUT(activeSingleShotTimers(&client, 30000).count() == 1, 1000);
+        client.stop();
+    }
+
     // --- V-L5 (ADR-0083 decision 5): the loss clock runs from the close of the last connection
     // --- that received `stream.hello`, or from start-up - not from every attempt's start. --------
 
