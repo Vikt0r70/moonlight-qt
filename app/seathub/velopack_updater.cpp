@@ -290,66 +290,60 @@ bool startStagingAttempt(bool handedOff, QString* current, QStringList* pending,
     return true;
 }
 
-QString handedOffStagingPathKey()
+QString handedOffStagingRecordKey()
 {
-    // Inside the app's own settings group (organisation and application are the ones `main()`
-    // sets), so it lives beside the other SeatHub settings and nowhere else.
-    return QStringLiteral("update/handedOffStagingFolder");
-}
-
-QString handedOffStagingVersionKey()
-{
-    return QStringLiteral("update/handedOffStagingVersion");
+    // Inside the app's own native per-user settings (organisation and application are the ones
+    // `main()` sets), so it lives beside the other SeatHub settings and nowhere else. One value:
+    // "<uuid>|<version>".
+    return QStringLiteral("update/handedOffStaging");
 }
 
 bool cleanHandedOffStaging(QSettings* settings, const QString& stagingRoot,
                            const QString& runningVersion)
 {
     // WR-02 (round 4): a successful hand-off cannot remove its own package, because Update.exe
-    // reads it after this process exits. The next start removes exactly the recorded folder; a
+    // reads it after this process exits. A later start removes exactly the recorded folder; a
     // folder the updater still holds fails here, the record stays, and the start after retries.
     if (settings == nullptr)
         return false;
-    const QString path = settings->value(handedOffStagingPathKey()).toString().trimmed();
-    if (path.isEmpty()) {
-        settings->remove(handedOffStagingVersionKey());
+    const QString record = settings->value(handedOffStagingRecordKey()).toString().trimmed();
+    if (record.isEmpty())
+        return true;
+
+    // CR-02 (round 6): the record holds only a generated UUID and a version, never a path, and the
+    // UUID must be the exact full spelling. QUuid::fromString accepts a valid prefix followed by
+    // extra characters, so the round-trip spelling is what decides. A malformed record is forgotten
+    // without deleting anything; the delete target is built below, never read from the record.
+    const qsizetype separator = record.indexOf(QLatin1Char('|'));
+    const QString uuidText = separator < 0 ? QString() : record.left(separator).trimmed();
+    const QString version = separator < 0 ? QString() : record.mid(separator + 1).trimmed();
+    const QUuid uuid = QUuid::fromString(uuidText);
+    const bool complete = separator >= 0 && !version.isEmpty() && !uuid.isNull()
+                          && record.indexOf(QLatin1Char('|'), separator + 1) < 0
+                          && uuid.toString(QUuid::WithoutBraces)
+                                     .compare(uuidText, Qt::CaseInsensitive) == 0;
+    if (!complete) {
+        settings->remove(handedOffStagingRecordKey());
         settings->sync();
         return true;
     }
 
-    // CR-02/WR-01 (round 5): the record names a staging folder this app created, never an ordinary
-    // directory. Anything that is not an absolute direct child of the staging root with the
-    // applier's own `rentapc-update-<uuid>` name is forgotten without deleting anything.
-    const QFileInfo info(path);
-    const QString root = stagingRoot.isEmpty()
-                             ? QStandardPaths::writableLocation(QStandardPaths::TempLocation)
-                             : stagingRoot;
-    const QString prefix = QStringLiteral("rentapc-update-");
-    const QString suffix = info.fileName().mid(prefix.size());
-    if (!info.isAbsolute()
-        || QDir::cleanPath(info.absolutePath()).compare(QDir::cleanPath(root),
-                                                        Qt::CaseInsensitive) != 0
-        || !info.fileName().startsWith(prefix) || QUuid::fromString(suffix).isNull()) {
-        settings->remove(handedOffStagingPathKey());
-        settings->remove(handedOffStagingVersionKey());
-        settings->sync();
-        return true;
-    }
-
-    // CR-01 (round 5): the record describes the update that was handed off. Until that version is
+    // CR-01 (round 6): the record describes the update that was handed off. Until that version is
     // the one running, Update.exe may still be waiting to read the package, and the `stream`,
     // `pair` and `quit` subcommands (which skip the instance guard) can construct this applier.
     // Keep the record and the folder; a later start of the new version removes them.
-    const QString version = settings->value(handedOffStagingVersionKey()).toString().trimmed();
     const QString running =
         runningVersion.isEmpty() ? QString::fromLatin1(SEATHUB_VERSION) : runningVersion;
-    if (version.isEmpty() || version != running)
+    if (version != running)
         return true;
 
-    if (!removeStagingFolder(path))
+    const QString root = stagingRoot.isEmpty()
+                             ? QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                             : stagingRoot;
+    const QString target = QDir(root).filePath(QStringLiteral("rentapc-update-") + uuidText);
+    if (!removeStagingFolder(target))
         return false;
-    settings->remove(handedOffStagingPathKey());
-    settings->remove(handedOffStagingVersionKey());
+    settings->remove(handedOffStagingRecordKey());
     settings->sync();
     return true;
 }
@@ -391,7 +385,12 @@ public:
         // WR-02 (round 4): the one staging folder a successful hand-off recorded last run is
         // removed now, after the previous process and its updater have exited. Only that recorded
         // path is touched; if it is still held, the record stays and the start after retries.
-        QSettings settings;
+        // CR-02 (round 6): native per-user settings with fallbacks disabled, never the portable
+        // INI a shared working directory could carry. Only the app's own record is read.
+        QSettings settings(QSettings::NativeFormat, QSettings::UserScope,
+                           QCoreApplication::organizationName(),
+                           QCoreApplication::applicationName());
+        settings.setFallbacksEnabled(false);
         if (!cleanHandedOffStaging(&settings))
             qCWarning(seathubVelopack) << "a staging folder recorded by the last update is still in use";
     }
@@ -559,19 +558,28 @@ public:
         }
         // Update.exe is waiting for this process to exit and owns the staged package from here on.
         m_handedOff = true;
-        // The next app start removes this exact folder once Update.exe has finished with it. A
-        // folder still held by the updater stays recorded and is retried on the start after.
+        // The next start removes this exact folder once Update.exe has finished with it. A folder
+        // still held by the updater stays recorded and is retried on the start after.
         if (!m_stagingDir.isEmpty()) {
-            QSettings settings;
-            settings.setValue(handedOffStagingPathKey(), m_stagingDir);
-            // CR-01 (round 5): record the version being applied too. Only a process of that
-            // version may remove the package; an old-version launch during Update.exe's wait keeps
-            // it, because the updater has not read it yet.
-            if (m_info->TargetFullRelease->Version != nullptr) {
-                settings.setValue(handedOffStagingVersionKey(),
-                                  QString::fromUtf8(m_info->TargetFullRelease->Version));
+            const QString prefix = QStringLiteral("rentapc-update-");
+            const QString name = QFileInfo(m_stagingDir).fileName();
+            const QString uuid = name.startsWith(prefix) ? name.mid(prefix.size()) : QString();
+            const QString version =
+                m_info->TargetFullRelease->Version != nullptr
+                    ? QString::fromUtf8(m_info->TargetFullRelease->Version).trimmed()
+                    : QString();
+            // One value, one write: a launch that races this hand-off reads either the previous
+            // record or this one, never a new UUID with an old version. Only the UUID and version
+            // are stored; the cleanup builds the folder name under its own temp root.
+            if (!uuid.isEmpty() && !version.isEmpty()) {
+                QSettings settings(QSettings::NativeFormat, QSettings::UserScope,
+                                   QCoreApplication::organizationName(),
+                                   QCoreApplication::applicationName());
+                settings.setFallbacksEnabled(false);
+                settings.setValue(handedOffStagingRecordKey(),
+                                  QStringLiteral("%1|%2").arg(uuid, version));
+                settings.sync();
             }
-            settings.sync();
         }
         return true;
     }

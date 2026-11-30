@@ -362,6 +362,7 @@ private slots:
     void aRecordedHandedOffStagingFolderIsRemovedOnTheNextStart();
     void aRecordedHandOffForANewerVersionIsKept();
     void aRecordedPathOutsideTheStagingRootIsClearedWithoutDeleting();
+    void aRecordWithExtraCharactersAfterItsUuidIsRejected();
     void downloadUsesTheStagingGateAndRecordsTheHandOff();
     void updatesAreBlockedDuringAStream();
     void forcedUpdateModalBlocksInteraction();
@@ -946,50 +947,50 @@ void TstUpdateFeed::anAbsentStagingFolderCountsAsRemoved()
 
 void TstUpdateFeed::aRecordedHandedOffStagingFolderIsRemovedOnTheNextStart()
 {
-    // WR-02 (round 4): a successful hand-off records its exact staging folder, and the next app
-    // start removes that recorded path. The record clears only when the folder is gone, so a
-    // folder the updater still holds is retried on the start after.
+    // WR-02 (round 4) and CR-01 (round 6): the hand-off record is one value, "<uuid>|<version>",
+    // and the next start removes exactly that staging folder once the recorded version runs. The
+    // record clears only when the folder is gone, so a folder the updater still holds is retried.
     QTemporaryDir dir; QVERIFY(dir.isValid());
     QSettings settings(dir.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
 
-    const QString first =
-        dir.filePath(QStringLiteral("rentapc-update-88888888-8888-4888-8888-888888888888"));
+    const QString firstUuid = QStringLiteral("88888888-8888-4888-8888-888888888888");
+    const QString first = dir.filePath(QStringLiteral("rentapc-update-") + firstUuid);
     QVERIFY(QDir().mkpath(first + QStringLiteral("/packages")));
     QFile payload(first + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
     QVERIFY(payload.open(QIODevice::WriteOnly));
     payload.write("abc");
     payload.close();
-    settings.setValue(VelopackUpdater::handedOffStagingPathKey(), first);
-    settings.setValue(VelopackUpdater::handedOffStagingVersionKey(), QStringLiteral("0.1.40"));
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      firstUuid + QStringLiteral("|0.1.40"));
     settings.sync();
 
     QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
                                                    QStringLiteral("0.1.40")));
     QVERIFY(!QFileInfo::exists(first));
-    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingPathKey()));
-    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingVersionKey()));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
 
-    const QString second =
-        dir.filePath(QStringLiteral("rentapc-update-99999999-9999-4999-8999-999999999999"));
+    const QString secondUuid = QStringLiteral("99999999-9999-4999-8999-999999999999");
+    const QString second = dir.filePath(QStringLiteral("rentapc-update-") + secondUuid);
     QVERIFY(QDir().mkpath(second + QStringLiteral("/packages")));
     QFile locked(second + QStringLiteral("/packages/RentaPC-0.2.0-full.nupkg"));
     QVERIFY(locked.open(QIODevice::WriteOnly));
     QCOMPARE(locked.write("abc"), qint64(3));
-    settings.setValue(VelopackUpdater::handedOffStagingPathKey(), second);
-    settings.setValue(VelopackUpdater::handedOffStagingVersionKey(), QStringLiteral("0.1.40"));
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      secondUuid + QStringLiteral("|0.1.40"));
     settings.sync();
 
     // A handle without delete sharing stands in for an updater still using the package.
     QVERIFY(!VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
                                                     QStringLiteral("0.1.40")));
-    QCOMPARE(settings.value(VelopackUpdater::handedOffStagingPathKey()).toString(), second);
+    QCOMPARE(settings.value(VelopackUpdater::handedOffStagingRecordKey()).toString(),
+             secondUuid + QStringLiteral("|0.1.40"));
     QVERIFY(QFileInfo::exists(second));
 
     locked.close();
     QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
                                                    QStringLiteral("0.1.40")));
     QVERIFY(!QFileInfo::exists(second));
-    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingPathKey()));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
 
     // Nothing recorded is nothing to remove.
     QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
@@ -998,51 +999,81 @@ void TstUpdateFeed::aRecordedHandedOffStagingFolderIsRemovedOnTheNextStart()
 
 void TstUpdateFeed::aRecordedHandOffForANewerVersionIsKept()
 {
-    // CR-01 (round 5): the record can belong to an update that has not applied yet. A launch of the
+    // CR-01 (round 6): the record can belong to an update that has not applied yet. A launch of the
     // old version (the stream, pair and quit subcommands skip the instance guard) must not delete
     // the package Update.exe is still waiting to read.
     QTemporaryDir dir; QVERIFY(dir.isValid());
     QSettings settings(dir.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
-    const QString folder =
-        dir.filePath(QStringLiteral("rentapc-update-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
+    const QString uuid = QStringLiteral("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    const QString folder = dir.filePath(QStringLiteral("rentapc-update-") + uuid);
     QVERIFY(QDir().mkpath(folder + QStringLiteral("/packages")));
-    settings.setValue(VelopackUpdater::handedOffStagingPathKey(), folder);
-    settings.setValue(VelopackUpdater::handedOffStagingVersionKey(), QStringLiteral("9.9.9"));
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      uuid + QStringLiteral("|9.9.9"));
     settings.sync();
 
     QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
                                                    QStringLiteral("0.1.40")));
     QVERIFY2(QFileInfo::exists(folder), "a stage for a version that has not applied must be kept");
-    QVERIFY(settings.contains(VelopackUpdater::handedOffStagingPathKey()));
-    QVERIFY(settings.contains(VelopackUpdater::handedOffStagingVersionKey()));
+    QVERIFY(settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
 
     VelopackUpdater::removeStagingFolder(folder);
 }
 
 void TstUpdateFeed::aRecordedPathOutsideTheStagingRootIsClearedWithoutDeleting()
 {
-    // CR-02/WR-01 (round 5): the record is only ever a direct staging child this app created.
-    // Anything else is forgotten without touching what it names.
+    // CR-02 (round 6): the record is only ever a UUID; the delete target is built under the
+    // staging root. An identically named folder outside the root is never touched.
     QTemporaryDir staging; QVERIFY(staging.isValid());
     QTemporaryDir outside; QVERIFY(outside.isValid());
-    const QString sentinel = outside.filePath(QStringLiteral("sentinel.txt"));
+    const QString uuid = QStringLiteral("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    const QString outsideFolder = outside.filePath(QStringLiteral("rentapc-update-") + uuid);
+    QVERIFY(QDir().mkpath(outsideFolder));
+    const QString sentinel = outsideFolder + QStringLiteral("/sentinel.txt");
     QFile file(sentinel);
     QVERIFY(file.open(QIODevice::WriteOnly));
     file.write("keep");
     file.close();
 
     QSettings settings(staging.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
-    settings.setValue(VelopackUpdater::handedOffStagingPathKey(), outside.path());
-    settings.setValue(VelopackUpdater::handedOffStagingVersionKey(), QStringLiteral("0.1.40"));
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      uuid + QStringLiteral("|0.1.40"));
     settings.sync();
 
     QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, staging.path(),
                                                    QStringLiteral("0.1.40")));
-    QVERIFY2(QFile::exists(sentinel), "a recorded path outside the staging root must not be deleted");
-    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingPathKey()));
-    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingVersionKey()));
+    QVERIFY2(QFile::exists(sentinel),
+             "a staging-shaped folder outside the staging root must not be deleted");
+    QVERIFY(QFileInfo::exists(outsideFolder));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
 
     VelopackUpdater::removeStagingFolder(outside.path());
+}
+
+void TstUpdateFeed::aRecordWithExtraCharactersAfterItsUuidIsRejected()
+{
+    // CR-02 (round 6): QUuid::fromString accepts a valid prefix with trailing characters, so the
+    // record must be an exact full UUID. A malformed record is cleared and deletes nothing.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    QSettings settings(dir.filePath(QStringLiteral("handoff.ini")), QSettings::IniFormat);
+    const QString uuid = QStringLiteral("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+    const QString folder = dir.filePath(QStringLiteral("rentapc-update-") + uuid);
+    QVERIFY(QDir().mkpath(folder));
+    const QString sentinel = folder + QStringLiteral("/sentinel.txt");
+    QFile file(sentinel);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("keep");
+    file.close();
+    settings.setValue(VelopackUpdater::handedOffStagingRecordKey(),
+                      uuid + QStringLiteral("-extra|0.1.40"));
+    settings.sync();
+
+    QVERIFY(VelopackUpdater::cleanHandedOffStaging(&settings, dir.path(),
+                                                   QStringLiteral("0.1.40")));
+    QVERIFY2(QFile::exists(sentinel), "a record with extra characters must delete nothing");
+    QVERIFY(QFileInfo::exists(folder));
+    QVERIFY(!settings.contains(VelopackUpdater::handedOffStagingRecordKey()));
+
+    VelopackUpdater::removeStagingFolder(folder);
 }
 
 void TstUpdateFeed::downloadUsesTheStagingGateAndRecordsTheHandOff()
@@ -1067,11 +1098,18 @@ void TstUpdateFeed::downloadUsesTheStagingGateAndRecordsTheHandOff()
     const int apply = text.indexOf(QStringLiteral("bool applyAfterExit"), download);
     QVERIFY(apply >= 0);
     const int handedOff = text.indexOf(QStringLiteral("m_handedOff = true;"), apply);
-    const int recorded = text.indexOf(QStringLiteral("handedOffStagingPathKey()"), apply);
-    const int recordedVersion = text.indexOf(QStringLiteral("handedOffStagingVersionKey()"), apply);
+    const int recorded = text.indexOf(QStringLiteral("handedOffStagingRecordKey()"), apply);
     QVERIFY2(handedOff > apply, "a successful hand-off must set m_handedOff");
-    QVERIFY2(recorded > handedOff, "a successful hand-off must record its staging path");
-    QVERIFY2(recordedVersion > recorded, "a successful hand-off must record the target version");
+    QVERIFY2(recorded > handedOff,
+             "a successful hand-off must write one staging record after m_handedOff");
+    QVERIFY2(!text.contains(QStringLiteral("handedOffStagingPathKey")),
+             "the two-key hand-off record must not return");
+    QVERIFY2(!text.contains(QStringLiteral("handedOffStagingVersionKey")),
+             "the two-key hand-off record must not return");
+    QVERIFY2(text.contains(QStringLiteral("QSettings::NativeFormat")),
+             "the hand-off record must use native per-user settings");
+    QVERIFY2(text.contains(QStringLiteral("setFallbacksEnabled(false)")),
+             "the hand-off record must not read portable settings fallbacks");
 #endif
 }
 

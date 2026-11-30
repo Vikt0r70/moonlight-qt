@@ -134,21 +134,19 @@ bool removeStagingFolder(const QString& path);
 // kept in `pending` so a later attempt can retry. Only paths the applier recorded are ever touched.
 bool startStagingAttempt(bool handedOff, QString* current, QStringList* pending, QString* error);
 
-// The QSettings key (inside the app's own settings group) that records the staging folder a
-// successful hand-off left for Update.exe, so the next app start can remove it.
-QString handedOffStagingPathKey();
-
-// The QSettings key beside it that records the version being applied. The folder is only removed
-// once that version is the one running: until then Update.exe may still be waiting to read the
-// package, and a launch of the old version (the subcommands skip the instance guard) must keep it.
-QString handedOffStagingVersionKey();
+// One QSettings value (inside the app's own native per-user settings) that records the staging
+// UUID and target version a successful hand-off left for Update.exe, as "<uuid>|<version>". One
+// write, so a launch that races the hand-off reads either the previous record or the new one, never
+// a new UUID with an old version.
+QString handedOffStagingRecordKey();
 
 // Removes the recorded hand-off stage and clears the record only when the folder is gone and the
 // version the record names is the one running. A failure keeps the record so the next start
-// retries. A record that is not an absolute direct child of `stagingRoot` named
-// `rentapc-update-<uuid>` is forgotten without deleting anything. `settings` is the app's settings;
-// tests pass an isolated INI file. An empty `stagingRoot` means the user's temp folder; an empty
-// `runningVersion` means this build's SeatHub version.
+// retries. The record holds only a UUID in an exact full spelling; the delete target is built here
+// as <staging root>/rentapc-update-<uuid>, never taken from the record. A malformed record is
+// cleared and nothing is deleted. `settings` is the app's settings; tests pass an isolated INI
+// file. An empty `stagingRoot` means the user's temp folder; an empty `runningVersion` means this
+// build's SeatHub version.
 bool cleanHandedOffStaging(QSettings* settings, const QString& stagingRoot = QString(),
                            const QString& runningVersion = QString());
 
