@@ -463,9 +463,19 @@ private slots:
         qInfo() << marker;
         QTRY_VERIFY_WITH_TIMEOUT(stub.countMatching(marker) >= 1, 5000);
 
-        QTest::qWait(200);
-        QVERIFY2(QFileInfo::exists(ownSpoolFilePath(dir.path())),
-                 "a line the stub refused never landed back in the spool");
+        // The refusal has been observed. The drain thread re-spools the line immediately after the
+        // hand-off returns false, but it can be descheduled between the two, and the spool write
+        // itself can stall on a loaded machine; a fixed 200 ms wait failed a 0.1.42 30-suite run
+        // (release run 46475612553's job, `a line the stub refused never landed back in the
+        // spool`). Wait for the line to land, and assert its content, not just the file.
+        const QString spoolPath = ownSpoolFilePath(dir.path());
+        const auto spoolHoldsTheLine = [&spoolPath, &marker]() {
+            QFile file(spoolPath);
+            return file.open(QIODevice::ReadOnly | QIODevice::Text)
+                && file.readAll().contains(marker.toUtf8());
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(spoolHoldsTheLine(),
+                                  "a line the stub refused never landed back in the spool", 5000);
     }
 
     // --- drainBeforeSignOut: everything captured before it ships before it returns --------------
