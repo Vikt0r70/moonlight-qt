@@ -4018,10 +4018,12 @@ private slots:
         over.endReason = QStringLiteral("READINESS_TIMEOUT");
         report(client, over);
 
-        QTRY_VERIFY_WITH_TIMEOUT(
-            std::any_of(captured.cbegin(), captured.cend(), [](const ShippedLine& line) {
-                return line.body == QLatin1String("play.step");
-            }), 15000);
+        const auto hasPlayStep = [&captureMutex, &captured]() {
+            QMutexLocker lock(&captureMutex);
+            return std::any_of(captured.cbegin(), captured.cend(),
+                [](const ShippedLine& line) { return line.body == QLatin1String("play.step"); });
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(hasPlayStep(), 15000);
 
         QTRY_VERIFY_WITH_TIMEOUT(
             m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-stages/end")), 15000);
