@@ -2593,7 +2593,7 @@ private slots:
 
         const QList<QByteArray> hostileValues = {
             QByteArray(HostileFixtures::RigAddress), QByteArray(HostileFixtures::RigAddressWithPort),
-            QByteArray(HostileFixtures::Pin), QByteArray(HostileFixtures::Bearer),
+            QByteArray(HostileFixtures::Bearer),
             QByteArray(HostileFixtures::PemHeader), QByteArray(HostileFixtures::Email),
             QByteArray(HostileFixtures::Phone), QByteArray(HostileFixtures::PairingSecret),
             QByteArray(HostileFixtures::ResponseFragment),
@@ -2605,6 +2605,35 @@ private slots:
                                         .arg(QString::fromLatin1(hostile))));
             }
         }
+
+        // The PIN is four raw digits, so a byte scan over serialized JSON can match a random
+        // duration or trace fragment (LEARNINGS 168). Check only decoded string fields, where a
+        // real leak would appear as a value.
+        const QString pin = QString::fromLatin1(HostileFixtures::Pin);
+        bool pinLeaked = false;
+        for (const ParsedLogItem& log : scan.logs) {
+            if (log.body.contains(pin) || log.level.contains(pin)) {
+                pinLeaked = true;
+            }
+            for (auto it = log.attributes.constBegin(); it != log.attributes.constEnd(); ++it) {
+                const QJsonValue value = it.value().toObject().value(QStringLiteral("value"));
+                if (value.isString() && value.toString().contains(pin)) {
+                    pinLeaked = true;
+                }
+            }
+        }
+        for (const ParsedMetric& metric : scan.metrics) {
+            if (metric.name.contains(pin)) {
+                pinLeaked = true;
+            }
+            for (auto it = metric.attributes.constBegin(); it != metric.attributes.constEnd(); ++it) {
+                const QJsonValue value = it.value().toObject().value(QStringLiteral("value"));
+                if (value.isString() && value.toString().contains(pin)) {
+                    pinLeaked = true;
+                }
+            }
+        }
+        QVERIFY2(!pinLeaked, "hostile PIN reached a decoded diagnostics string");
     }
 
     void signedInOfflineSdkDiagnosticsSurviveAndDrainAfterRestart()
