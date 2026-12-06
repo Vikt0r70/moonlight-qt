@@ -1189,6 +1189,12 @@ void SeatHubClient::setAppState(const QString& state)
     qCInfo(seathubClient) << "app state" << m_appState << "->" << state;
     const bool wasStreaming = m_appState == QLatin1String(kStateStreaming);
     m_appState = state;
+    // ADR-0189 AD-3: the Resume origin belongs to the attempt on Connecting only. Any other
+    // state ends it, so a later attempt can never inherit it.
+    if (state != QLatin1String(kStateConnecting) && m_connectingFromHold) {
+        m_connectingFromHold = false;
+        emit connectingFromHoldChanged();
+    }
     const bool isStreaming = m_appState == QLatin1String(kStateStreaming);
 
     if (wasStreaming != isStreaming) {
@@ -2346,6 +2352,12 @@ void SeatHubClient::clearFailure()
 
 void SeatHubClient::start()
 {
+    // ADR-0189 AD-3: a plain Play always clears a Resume origin, even when the press itself is
+    // refused because an attempt is already on Connecting.
+    if (m_connectingFromHold) {
+        m_connectingFromHold = false;
+        emit connectingFromHoldChanged();
+    }
     if (m_appState == QLatin1String(kStateConnecting)
             || m_appState == QLatin1String(kStateStreaming)) {
         return;
@@ -2834,7 +2846,9 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                 }
                 m_endOutbox.removeCancel(sessionId, accountId);
                 // Confirmed: the pending Play is over. This mirrors `interrupt()`'s pre-engine
-                // branch exactly, minus the End - a cancel sends nothing more.
+                // branch exactly, minus the End - a cancel sends nothing more. ADR-0189 AD-4: the
+                // attempt is ended, so a late host or pairing answer for it is refused.
+                setAttachedSessionEnded(true);
                 cancelPairingBeforeJournalClose(m_pairing);
                 finishPlay(QStringLiteral("cancelled"), QStringLiteral("cancelled"),
                            m_lastFailedStep);
@@ -2903,6 +2917,11 @@ void SeatHubClient::resumeHold()
                 }
                 if (outcome == ControlPlaneClient::ResumeOutcome::Resumed && !sessionId.isEmpty()) {
                     // The held PC is ours again: the ordinary Connecting flow, nothing else.
+                    // ADR-0189 AD-3: mark the attempt as Resume-origin before the screen can read it.
+                    if (!m_connectingFromHold) {
+                        m_connectingFromHold = true;
+                        emit connectingFromHoldChanged();
+                    }
                     setHomeStatus(QString::fromLatin1(kHomeReady));
                     beginSession(sessionId);
                     return;
@@ -4073,6 +4092,11 @@ void SeatHubClient::handleSessionFinished(int portTestResult)
 
 void SeatHubClient::handleReadyForDeletion()
 {
+    // DEF-02: an engine that ended while the attempt was still on Connecting belongs to this
+    // attempt only if it is the engine this client started for the attached session. The same
+    // check keeps an older engine's end from acting on a newer attempt that is already connecting.
+    const bool engineEndedForThisAttempt =
+        !m_engineSessionId.isEmpty() && m_engineSessionId == m_sessionId;
     finishPlay(m_streamStarted ? QStringLiteral("ended") : QStringLiteral("cancelled"),
                m_streamStarted ? QStringLiteral("ok") : QStringLiteral("cancelled"),
                m_streamStarted ? QStringLiteral("stream") : m_lastFailedStep,
@@ -4080,7 +4104,8 @@ void SeatHubClient::handleReadyForDeletion()
     // SDL destruction is proven by the time this arrives (D-03), so the Qt window may come
     // back and the appState may leave "streaming". SessionSegue.qml performs the actual
     // `window.visible = true`.
-    if (m_appState == QLatin1String(kStateStreaming)) {
+    if (m_appState == QLatin1String(kStateStreaming)
+        || (m_appState == QLatin1String(kStateConnecting) && engineEndedForThisAttempt)) {
         setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
                                 : QString::fromLatin1(kStateHome));
     }
@@ -4146,6 +4171,9 @@ void SeatHubClient::handleReadyForDeletion()
     // unconditional and the finished engine object survived until the next launch's
     // `handleHostResolved()` (verifier finding W1; `session_lifecycle.cpp` has the whole story).
     releaseEngineSession();
+    if (engineEndedForThisAttempt) {
+        m_engineSessionId.clear();
+    }
 
     // D-37 / D-14: the launch's negotiated results and its in-memory overrides are over. The
     // saved preferences were never touched, so the settings page goes back to showing them.
@@ -4885,6 +4913,13 @@ void SeatHubClient::onLivenessWarning()
 
 void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
 {
+    // ADR-0189 AD-4 / DEF-01: a confirmed Cancel has ended this attempt. A pairing answer that
+    // arrives afterwards belongs to it: change no client state, start no engine, raise no failure.
+    if (m_sessionEnded) {
+        qCInfo(seathubClient) << "ignoring a pairing result for an attempt that has ended";
+        return;
+    }
+
     // Plan 09 (ADR-0072 item 2): the classification the seam reported for THIS handshake,
     // consumed here - one handshake, one classification, so neither handler can hand the other a
     // stale step. A pairing that succeeded after the rig's 409 was cleared carries the ADR's
@@ -4967,6 +5002,10 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
         raiseFailure(SeatHubFailure::generic());
         return;
     }
+
+    // DEF-02: this attempt now has an engine. Recorded by session id so an end that arrives for
+    // an older attempt can never be mistaken for the one currently on Connecting.
+    m_engineSessionId = m_sessionId;
 
     // The engine session is attached and about to start: connecting is now under way (D-11).
     m_liveness->setStage(QStringLiteral("connecting"));

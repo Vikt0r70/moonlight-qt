@@ -8,8 +8,10 @@ import SeatHub.Tokens 1.0
 //
 // Every state §23 requires is here (audit F1):
 //
-//   ready     nothing but Play. Play always starts a NEW session: there is no Resume, and nothing
-//             here reattaches an earlier session after a sign-in, restart, close or crash. When the
+//   ready     nothing but Play. An ordinary Play starts a NEW session: nothing here reattaches an
+//             earlier session after a sign-in, restart, close or crash. The one exception is a live
+//             hold (ADR-0189): while the account carries one, Play reads `Resume` and takes back the
+//             held PC without a new charge, and the hold card's one action is `End hold`. When the
 //             previous session ended, its end reason sits above Play as one quiet sentence.
 //   checking  `client.homeStatus` is "checking": Play has been pressed and the control plane is being
 //             asked for a rig. The line names the thing loading (copy.md §5) and Play is busy.
@@ -447,10 +449,11 @@ Item {
             onClicked: root.client.openSupport()
         }
 
-        // ADR-0187 AD-2: the held PC. Nothing is drawn without a hold, there is no countdown, and
-        // the two actions are the same button component as everywhere else. A failed account read
-        // keeps the last known hold and hides End hold (the client may not have the right id any
-        // more); Resume stays the one way back to that PC.
+        // ADR-0187 AD-2, ADR-0189 AD-1/AD-2: the held PC. Nothing is drawn without a hold, there is no
+        // countdown, and the card carries one ghost action. Play above reads `Resume` and takes back
+        // this PC; `End hold` stays pressable while the account read is pending. A failed read keeps
+        // the last known hold, hides End hold (the client may not have the right id any more) and
+        // shows the reach-error line.
         Column {
             id: returnHoldCard
             objectName: "returnHoldCard"
@@ -491,20 +494,11 @@ Item {
             }
 
             SeatHubButton {
-                objectName: "resumeHoldButton"
-                width: parent.width
-                text: qsTr("Resume")
-                enabled: !root.accountPending
-                onClicked: root.client.resumeHold()
-            }
-
-            SeatHubButton {
                 objectName: "endHoldButton"
                 width: parent.width
                 variant: "ghost"
                 visible: !root.accountFailed
                 text: qsTr("End hold")
-                enabled: !root.accountPending
                 onClicked: root.client.endHold()
             }
         }
@@ -626,17 +620,19 @@ Item {
             }
         }
 
-        // The one bright control, and the largest on screen: full column width, 64px tall.
+        // The one bright control, and the largest on screen: full column width, 64px tall. With a
+        // live hold it reads `Resume` and takes back that PC (ADR-0189 AD-1); otherwise it starts a
+        // new session. It spins and is disabled while an end or check is in flight.
         SeatHubButton {
             id: playButton
             objectName: "playButton"
             width: parent.width
             implicitHeight: Metrics.s16
-            text: qsTr("Play")
+            text: root.hasReturnHold ? qsTr("Resume") : qsTr("Play")
             enabled: !root.checking && !root.previousEnding && !root.ending
-            busy: root.checking || root.previousEnding
+            busy: root.checking || root.previousEnding || root.ending
 
-            onClicked: root.client.start()
+            onClicked: root.hasReturnHold ? root.client.resumeHold() : root.client.start()
         }
 
         // Under a refusal, a quiet way to top up: it opens the website, through the facade.

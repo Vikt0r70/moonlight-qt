@@ -8548,6 +8548,273 @@ private slots:
         QVERIFY(shape.match(QString::fromUtf8(keys.at(1))).hasMatch());
     }
 
+    // 04-28 / ADR-0189 AD-4, DEF-01: a confirmed Cancel ends the attempt. A host or pairing answer
+    // that arrives afterwards belongs to that ended attempt and must never build an engine.
+    void aLatePairingAfterAConfirmedCancelNeverStartsTheEngine()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        m_fake->answerCancel(200);
+
+        seathub::g_showEndChoiceCalls = 0;
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+
+        const int before = g_engineCreateCalls;
+        const bool hostInvoked = QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-stages")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>()));
+        QVERIFY2(hostInvoked, "handleHostResolved must accept the session id it is resolving for");
+        const bool pairingInvoked = QMetaObject::invokeMethod(
+            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("late-uuid")));
+        QVERIFY2(pairingInvoked, "handlePairingCompleted must accept a pairing result");
+
+        QCOMPARE(g_engineCreateCalls, before);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+    }
+
+    void keepHoldDuringResumeConnectingNeverStartsTheEngine()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-first\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+
+        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
+        client.keepHoldAndCancel(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+
+        const int before = g_engineCreateCalls;
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-first")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("late-uuid"))));
+
+        QCOMPARE(g_engineCreateCalls, before);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/end")), 0);
+        QCOMPARE(client.hasReturnHold(), true);
+    }
+
+    void endHoldDuringResumeConnectingSendsOneHoldEndAndNoEngine()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-first\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+
+        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
+        m_fake->answerEndHold(204);
+        client.endHoldAndCancel(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/end")), 1, 10000);
+
+        const int before = g_engineCreateCalls;
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-first")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("late-uuid"))));
+
+        QCOMPARE(g_engineCreateCalls, before);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/end")), 1);
+    }
+
+    void aNewPlayAfterAConfirmedCancelStillStartsItsEngine()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        m_fake->answerCancel(200);
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+
+        m_fake->answerPlay(201, QByteArrayLiteral(
+            "{\"id\":\"s-new\",\"state\":\"ALLOCATED\",\"minutes_billed\":1,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\"}"));
+        const int before = g_engineCreateCalls;
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-new")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+        QCOMPARE(g_engineCreateCalls, before + 1);
+    }
+
+    void connectingFromHoldIsSetOnlyByAnAnsweredResume()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+        QCOMPARE(client.connectingFromHold(), false);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-first\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+        QCOMPARE(client.connectingFromHold(), true);
+
+        // A plain Play clears the Resume origin, even though it is refused while connecting.
+        client.start();
+        QCOMPARE(client.connectingFromHold(), false);
+
+        // Leaving connecting for Home clears it too.
+        m_fake->answerCancel(200);
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(client.connectingFromHold(), false);
+    }
+
+    // DEF-02: an engine that ends while the attempt is still on Connecting must land Home, not
+    // leave the customer on a Connecting screen whose engine is gone.
+    void anEngineThatEndsWhileStillConnectingReturnsHome()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        m_fake->answerSession(QStringLiteral("s-engine"), QStringLiteral("COMPLETED"),
+                            QStringLiteral("CUSTOMER_ENDED"));
+        client.beginSession(QStringLiteral("s-engine"));
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+
+        // The pairing answer starts the engine, recorded against this attempt.
+        QVERIFY(QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("late-uuid"))));
+        QCOMPARE(engine->runs.size(), 1);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+
+        QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+        emit engine->readyForDeletion();
+        // Wait without QTRY: the RED run must still reach the detach below, or the lifecycle holds
+        // a destroyed engine when this test's client goes away.
+        QElapsedTimer clock;
+        clock.start();
+        while (client.appState() != QStringLiteral("home") && clock.elapsed() < 15000) {
+            QTest::qWait(10);
+        }
+        const QString landedOn = client.appState();
+        client.session()->attachSession(nullptr);
+        delete engine;
+
+        QCOMPARE(landedOn, QStringLiteral("home"));
+        QCOMPARE(client.connectingFromHold(), false);
+        QTRY_COMPARE_WITH_TIMEOUT(teardownDone.count(), 1, 15000);
+    }
+
+    // A newer attempt is connecting while an older engine shuts down: the older teardown must not
+    // pull the newer attempt off Connecting (the guard is the session id, not the state alone).
+    void anOlderEngineEndingWhileANewerAttemptConnectsLeavesItAlone()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        client.beginSession(QStringLiteral("s-old"));
+        QVERIFY(QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("old-uuid"))));
+        QCOMPARE(engine->runs.size(), 1);
+
+        client.beginSession(QStringLiteral("s-newer"));
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-newer"));
+
+        // The older engine signals its own end while the newer attempt is connecting. Go through
+        // the lifecycle, which clears its active state before the facade sees it.
+        emit engine->readyForDeletion();
+        QTest::qWait(30);
+        const QString stateAfter = client.appState();
+        const QString attachedAfter = client.attachedSessionId();
+        client.session()->attachSession(nullptr);
+        delete engine;
+
+        QCOMPARE(stateAfter, QStringLiteral("connecting"));
+        QCOMPARE(attachedAfter, QStringLiteral("s-newer"));
+    }
+
+    void aSecondPlayAfterAConnectingEndStarts()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        m_fake->answerSession(QStringLiteral("s-engine"), QStringLiteral("COMPLETED"),
+                            QStringLiteral("CUSTOMER_ENDED"));
+        client.beginSession(QStringLiteral("s-engine"));
+        QVERIFY(QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("late-uuid"))));
+        emit engine->readyForDeletion();
+        QElapsedTimer clock;
+        clock.start();
+        while (client.appState() != QStringLiteral("home") && clock.elapsed() < 15000) {
+            QTest::qWait(10);
+        }
+        const QString landedOn = client.appState();
+        client.session()->attachSession(nullptr);
+        delete engine;
+        QCOMPARE(landedOn, QStringLiteral("home"));
+
+        m_fake->answerPlay(201, QByteArrayLiteral(
+            "{\"id\":\"s-second\",\"state\":\"ALLOCATED\",\"minutes_billed\":1,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\"}"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 1);
+    }
+
     void aResumeTransportRetryReusesThatPressesKey()
     {
         {

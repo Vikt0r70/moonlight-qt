@@ -392,6 +392,9 @@ class FakeShellClient : public QObject
     Q_PROPERTY(bool returnHoldPaid READ returnHoldPaid NOTIFY returnHoldChanged)
     // ADR-0187 AD-1: the unconfirmed-Cancel line's live state, mirroring the facade property.
     Q_PROPERTY(bool cancelUnconfirmed READ cancelUnconfirmed WRITE setCancelUnconfirmed NOTIFY cancelUnconfirmedChanged)
+    // 04-28 / ADR-0189 AD-3: whether the attempt now on Connecting began as a Resume. Connecting
+    // shows Keep/End only when this is true; a hold alone no longer selects them.
+    Q_PROPERTY(bool connectingFromHold READ connectingFromHold WRITE setConnectingFromHold NOTIFY connectingFromHoldChanged)
     Q_PROPERTY(QObject* sessionHistory READ sessionHistory CONSTANT)
     Q_PROPERTY(QObject* creditHistory READ creditHistory CONSTANT)
     Q_PROPERTY(QObject* topupHistory READ topupHistory CONSTANT)
@@ -407,6 +410,15 @@ public:
         m_hasReturnHold = has;
         m_returnHoldPaid = paid;
         emit returnHoldChanged();
+    }
+    bool connectingFromHold() const { return m_connectingFromHold; }
+    void setConnectingFromHold(bool fromHold)
+    {
+        if (m_connectingFromHold == fromHold) {
+            return;
+        }
+        m_connectingFromHold = fromHold;
+        emit connectingFromHoldChanged();
     }
     bool cancelUnconfirmed() const { return m_cancelUnconfirmed; }
     void setCancelUnconfirmed(bool unconfirmed)
@@ -688,6 +700,10 @@ public:
     }
 
     Q_INVOKABLE void start() { ++m_starts; }
+    Q_INVOKABLE void resumeHold() { ++m_resumeHolds; }
+    Q_INVOKABLE void endHold() { ++m_endHolds; }
+    Q_INVOKABLE void keepHoldAndCancel(QObject*) { ++m_keepHoldCancels; }
+    Q_INVOKABLE void endHoldAndCancel(QObject*) { ++m_endHoldCancels; }
     Q_INVOKABLE void refreshPublicContent() { m_calls.append(QStringLiteral("refreshPublicContent")); }
     Q_INVOKABLE void openSettings() { ++m_settingsOpens; }
     Q_INVOKABLE bool openTopUp()
@@ -725,6 +741,10 @@ public:
     int topUps() const { return m_topUps; }
     int settingsOpens() const { return m_settingsOpens; }
     int starts() const { return m_starts; }
+    int resumeHolds() const { return m_resumeHolds; }
+    int endHolds() const { return m_endHolds; }
+    int keepHoldCancels() const { return m_keepHoldCancels; }
+    int endHoldCancels() const { return m_endHoldCancels; }
     int signOuts() const { return m_signOuts; }
     int retries() const { return m_retries; }
     int dismissals() const { return m_dismissals; }
@@ -733,6 +753,7 @@ signals:
     void accountChanged();
     void totalsChanged();
     void returnHoldChanged();
+    void connectingFromHoldChanged();
     void cancelUnconfirmedChanged();
     void balanceChanged();
     void animationEffectsChanged();
@@ -802,6 +823,7 @@ private:
     bool m_hasReturnHold = false;
     bool m_returnHoldPaid = false;
     bool m_cancelUnconfirmed = false;
+    bool m_connectingFromHold = false;
     QString m_accountError;
     QString m_accountErrorReference;
     QString m_totalsStatus = QStringLiteral("loading");
@@ -817,6 +839,10 @@ private:
     int m_topUps = 0;
     int m_settingsOpens = 0;
     int m_starts = 0;
+    int m_resumeHolds = 0;
+    int m_endHolds = 0;
+    int m_keepHoldCancels = 0;
+    int m_endHoldCancels = 0;
     int m_signOuts = 0;
     int m_retries = 0;
     int m_dismissals = 0;
@@ -953,12 +979,17 @@ private slots:
     void homeScreenRendersEachHomeState();
     void homePlayNeverReadsResumeSessionWhateverTheFacadeClaims();
     void noCustomerResumeAfterRestart();
+    void homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed();
+    void homePlayStartsANewSessionWithoutAHold();
+    void homePlayIsBusyWhileThePreviousSessionEnds();
+    void homeResumeFitsTheSmallestWindow();
     void homeShowsTheServersRefusalVerbatimWithAQuietTopUpBeneathPlay();
     void noHomeStateRendersACountAQueuePositionOrANotifyControl();
     void homeWrapsLongSentencesAndNeverBreaksAReference();
     void homeScreenRendersTheSessionEndReason();
-    void homeScreenShowsTheHeldPcAndItsTwoActions();
+    void homeScreenShowsTheHeldPcWithResumeOnPlayAndEndHold();
     void cancelUnconfirmedIsVisible();
+    void connectingShowsKeepAndEndOnlyForAResume();
     void homeShowsTheHoldEndedSentence();
     void homeShowsTheLivePublicContentAsPlainText();
     void homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure();
@@ -1052,6 +1083,7 @@ private slots:
     void disabledActionLabelStaysLegible();
     void agentConfigPanelMasksTheTokenAndNeverRendersIt();
     void theWindowSequenceRestoresOnlyAfterTheEngineIsDone();
+    void theWindowComesBackAtTheSizeAndStateTheCustomerLeft();
     void theStepperDrawsThreeStagesFromTheFacadesStageAndNothingElse();
     void theStepperMarksTheStageThatWasActiveFailedWithAMarkOfItsOwn();
     void connectingShowsCancelWhileItGoesAndTheNamedStallWhenItStops();
@@ -1307,6 +1339,8 @@ void TstUiScreens::homePlayNeverReadsResumeSessionWhateverTheFacadeClaims()
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
     QVERIFY(play);
 
+    // A customer with no hold: Play starts a new session. (A hold changes Play to Resume, ADR-0189.)
+    client.setReturnHold(false, false);
     QCOMPARE(play->property("text").toString(), QStringLiteral("Play"));
 
     // UD-04 R14 (copy.md: the `Resume session` string is retired): even a stand-in that claims a
@@ -1354,6 +1388,9 @@ void TstUiScreens::noCustomerResumeAfterRestart()
     QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
     QVERIFY(play);
+
+    // No hold: the no-reattach pin applies to a customer without one (LEARNINGS 205).
+    client.setReturnHold(false, false);
 
     // Just launched and signed in: Play only.
     QCOMPARE(play->property("text").toString(), QStringLiteral("Play"));
@@ -1584,7 +1621,7 @@ void TstUiScreens::homeScreenRendersTheSessionEndReason()
              "a cleared end reason must not stay on screen");
 }
 
-void TstUiScreens::homeScreenShowsTheHeldPcAndItsTwoActions()
+void TstUiScreens::homeScreenShowsTheHeldPcWithResumeOnPlayAndEndHold()
 {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
@@ -1596,38 +1633,200 @@ void TstUiScreens::homeScreenShowsTheHeldPcAndItsTwoActions()
     QVERIFY2(screen, qPrintable(error));
     QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
 
-    // Empty: no hold, no card and neither action.
+    // Empty: no hold, no card, and no separate Resume control anywhere (ADR-0189 AD-1).
     QObject* card = screen->findChild<QObject*>(QStringLiteral("returnHoldCard"));
     QVERIFY(card);
     QCOMPARE(card->property("visible").toBool(), false);
-    QCOMPARE(buttonNamed(screen.data(), QStringLiteral("resumeHoldButton"))->property("visible").toBool(),
-             false);
+    QVERIFY2(screen->findChild<QObject*>(QStringLiteral("resumeHoldButton")) == nullptr,
+             "the separate Resume control is gone; Play is Resume while a hold exists");
 
-    // A free hold: the line and both actions, with no paid line. The account read has finished, so
-    // the controls are enabled (a pending read disables them, per `screens.md`).
+    // A free hold: the line and one ghost action, with no paid line.
     client.setAccountState(QStringLiteral("ready"));
     client.setReturnHold(true, false);
     QCOMPARE(card->property("visible").toBool(), true);
     QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Your PC is on hold.")));
     QVERIFY(!findVisibleTextItem(screen.data(), QStringLiteral("Holding this PC uses your minutes.")));
-    QObject* resume = buttonNamed(screen.data(), QStringLiteral("resumeHoldButton"));
-    QObject* end = buttonNamed(screen.data(), QStringLiteral("endHoldButton"));
-    QCOMPARE(resume->property("visible").toBool(), true);
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+    QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
+    QVERIFY(end);
+    QCOMPARE(play->property("text").toString(), QStringLiteral("Resume"));
     QCOMPARE(end->property("visible").toBool(), true);
-    QCOMPARE(resume->property("enabled").toBool(), true);
-    QCOMPARE(resume->property("text").toString(), QStringLiteral("Resume"));
     QCOMPARE(end->property("text").toString(), QStringLiteral("End hold"));
+    QCOMPARE(play->property("implicitHeight").toInt(), 64);
+    for (QObject* button : visibleButtons(screen.data())) {
+        if (button != play) {
+            QVERIFY(button->property("implicitHeight").toInt() < 64);
+        }
+    }
 
     // A charged hold adds the paid line.
     client.setReturnHold(true, true);
     QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Holding this PC uses your minutes.")));
 
-    // A failed account read keeps the last hold but hides End hold.
+    // A failed account read keeps the last hold but hides End hold, and shows the reach-error line.
     client.setAccountState(QStringLiteral("error"), QStringLiteral("offline"),
                            QStringLiteral("SH-9K2XQ1"));
     QCOMPARE(card->property("visible").toBool(), true);
     QCOMPARE(end->property("visible").toBool(), false);
+    QVERIFY(findVisibleTextItem(screen.data(),
+                                QStringLiteral("We couldn't reach RentaPC. Try again in a moment.")));
 }
+
+void TstUiScreens::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+    QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
+    QVERIFY(end);
+
+    client.setReturnHold(true, true);
+
+    // Loading: Play is Resume and pressable, End hold is pressable too (ADR-0189 AD-2).
+    client.setAccountState(QStringLiteral("loading"));
+    QCOMPARE(play->property("text").toString(), QStringLiteral("Resume"));
+    QCOMPARE(play->property("enabled").toBool(), true);
+    QCOMPARE(end->property("visible").toBool(), true);
+    QCOMPARE(end->property("enabled").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
+    QCOMPARE(client.resumeHolds(), 1);
+    QCOMPARE(client.starts(), 0);
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QCOMPARE(client.endHolds(), 1);
+
+    // Ready: the same.
+    client.setAccountState(QStringLiteral("ready"));
+    QCOMPARE(play->property("text").toString(), QStringLiteral("Resume"));
+    QCOMPARE(play->property("enabled").toBool(), true);
+    QCOMPARE(end->property("visible").toBool(), true);
+    QCOMPARE(end->property("enabled").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
+    QCOMPARE(client.resumeHolds(), 2);
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QCOMPARE(client.endHolds(), 2);
+
+    // Failed: End hold is hidden and the reach-error line explains the stale card.
+    client.setAccountState(QStringLiteral("error"), QStringLiteral("offline"),
+                           QStringLiteral("SH-9K2XQ1"));
+    QCOMPARE(end->property("visible").toBool(), false);
+    QVERIFY(findVisibleTextItem(screen.data(),
+                                QStringLiteral("We couldn't reach RentaPC. Try again in a moment.")));
+}
+
+void TstUiScreens::homePlayStartsANewSessionWithoutAHold()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+    client.setReturnHold(false, false);
+    QCOMPARE(play->property("text").toString(), QStringLiteral("Play"));
+    QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
+    QCOMPARE(client.starts(), 1);
+    QCOMPARE(client.resumeHolds(), 0);
+}
+
+void TstUiScreens::homePlayIsBusyWhileThePreviousSessionEnds()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+    client.setReturnHold(true, false);
+
+    client.setHomeStatus(QStringLiteral("ending"));
+    QCOMPARE(play->property("enabled").toBool(), false);
+    QCOMPARE(play->property("busy").toBool(), true);
+    QObject* endingLine = screen->findChild<QObject*>(QStringLiteral("endingLine"));
+    QVERIFY(endingLine);
+    QCOMPARE(endingLine->property("visible").toBool(), true);
+
+    // A second press after the end is allowed (LEARNINGS 439).
+    client.setHomeStatus(QStringLiteral("ready"));
+    QCOMPARE(play->property("enabled").toBool(), true);
+    QCOMPARE(play->property("busy").toBool(), false);
+}
+
+void TstUiScreens::homeResumeFitsTheSmallestWindow()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+    client.setReturnHold(true, true);
+
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setPosition(QPointF(0, 64));
+    item->setSize(QSizeF(960, 576));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+    // Loading: both Resume (Play) and End hold are visible and inside the Home area.
+    client.setAccountState(QStringLiteral("loading"));
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
+    QVERIFY(play);
+    QVERIFY(end);
+    for (QObject* control : {play, end}) {
+        auto* controlItem = qobject_cast<QQuickItem*>(control);
+        QVERIFY(controlItem);
+        QVERIFY(effectivelyVisible(control));
+        const QRectF scene =
+            controlItem->mapRectToScene(QRectF(0, 0, controlItem->width(), controlItem->height()));
+        QVERIFY2(scene.top() >= 64.0 && scene.bottom() <= 640.0 && scene.left() >= 0.0
+                     && scene.right() <= 960.0,
+                 "a hold action must stay inside 960x640 under the header");
+    }
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Holding this PC uses your minutes.")));
+
+    // Failed: Play still fits, and the reach-error line is visible with it.
+    client.setAccountState(QStringLiteral("error"), QStringLiteral("offline"),
+                           QStringLiteral("SH-9K2XQ1"));
+    auto* playItem = qobject_cast<QQuickItem*>(play);
+    QVERIFY(playItem);
+    const QRectF playScene =
+        playItem->mapRectToScene(QRectF(0, 0, playItem->width(), playItem->height()));
+    QVERIFY2(playScene.top() >= 64.0 && playScene.bottom() <= 640.0,
+             "Resume must stay inside Home at 960x640 on a failed read");
+    QVERIFY(findVisibleTextItem(screen.data(),
+                                QStringLiteral("We couldn't reach RentaPC. Try again in a moment.")));
+}
+
 
 void TstUiScreens::cancelUnconfirmedIsVisible()
 {
@@ -1655,11 +1854,78 @@ void TstUiScreens::cancelUnconfirmedIsVisible()
     QVERIFY2(client.setProperty("cancelUnconfirmed", false), "the property clears");
     QTRY_COMPARE(line->property("visible").toBool(), false);
 
-    client.setReturnHold(true, false);
+    client.setConnectingFromHold(true);
     QObject* keep = buttonNamed(screen.data(), QStringLiteral("keepHoldButton"));
     QVERIFY(keep);
     QTRY_COMPARE(keep->property("visible").toBool(), true);
     QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep hold"));
+}
+
+void TstUiScreens::connectingShowsKeepAndEndOnlyForAResume()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    // The account holds a PC, but this attempt did not begin as a Resume: the hold alone must
+    // not turn Connecting's Cancel into Keep/End (ADR-0189 AD-3).
+    client.setReturnHold(true, false);
+    QString error;
+    QScopedPointer<QObject> screen(
+        instantiate(&engine, QStringLiteral("ConnectingScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setSize(QSizeF(960, 640));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QObject* keep = buttonNamed(screen.data(), QStringLiteral("keepHoldButton"));
+    QObject* end = buttonNamed(screen.data(), QStringLiteral("endHoldButton"));
+    QVERIFY2(cancel, "Connecting always carries Cancel");
+    QVERIFY2(keep, "Connecting carries the Keep hold ghost action");
+    QVERIFY2(end, "Connecting carries the End hold ghost action");
+
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    QCOMPARE(keep->property("visible").toBool(), false);
+    QCOMPARE(end->property("visible").toBool(), false);
+
+    client.setConnectingFromHold(true);
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+    QTRY_COMPARE(keep->property("visible").toBool(), true);
+    QTRY_COMPARE(end->property("visible").toBool(), true);
+    QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep hold"));
+    QCOMPARE(end->property("text").toString(), QStringLiteral("End hold"));
+
+    auto* keepItem = qobject_cast<QQuickItem*>(keep);
+    auto* endItem = qobject_cast<QQuickItem*>(end);
+    QVERIFY(keepItem);
+    QVERIFY(endItem);
+    QTRY_VERIFY(keepItem->width() > 1.0 && keepItem->height() > 1.0);
+    QTRY_VERIFY(endItem->width() > 1.0 && endItem->height() > 1.0);
+    QTest::qWait(50);
+    const QPointF keepCenter =
+        keepItem->mapToScene(QPointF(keepItem->width() / 2.0, keepItem->height() / 2.0));
+    const QPointF endCenter =
+        endItem->mapToScene(QPointF(endItem->width() / 2.0, endItem->height() / 2.0));
+    QVERIFY2(keepCenter.x() >= 0 && keepCenter.y() >= 0 && keepCenter.x() <= 960
+                 && keepCenter.y() <= 640,
+             "Keep hold must sit inside the 960x640 window");
+    QVERIFY2(endCenter.x() >= 0 && endCenter.y() >= 0 && endCenter.x() <= 960
+                 && endCenter.y() <= 640,
+             "End hold must sit inside the 960x640 window");
+
+    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, keepCenter.toPoint());
+    QCOMPARE(client.keepHoldCancels(), 1);
+    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, endCenter.toPoint());
+    QCOMPARE(client.endHoldCancels(), 1);
 }
 
 void TstUiScreens::homeShowsTheHoldEndedSentence()
@@ -4580,6 +4846,43 @@ void TstUiScreens::theWindowSequenceRestoresOnlyAfterTheEngineIsDone()
     const QString onQuit = bodyOf(QStringLiteral("onQuitStarting"));
     QVERIFY2(!onQuit.contains(QStringLiteral("visible")),
              "the Qt signal handler for quitStarting must not touch the window either");
+}
+
+void TstUiScreens::theWindowComesBackAtTheSizeAndStateTheCustomerLeft()
+{
+    // DEF-04: the window is hidden for the stream and shown again at the end. It must come back at
+    // the size, position and maximised state the customer left, not at the declared default.
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    QQmlComponent component(&engine,
+                            QUrl::fromLocalFile(guiDir() + QStringLiteral("/SessionSegue.qml")));
+    QScopedPointer<QObject> segue(component.create());
+    QVERIFY2(segue, qPrintable(component.errorString()));
+
+    QQuickWindow window;
+    window.setGeometry(140, 120, 1300, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    segue->setProperty("window", QVariant::fromValue<QObject*>(&window));
+    const QRect windowed = window.geometry();
+
+    // (a) Windowed: the same geometry after the hide/show sequence.
+    QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
+    QVERIFY2(!window.isVisible(), "connectionStarted must hide the window");
+    QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
+    QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
+    QCOMPARE(window.geometry(), windowed);
+
+    // (b) Maximised: it must still be maximised when it comes back.
+    window.setGeometry(windowed);
+    window.showMaximized();
+    QTRY_COMPARE_WITH_TIMEOUT(window.visibility(), QWindow::Maximized, 5000);
+    QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
+    QVERIFY2(!window.isVisible(), "connectionStarted must hide the maximised window");
+    QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
+    QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(window.visibility(), QWindow::Maximized, 5000);
 }
 
 QTEST_MAIN(TstUiScreens)

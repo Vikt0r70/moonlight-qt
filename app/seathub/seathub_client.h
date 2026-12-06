@@ -204,6 +204,7 @@ class SeatHubClient : public QObject
     /// drawn then). There is no countdown and no client clock: a stale hold is cleared by the next
     /// account frame or the first `hold_expired` answer, never by a timer here.
     Q_PROPERTY(bool hasReturnHold READ hasReturnHold NOTIFY returnHoldChanged)
+    Q_PROPERTY(bool connectingFromHold READ connectingFromHold NOTIFY connectingFromHoldChanged)
     Q_PROPERTY(QString returnHoldKind READ returnHoldKind NOTIFY returnHoldChanged)
     Q_PROPERTY(bool returnHoldPaid READ returnHoldPaid NOTIFY returnHoldChanged)
 
@@ -465,6 +466,8 @@ public:
     bool cancelUnconfirmed() const { return m_cancelUnconfirmed; }
 
     bool hasReturnHold() const { return !m_returnHoldId.isEmpty(); }
+    /// True only while the attempt on Connecting began as a Resume (ADR-0189 AD-3).
+    bool connectingFromHold() const { return m_connectingFromHold; }
     QString returnHoldKind() const { return m_returnHoldKind; }
     bool returnHoldPaid() const { return m_returnHoldKind == QLatin1String("charged"); }
 
@@ -663,6 +666,7 @@ signals:
     void homeStatusChanged();
     void cancelUnconfirmedChanged();
     void returnHoldChanged();
+    void connectingFromHoldChanged();
     void endReasonTextChanged();
     void outcomeExtrasChanged();
     void publicContentChanged();
@@ -1319,6 +1323,11 @@ private:
     /// True once the control plane has reported `m_sessionId` terminal, or this client has started
     /// ending it. A late step for a session that is over (a handshake result, say) is dropped.
     bool m_sessionEnded = false;
+    /// The session whose engine this client started, recorded when `m_session->start` succeeds
+    /// (DEF-02). An engine end is attributed to an attempt only while this still equals
+    /// `m_sessionId`; a newer attempt connecting is never pulled off its screen by an older one.
+    QString m_engineSessionId;
+    bool m_connectingFromHold = false;
     /// CUST-21/CR-01: true once authorization has confirmed `m_sessionId` has a pairing target, a
     /// non-empty `started_at` shows the server assigned a PC (the single-OS attach stamps it while
     /// still PREPARING), or connecting has ended. A positive `queue_place` arriving after that is

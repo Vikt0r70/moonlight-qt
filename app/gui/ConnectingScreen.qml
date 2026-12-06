@@ -48,9 +48,9 @@ Item {
                                          ? String(root.client.queuePlaceText) : ""
     readonly property string queuePlaceArabic: root.client && root.client.queuePlaceTextArabic
                                                ? String(root.client.queuePlaceTextArabic) : ""
-    // ADR-0187 AD-2: Connecting for a Resume session. The hold is still the customer's until the
-    // stream actually starts, so the two ways out are Keep hold and End hold, never Cancel.
-    readonly property bool resumeFromHold: root.client && root.client.hasReturnHold === true
+    // ADR-0189 AD-3: only an attempt that began as a Resume shows Keep hold and End hold. A
+    // customer who still holds a PC but pressed an ordinary Play sees Cancel like everyone else.
+    readonly property bool resumeFromHold: root.client && root.client.connectingFromHold === true
 
     Column {
         id: column
