@@ -1072,6 +1072,8 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // dismissed before any per-attempt flag is cleared. Nothing from it may bleed into this Play.
     seathub::dismissEndChoice();
     setAttachedSessionEnded(false);
+    m_cancelRequested = false; // CR-01: a new attempt starts un-cancelled.
+    m_cancelStopRequested = false; // CR-01/WR-01: and its engine has not been stopped yet.
     // ADR-0074 HI02/HI06: the delivered-time clock is bound to this app's own new session and the
     // signed-in account (still empty on a customer's very first Play until `GET /api/me` answers;
     // `setAccountId()` fills it then). Every report from here on goes to this session id only. The
@@ -1274,6 +1276,15 @@ void SeatHubClient::setAttachedSession(const QString& sessionId)
 void SeatHubClient::setAttachedSessionEnded(bool ended)
 {
     m_sessionEnded = ended;
+}
+
+void SeatHubClient::interruptCancelledEngine()
+{
+    if (m_cancelStopRequested || !m_session || !m_session->active()) {
+        return;
+    }
+    m_cancelStopRequested = true;
+    m_session->interrupt();
 }
 
 EndReport SeatHubClient::newEndReport() const
@@ -2352,15 +2363,16 @@ void SeatHubClient::clearFailure()
 
 void SeatHubClient::start()
 {
-    // ADR-0189 AD-3: a plain Play always clears a Resume origin, even when the press itself is
-    // refused because an attempt is already on Connecting.
-    if (m_connectingFromHold) {
-        m_connectingFromHold = false;
-        emit connectingFromHoldChanged();
-    }
     if (m_appState == QLatin1String(kStateConnecting)
             || m_appState == QLatin1String(kStateStreaming)) {
         return;
+    }
+
+    // ADR-0189 AD-3 (F2/IN-03): a plain Play always clears a Resume origin. The clear sits below
+    // the early return: a refused press while connecting must not turn Keep/End into Cancel.
+    if (m_connectingFromHold) {
+        m_connectingFromHold = false;
+        emit connectingFromHoldChanged();
     }
 
     // D-05/C4: `retry()`'s own end-then-fresh-Play sequence is in flight (the old session is still
@@ -2807,6 +2819,12 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
         requestEndChoice(owner);
         return;
     }
+    // CR-01: from this tap until the attempt is reset, no host answer, pairing completion or
+    // stream start may begin anything. Set after the active-engine branch above: a Cancel that
+    // became the End question is not the strict cancel.
+    if (!m_cancelRequested) {
+        m_cancelRequested = true;
+    }
     const QString sessionId = m_sessionId;
     if (sessionId.isEmpty()) {
         interrupt();
@@ -2833,6 +2851,9 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                     // dialog may post `/end`. The strict record is dropped; no hold is touched.
                     m_endOutbox.removeCancel(sessionId, accountId);
                     m_endHoldAfterCancel.clear();
+                    // CR-01: the server says a session is ACTIVE, so this is no longer a strict
+                    // cancel; the customer's own answer on the End question takes over.
+                    m_cancelRequested = false;
                     requestEndChoice(owner);
                     return;
                 }
@@ -2842,6 +2863,10 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                     m_cancelUnconfirmed = true;
                     m_endHoldAfterCancel.clear();
                     emit cancelUnconfirmedChanged();
+                    // CR-01: nothing new may start for this attempt, and an engine that already
+                    // did stops here. No End is posted: the server's answer is unknown.
+                    cancelPairingBeforeJournalClose(m_pairing);
+                    interruptCancelledEngine();
                     return;
                 }
                 m_endOutbox.removeCancel(sessionId, accountId);
@@ -2854,6 +2879,9 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                            m_lastFailedStep);
                 m_liveness->stop();
                 m_sessionChannel->close();
+                // CR-01: an engine that started between the tap and this answer stops with this
+                // attempt. The ended guard above makes its own readyForDeletion release only.
+                interruptCancelledEngine();
                 resetConnecting();
                 setHomeStatus(QString::fromLatin1(kHomeReady));
                 setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
@@ -3849,6 +3877,10 @@ void SeatHubClient::handleStageStarting(const QString& stage)
 
 void SeatHubClient::handleStageFailed(const QString& stage, int errorCode, const QString& failingPorts)
 {
+    if (m_cancelRequested) {
+        qCInfo(seathubClient) << "ignoring an engine stage failure after the Cancel tap";
+        return;
+    }
 
     // O01: the engine named a failure for this attempt, so its end is not a quit.
     m_engineFailed = true;
@@ -3921,6 +3953,14 @@ void SeatHubClient::handleStageFailed(const QString& stage, int errorCode, const
 
 void SeatHubClient::handleConnectionStarted()
 {
+    // CR-01/WR-01: a stream start that arrives after the Cancel tap belongs to a cancelled attempt.
+    // It must not enter streaming, start the clock or paint the HUD - and the engine must be
+    // stopped, not left running behind a hidden window.
+    if (m_cancelRequested) {
+        qCInfo(seathubClient) << "stopping a stream start for a cancelled attempt";
+        interruptCancelledEngine();
+        return;
+    }
     // ADR-0074 HI02: a segment of delivered stream time starts here, the instant the engine says
     // its connection started - before anything else in this handler (the HUD, the stage, the
     // sampler) takes any of the time. Only for the control-plane session the clock is bound to:
@@ -4014,6 +4054,11 @@ void SeatHubClient::handleConnectionStarted()
 
 void SeatHubClient::handleDisplayLaunchError(const QString& text)
 {
+    if (m_cancelRequested) {
+        qCInfo(seathubClient) << "ignoring an engine launch error after the Cancel tap";
+        return;
+    }
+
     // O01: the engine named a failure for this attempt, so its end is not a quit.
     m_engineFailed = true;
 
@@ -4097,6 +4142,21 @@ void SeatHubClient::handleReadyForDeletion()
     // check keeps an older engine's end from acting on a newer attempt that is already connecting.
     const bool engineEndedForThisAttempt =
         !m_engineSessionId.isEmpty() && m_engineSessionId == m_sessionId;
+    if (m_cancelRequested) {
+        // CR-01: the engine of a cancelled attempt is released, but no End, teardown or second
+        // return Home may follow the customer's own Cancel.
+        qCInfo(seathubClient) << "releasing a cancelled attempt's engine without an End";
+        m_liveness->stop();
+        m_horizon->disarm();
+        m_sessionChannel->close();
+        releaseEngineSession();
+        if (engineEndedForThisAttempt) {
+            m_engineSessionId.clear();
+        }
+        m_settings->noteSessionFinished();
+        m_updates->sessionFinished();
+        return;
+    }
     finishPlay(m_streamStarted ? QStringLiteral("ended") : QStringLiteral("cancelled"),
                m_streamStarted ? QStringLiteral("ok") : QStringLiteral("cancelled"),
                m_streamStarted ? QStringLiteral("stream") : m_lastFailedStep,
@@ -4486,6 +4546,10 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
 
     if (session.isTerminal()) {
         const bool wasAlreadyEnded = m_sessionEnded;
+        // CR-01: a terminal frame that arrives while the customer's Cancel is in flight is still
+        // that cancelled attempt. It may set the ended guard, but it posts no End of its own and
+        // never raises a failure over the Cancel the customer just pressed.
+        const bool cancelTapped = m_cancelRequested;
         // The server considers this session over - the wallet ran out, the owner's reservation
         // arrived, or an operator ended it. It is marked ended at once, so a late step for it (a
         // handshake result, say) is dropped even while its teardown is still running. Stop
@@ -4508,7 +4572,7 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
             // outside cancel, a neutral outcome rather than a failed start (E16).
             const bool outsideCancel = session.endReason == QLatin1String("CUSTOMER_ENDED")
                 && !m_engineFailed;
-            if (!wasAlreadyEnded && inControlPlaneSession()) {
+            if (!wasAlreadyEnded && !cancelTapped && inControlPlaneSession()) {
                 m_lastFailedStep = QStringLiteral("rig_wait");
                 const QString outcome = outsideCancel ? QStringLiteral("cancelled")
                                                       : QStringLiteral("failed");
@@ -4523,7 +4587,7 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
                 report.attemptStep = m_lastFailedStep;
                 endPreStreamSessionWithReport(report);
             }
-            if (outsideCancel) {
+            if (outsideCancel || cancelTapped) {
                 // Neutral, like the customer's own Cancel: no failure view, straight Home with the
                 // session's own words on it (set below).
                 m_sessionChannel->close();
@@ -4913,10 +4977,18 @@ void SeatHubClient::onLivenessWarning()
 
 void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
 {
+    // F2/IN-02: a pairing result belongs to the attempt that asked for it even when that attempt
+    // has since been cancelled. Consume its classification and record the UUID before the guard:
+    // the Sunshine entry was already created, teardown needs the id, and the next Play must not
+    // inherit this attempt's step. The note and everything that starts a stream stay below it.
+    const PairingHandshakeResult classification = m_pairingClassification;
+    m_pairingClassification = PairingHandshakeResult();
+    m_clientUuid = clientUuid;
+
     // ADR-0189 AD-4 / DEF-01: a confirmed Cancel has ended this attempt. A pairing answer that
-    // arrives afterwards belongs to it: change no client state, start no engine, raise no failure.
-    if (m_sessionEnded) {
-        qCInfo(seathubClient) << "ignoring a pairing result for an attempt that has ended";
+    // arrives afterwards belongs to it: start no engine and raise no failure.
+    if (m_sessionEnded || m_cancelRequested) {
+        qCInfo(seathubClient) << "ignoring a pairing result for a cancelled or ended attempt";
         return;
     }
 
@@ -4929,8 +5001,6 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
     // change: "nothing extra is sent to the server on a recovered pairing"). The body is the
     // fixed token and the attributes are allow-listed vocabulary - the 409 sentence, the PIN and
     // the rig address were never part of the classification and never reach this call.
-    const PairingHandshakeResult classification = m_pairingClassification;
-    m_pairingClassification = PairingHandshakeResult();
     if (!classification.attemptStep.isEmpty()) {
         noteStepOutcome(classification.attemptStep, QStringLiteral("ok"), classification.stepClass,
                         -1, classification.attempts);
@@ -4938,8 +5008,7 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
 
     // The exact Sunshine client UUID. It is the only identifier that ever refers to this client
     // - never the readable label, the address or a list index (Pitfall 3, D-07) - and teardown
-    // needs it to verify the removal.
-    m_clientUuid = clientUuid;
+    // needs it to verify the removal. Recorded above, before the guard (F2/IN-02).
 
     // A pairing only completes against a rig the session has made ready, so the second stage is under
     // way whether or not a poll happened to read READY first.
@@ -4960,7 +5029,12 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
     // to launch - nothing is attached and `start()` fails closed here rather than starting a
     // session against nothing. Before the Plan 03-06 fix this `start()` fell through to the 03-02
     // tracer, which is how the client paired for real and then streamed a fake.
+    // WR-01/F2: record this attempt's engine BEFORE the blocking start. The engine can fail its
+    // initialization inside `start()` and report readyForDeletion synchronously; that end must be
+    // attributed to this attempt and land Home rather than leaving Connecting.
+    m_engineSessionId = m_sessionId;
     if (!m_session->start(m_hostWindow)) {
+        m_engineSessionId.clear();
         const EngineLaunchReason launchReason = m_engineLaunchReason == EngineLaunchReason::Started
             ? EngineLaunchReason::StartRefused : m_engineLaunchReason;
         m_lastFailedStep = QStringLiteral("engine_prepare");
@@ -5003,9 +5077,8 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
         return;
     }
 
-    // DEF-02: this attempt now has an engine. Recorded by session id so an end that arrives for
-    // an older attempt can never be mistaken for the one currently on Connecting.
-    m_engineSessionId = m_sessionId;
+    // DEF-02/F2: this attempt's engine was recorded before `start()` above, so an end that
+    // arrives for an older attempt can never be mistaken for the one currently on Connecting.
 
     // The engine session is attached and about to start: connecting is now under way (D-11).
     m_liveness->setStage(QStringLiteral("connecting"));
@@ -5022,7 +5095,7 @@ void SeatHubClient::handleHostResolved(const QString& sessionId, const PairedHos
     // (`interrupt()`'s pre-engine branch, via `endAttachedSessionBeforeStream()`) marks the same
     // session ended without ever clearing `m_sessionId`, so a late handshake for that same id must
     // still be dropped here.
-    if (sessionId != m_sessionId || m_sessionEnded) {
+    if (sessionId != m_sessionId || m_sessionEnded || m_cancelRequested) {
         qCInfo(seathubClient) << "dropping a paired host resolved for a session that is no longer "
                                  "attached or has already ended:" << sessionId;
         return;
@@ -5139,14 +5212,22 @@ void SeatHubClient::clearThisPlaysTraceIdAfterAnyQueuedLivenessReport()
 
 void SeatHubClient::handlePairingFailed(const SeatHubFailure& failure)
 {
-    // Plan 09 (ADR-0072): the classification the seam reported for THIS failure, consumed here -
+    // Plan 09/WR-02: consume the classification for THIS failure before any guard. A failure that
+    // arrives after the Cancel tap changes nothing visible, but its step and class must not be
+    // read by the next Play's first pairing result.
+    const PairingHandshakeResult classification = m_pairingClassification;
+    m_pairingClassification = PairingHandshakeResult();
+
+    if (m_cancelRequested) {
+        qCInfo(seathubClient) << "ignoring a pairing failure after the Cancel tap";
+        return;
+    }
+
+    // Plan 09 (ADR-0072): the classification the seam reported for THIS failure, consumed above -
     // one failure, one classification, so a later failure from a run that never classified itself
     // can never inherit this run's step. Neither `failure.diagnostic` nor the seam's
     // `engineError` is read anywhere below: the class is a vocabulary token or it is nothing
     // (item 2), and the local diagnostic stays on the failure the error screen renders from.
-    const PairingHandshakeResult classification = m_pairingClassification;
-    m_pairingClassification = PairingHandshakeResult();
-
     // Plan 09 (ADR-0072 item 1): one `play.step` per classified pairing failure, WARN because it
     // failed, with only allow-listed attributes. `elapsed_ms` rides "where known" (item 6) - the
     // pairing path does not time its step yet, so it is absent rather than invented. Emitted

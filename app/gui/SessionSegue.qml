@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 
 // SeatHub's view of the engine lifecycle. Replaces upstream `StreamSegue.qml`.
 //
@@ -25,6 +26,37 @@ Item {
 
     // The SeatHub lifecycle that owns the engine Session - `client.session`.
     property var lifecycle
+
+    // DEF-04: where the customer left the window. Saved on the hide, restored on the show.
+    property var savedGeometry: Qt.rect(0, 0, 0, 0)
+    property int savedVisibility: Window.Windowed
+
+    function saveWindowPlacement() {
+        if (!window) {
+            return
+        }
+        segue.savedVisibility = window.visibility
+        if (window.visibility === Window.Windowed) {
+            segue.savedGeometry = Qt.rect(window.x, window.y, window.width, window.height)
+        }
+    }
+
+    function restoreWindowPlacement() {
+        if (!window) {
+            return
+        }
+        if (segue.savedGeometry.width > 0) {
+            window.x = segue.savedGeometry.x
+            window.y = segue.savedGeometry.y
+            window.width = segue.savedGeometry.width
+            window.height = segue.savedGeometry.height
+        }
+        if (segue.savedVisibility === Window.Maximized) {
+            window.showMaximized()
+        } else if (segue.savedVisibility === Window.FullScreen) {
+            window.showFullScreen()
+        }
+    }
 
     width: 0
     height: 0
@@ -78,6 +110,7 @@ Item {
         // D-01: hide the Qt window now. The engine creates its SDL window after this
         // signal, so the two are never visible together and nothing of the launcher is
         // left behind the stream.
+        saveWindowPlacement()
         window.visible = false
     }
 
@@ -101,6 +134,8 @@ Item {
     function sessionReadyForDeletion() {
         // D-03: SDL destruction is proven by the time this arrives, so the Qt window may
         // come back. This is the only place the window is restored.
+        restoreWindowPlacement()
         window.visible = true
+        window.requestActivate()
     }
 }

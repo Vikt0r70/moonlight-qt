@@ -630,7 +630,9 @@ Item {
             implicitHeight: Metrics.s16
             text: root.hasReturnHold ? qsTr("Resume") : qsTr("Play")
             enabled: !root.checking && !root.previousEnding && !root.ending
+                     && (!root.accountPending || root.hasReturnHold)
             busy: root.checking || root.previousEnding || root.ending
+                  || (root.accountPending && !root.hasReturnHold)
 
             onClicked: root.hasReturnHold ? root.client.resumeHold() : root.client.start()
         }

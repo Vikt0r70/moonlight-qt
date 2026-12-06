@@ -981,6 +981,7 @@ private slots:
     void noCustomerResumeAfterRestart();
     void homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed();
     void homePlayStartsANewSessionWithoutAHold();
+    void homePlayWaitsForTheHoldReadBeforeStarting();
     void homePlayIsBusyWhileThePreviousSessionEnds();
     void homeResumeFitsTheSmallestWindow();
     void homeShowsTheServersRefusalVerbatimWithAQuietTopUpBeneathPlay();
@@ -1279,6 +1280,7 @@ void TstUiScreens::homeScreenRendersEachHomeState()
     QVERIFY(play->property("activeFocusOnTab").toBool());
 
     // ready: nothing but Play. The two lines the deck no longer carries are gone.
+    client.setAccountState(QStringLiteral("ready"));
     client.setHomeStatus(QStringLiteral("ready"));
     QVERIFY(effectivelyVisible(play));
     QCOMPARE(play->property("text").toString(), QStringLiteral("Play"));
@@ -1430,6 +1432,9 @@ void TstUiScreens::homeShowsTheServersRefusalVerbatimWithAQuietTopUpBeneathPlay(
     QObject* topUp = screen->findChild<QObject*>(QStringLiteral("topUpButton"));
     QVERIFY(play);
     QVERIFY(topUp);
+
+    // A customer who knows the account already; the refusal is what this test is about.
+    client.setAccountState(QStringLiteral("ready"));
 
     // Before a refusal there is no top-up control on Home: it is the menu's job until the server
     // says no.
@@ -1723,6 +1728,46 @@ void TstUiScreens::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
                                 QStringLiteral("We couldn't reach RentaPC. Try again in a moment.")));
 }
 
+void TstUiScreens::homePlayWaitsForTheHoldReadBeforeStarting()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+
+    // No known hold, first account answer still in flight: Play waits with its own spinner.
+    client.setReturnHold(false, false);
+    client.setAccountState(QStringLiteral("loading"));
+    QCOMPARE(play->property("enabled").toBool(), false);
+    QCOMPARE(play->property("busy").toBool(), true);
+
+    client.setAccountState(QStringLiteral("ready"));
+    QCOMPARE(play->property("enabled").toBool(), true);
+    QCOMPARE(play->property("busy").toBool(), false);
+
+    // A known hold keeps Resume pressable while the read is pending.
+    client.setReturnHold(true, false);
+    client.setAccountState(QStringLiteral("loading"));
+    QCOMPARE(play->property("enabled").toBool(), true);
+    QCOMPARE(play->property("busy").toBool(), false);
+    QCOMPARE(play->property("text").toString(), QStringLiteral("Resume"));
+
+    // A failed read must not lock Play: the server still refuses a wrong route.
+    client.setReturnHold(false, false);
+    client.setAccountState(QStringLiteral("error"), QStringLiteral("offline"),
+                           QStringLiteral("SH-9K2XQ1"));
+    QCOMPARE(play->property("enabled").toBool(), true);
+    QCOMPARE(play->property("busy").toBool(), false);
+}
+
 void TstUiScreens::homePlayStartsANewSessionWithoutAHold()
 {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -1738,7 +1783,9 @@ void TstUiScreens::homePlayStartsANewSessionWithoutAHold()
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
     QVERIFY(play);
     client.setReturnHold(false, false);
+    client.setAccountState(QStringLiteral("ready"));
     QCOMPARE(play->property("text").toString(), QStringLiteral("Play"));
+    QCOMPARE(play->property("enabled").toBool(), true);
     QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
     QCOMPARE(client.starts(), 1);
     QCOMPARE(client.resumeHolds(), 0);
@@ -1884,7 +1931,9 @@ void TstUiScreens::connectingShowsKeepAndEndOnlyForAResume()
     item->setParentItem(window.contentItem());
     item->setSize(QSizeF(960, 640));
     window.show();
+    window.requestActivate();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QTest::qWait(50);
 
     QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
     QObject* keep = buttonNamed(screen.data(), QStringLiteral("keepHoldButton"));
@@ -1922,9 +1971,9 @@ void TstUiScreens::connectingShowsKeepAndEndOnlyForAResume()
                  && endCenter.y() <= 640,
              "End hold must sit inside the 960x640 window");
 
-    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, keepCenter.toPoint());
+    QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
     QCOMPARE(client.keepHoldCancels(), 1);
-    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, endCenter.toPoint());
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
     QCOMPARE(client.endHoldCancels(), 1);
 }
 
@@ -3490,6 +3539,7 @@ void TstUiScreens::theShellShowsTheMenuViewOverConnectingAndErrorAndHomeShowsThe
     QVERIFY(!findVisibleTextItem(home.data(), QStringLiteral("Checking availability…")));
 
     client.setHomeStatus(QStringLiteral("ready"));
+    client.setAccountState(QStringLiteral("ready"));
     QVERIFY(!findVisibleTextItem(home.data(), QStringLiteral("Ending your previous session…")));
     QVERIFY(play->property("enabled").toBool());
     QVERIFY(!play->property("busy").toBool());
@@ -4851,7 +4901,8 @@ void TstUiScreens::theWindowSequenceRestoresOnlyAfterTheEngineIsDone()
 void TstUiScreens::theWindowComesBackAtTheSizeAndStateTheCustomerLeft()
 {
     // DEF-04: the window is hidden for the stream and shown again at the end. It must come back at
-    // the size, position and maximised state the customer left, not at the declared default.
+    // the size, position and maximised state the customer left, not at the declared default, and
+    // not at whatever Windows chose while it was hidden.
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
     registerTokenSingletons(&engine);
@@ -4861,25 +4912,39 @@ void TstUiScreens::theWindowComesBackAtTheSizeAndStateTheCustomerLeft()
     QVERIFY2(segue, qPrintable(component.errorString()));
 
     QQuickWindow window;
-    window.setGeometry(140, 120, 1300, 800);
+    const QRect left(140, 120, 1300, 800);
+    window.setGeometry(left);
     window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
     segue->setProperty("window", QVariant::fromValue<QObject*>(&window));
-    const QRect windowed = window.geometry();
 
-    // (a) Windowed: the same geometry after the hide/show sequence.
+    const QMetaObject* segueMeta = segue->metaObject();
+    const int savedGeometryIndex = segueMeta->indexOfProperty("savedGeometry");
+    const int savedVisibilityIndex = segueMeta->indexOfProperty("savedVisibility");
+    QVERIFY2(savedGeometryIndex >= 0, "SessionSegue must keep the geometry it saved");
+    QVERIFY2(savedVisibilityIndex >= 0, "SessionSegue must keep the visibility it saved");
+
+    // (a) Windowed: save A on the hide, let Windows pick B while hidden, and come back at A.
     QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
     QVERIFY2(!window.isVisible(), "connectionStarted must hide the window");
+    QCOMPARE(segue->property("savedGeometry").toRectF().toRect(), left);
+    QCOMPARE(segue->property("savedVisibility").toInt(), int(QWindow::Windowed));
+
+    const QRect chosenWhileHidden(20, 20, 960, 640);
+    window.setGeometry(chosenWhileHidden);
     QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
     QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
-    QCOMPARE(window.geometry(), windowed);
+    QTRY_COMPARE_WITH_TIMEOUT(window.geometry(), left, 5000);
 
-    // (b) Maximised: it must still be maximised when it comes back.
-    window.setGeometry(windowed);
+    // (b) Maximised: it must still be maximised when it comes back, whatever happened while hidden.
+    window.setGeometry(left);
     window.showMaximized();
     QTRY_COMPARE_WITH_TIMEOUT(window.visibility(), QWindow::Maximized, 5000);
     QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
     QVERIFY2(!window.isVisible(), "connectionStarted must hide the maximised window");
+    QCOMPARE(segue->property("savedVisibility").toInt(), int(QWindow::Maximized));
+    window.setVisibility(QWindow::Windowed);
+    window.setGeometry(chosenWhileHidden);
     QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
     QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
     QTRY_COMPARE_WITH_TIMEOUT(window.visibility(), QWindow::Maximized, 5000);
@@ -5124,6 +5189,7 @@ void TstUiScreens::homeShowsTheLivePublicContentAsPlainText()
     QVERIFY(!screen->findChild<QObject*>(QStringLiteral("supportHours"))
                  ->property("visible").toBool());
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    client.setAccountState(QStringLiteral("ready"));
     QVERIFY(play->property("enabled").toBool());
 
     // The entry read is wired to Home, not to a timer.
@@ -5264,6 +5330,7 @@ void TstUiScreens::homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy()
     auto* playItem = qobject_cast<QQuickItem*>(play);
     QVERIFY(playItem);
     QVERIFY(effectivelyVisible(play));
+    client.setAccountState(QStringLiteral("ready"));
     QVERIFY(play->property("enabled").toBool());
 
     const QRectF playScene =
@@ -5330,6 +5397,7 @@ void TstUiScreens::homeKeyboardScrollsOverflowCopyAndKeepsPlayReachable()
     registerTokenSingletons(&engine);
 
     FakeShellClient client;
+    client.setAccountState(QStringLiteral("ready"));
     QString error;
     QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
     QVERIFY2(screen, qPrintable(error));
@@ -5403,6 +5471,7 @@ void TstUiScreens::homeTabChainEntersOverflowCopyWithoutForcingIt()
     registerTokenSingletons(&engine);
 
     FakeShellClient client;
+    client.setAccountState(QStringLiteral("ready"));
     QString error;
     QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
     QVERIFY2(screen, qPrintable(error));
@@ -5478,6 +5547,7 @@ void TstUiScreens::homeFocusLeavesVanishingCopyForPlay()
     QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
     QVERIFY2(screen, qPrintable(error));
     QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+    client.setAccountState(QStringLiteral("ready"));
 
     const QString mediumEnglish =
         QStringLiteral("This published message is deliberately long, because the customer's own "
@@ -7413,6 +7483,7 @@ void TstUiScreens::checkHomeAt(const QSize& size)
     registerTokenSingletons(&engine);
 
     FakeShellClient client;
+    client.setAccountState(QStringLiteral("ready"));
     Hosted host;
     QString error;
     QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));

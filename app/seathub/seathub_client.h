@@ -368,6 +368,13 @@ public:
     /// a test can say that a restart or a sign-in reattaches nothing and that a finished teardown
     /// detaches. Nothing in the app reads it through here, and nothing offers to resume it.
     QString attachedSessionId() const { return m_sessionId; }
+    /// The exact client UUID the last completed pairing reported, for the teardown that follows.
+    /// Exposed like `attachedSessionId()` so a test can prove a refused pairing keeps the UUID its
+    /// Sunshine entry was created with. Nothing in the app reads it through here.
+    QString attachedClientUuid() const { return m_clientUuid; }
+    /// The production pairing seam, exposed the way `pairing()`/`teardown()` are, so a test can
+    /// hand the facade a classification through the real signal without a network handshake.
+    ProductionPairingSeam* pairingSeam() const { return m_pairingSeam; }
     QVariantMap billing() const { return m_billing; }
     QString sessionWarning() const { return m_sessionWarning; }
     bool inSettings() const { return m_inSettings; }
@@ -904,6 +911,9 @@ private:
     /// The one writer of `m_sessionId`, and of whether that session has ended.
     void setAttachedSession(const QString& sessionId);
     void setAttachedSessionEnded(bool ended);
+    /// CR-01/WR-01: stop the cancelled attempt's engine at most once, whether the stop is reached
+    /// from a stream start or from the `/cancel` answer. No-op when no engine is active.
+    void interruptCancelledEngine();
     /// An `EndReport` for the attempt now running. It carries `customerQuit` when the customer
     /// deliberately quit this attempt, so no path that fills in a failure can report that quit as
     /// one (UD-04 O01).
@@ -1323,9 +1333,19 @@ private:
     /// True once the control plane has reported `m_sessionId` terminal, or this client has started
     /// ending it. A late step for a session that is over (a handshake result, say) is dropped.
     bool m_sessionEnded = false;
-    /// The session whose engine this client started, recorded when `m_session->start` succeeds
-    /// (DEF-02). An engine end is attributed to an attempt only while this still equals
-    /// `m_sessionId`; a newer attempt connecting is never pulled off its screen by an older one.
+    /// CR-01 (04-28-FIX): set at the tap, before the cancel is posted, and reset only by
+    /// `beginSession()`. A host answer, pairing completion or stream start that arrives between the
+    /// tap and the `/cancel` answer must not begin anything; paths that fail, post an End or run
+    /// teardown must keep running for an attempt that has merely ended.
+    bool m_cancelRequested = false;
+    /// CR-01/WR-01: the cancelled attempt's engine has been interrupted once. A stream start after
+    /// the tap and the `/cancel` confirmation both reach for the same engine; this keeps the stop
+    /// at one interrupt for the attempt. Reset by `beginSession()`.
+    bool m_cancelStopRequested = false;
+    /// The session whose engine this client started, recorded immediately before
+    /// `m_session->start` and cleared when the start is refused (DEF-02). An engine end is
+    /// attributed to an attempt only while this still equals `m_sessionId`; a newer attempt
+    /// connecting is never pulled off its screen by an older one.
     QString m_engineSessionId;
     bool m_connectingFromHold = false;
     /// CUST-21/CR-01: true once authorization has confirmed `m_sessionId` has a pairing target, a
