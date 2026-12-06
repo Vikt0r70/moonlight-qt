@@ -229,6 +229,9 @@ struct SessionInfo
     /// read the same way, and 0 is never shown. The server computes it on read; the client never
     /// caches or orders it.
     int queuePlace = 0;
+    /// 3.53.0/ADR-0187: the customer hold this session was resumed from, or empty for a Play. A
+    /// non-empty value is what makes Connecting offer Keep hold / End hold instead of Cancel.
+    QString returnHoldId;
 
     /// True for COMPLETED, FAILED, EXPIRED, CANCELLED - the four terminal SessionStates
     /// (`docs/spec/state-machines.md`). Teardown waits for one of these (STREAM-10: the
@@ -688,6 +691,42 @@ public:
     /// knows about itself (`report`, ignored when `failed` is `false`). One report per `/end`.
     void endSession(const QString& sessionId, bool failed, const EndReport& report,
                     Callback callback);
+
+    /// 3.53.0 / ADR-0187 AD-1: the strict pre-stream Cancel. `Confirmed` means the server answered
+    /// 2xx, or a 404 was followed by an authoritative read proving the session terminal with
+    /// `CUSTOMER_ENDED`; `CancelLostToActive` is any 409 - the session became ACTIVE first, so only
+    /// the one End dialog may decide; anything else is `Unconfirmed` and the strict journal keeps
+    /// the record for the next launch. This never falls back to `/end`.
+    enum class CancelOutcome { Confirmed, Unconfirmed, CancelLostToActive };
+    using CancelCallback = std::function<void(CancelOutcome)>;
+    /// `POST /api/sessions/{session_id}/cancel`.
+    void cancelSession(const QString& sessionId, CancelCallback callback);
+
+    /// 3.53.0 / ADR-0187 AD-2: the customer hold controls. `Ended` is 204; `NotFound` is 404;
+    /// `Busy` is any 409 `hold_busy`; anything else is `Failed` and changes nothing locally.
+    enum class EndHoldOutcome { Ended, NotFound, Busy, Failed };
+    using EndHoldCallback = std::function<void(EndHoldOutcome)>;
+    /// `POST /api/holds/{hold_id}/end`, authenticated. Never posts a session `/end`.
+    void endHold(const QString& holdId, EndHoldCallback callback);
+
+    /// The Resume answer set (ADR-0187 AD-2): 201 starts a session on the held PC; 402 is the
+    /// one-minute balance refusal; 404/409 `hold_expired`; 409 `hold_busy`; 409
+    /// `USER_HAS_NONTERMINAL_SESSION`/`PREVIOUS_SESSION_ENDING` keep the Play meanings; 422 is a
+    /// malformed key. A refusal never falls back to Play or `/end`.
+    enum class ResumeOutcome {
+        Resumed,
+        RefusedBalance,
+        HoldExpired,
+        HoldBusy,
+        UserHasSession,
+        PreviousEnding,
+        InvalidKey,
+        Failed,
+    };
+    using ResumeCallback = std::function<void(ResumeOutcome, const QString& sessionId,
+                                              const QString& error, const QString& reference)>;
+    /// `POST /api/holds/{hold_id}/resume` with `key` as `Idempotency-Key`.
+    void resumeHold(const QString& holdId, const QString& key, ResumeCallback callback);
 
     /// `POST /api/sessions/{session_id}/quality` (3.1.0, D-17, Plan 15): the parsed end-of-stream
     /// video-stats block (`stream_stats.h`'s `toQualityReport()`), posted once per session. The

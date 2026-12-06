@@ -283,6 +283,8 @@ bool SessionInfo::parse(const QJsonObject& body, SessionInfo* out)
     // `queuePlace` at 0, which the view never draws.
     const QJsonValue queuePlace = body.value(QStringLiteral("queue_place"));
     info.queuePlace = queuePlace.isDouble() && queuePlace.toInt() > 0 ? queuePlace.toInt() : 0;
+    // ADR-0187: absent, null and empty all mean "this session was not resumed from a hold".
+    info.returnHoldId = body.value(QStringLiteral("return_hold_id")).toString();
 
     *out = info;
     return true;
@@ -1587,6 +1589,133 @@ void ControlPlaneClient::endSession(const QString& sessionId, bool failed, const
     send(QStringLiteral("POST"), QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
              + QStringLiteral("/end"),
          buildEndRequest(failed, report), true, callback);
+}
+
+void ControlPlaneClient::cancelSession(const QString& sessionId, CancelCallback callback)
+{
+    // ADR-0187 AD-1: a 404 here is not proof the session is over - the old server may not know the
+    // route at all - so only the authoritative read may confirm it, and it must show a terminal
+    // CANCELLED, or a COMPLETED the customer ended. Anything else keeps the strict record.
+    const QString path = QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+                         + QStringLiteral("/cancel");
+    send(QStringLiteral("POST"), path, QByteArray(), true,
+         [this, sessionId, callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             if (result.wasAborted || result.statusCode == 0) {
+                 callback(CancelOutcome::Unconfirmed);
+                 return;
+             }
+             if (result.statusCode == 409) {
+                 callback(CancelOutcome::CancelLostToActive);
+                 return;
+             }
+             if (result.statusCode >= 200 && result.statusCode < 300) {
+                 callback(CancelOutcome::Confirmed);
+                 return;
+             }
+             if (result.statusCode != 404) {
+                 callback(CancelOutcome::Unconfirmed);
+                 return;
+             }
+             fetchSession(sessionId, [callback](const ControlPlaneResult& read) {
+                 const QString state = read.body.value(QStringLiteral("state")).toString();
+                 const QString endReason =
+                     read.body.value(QStringLiteral("end_reason")).toString();
+                 const bool terminal =
+                     read.statusCode == 200
+                     && (state == QLatin1String("CANCELLED")
+                         || (state == QLatin1String("COMPLETED")
+                             && endReason == QLatin1String("CUSTOMER_ENDED")));
+                 callback(terminal ? CancelOutcome::Confirmed : CancelOutcome::Unconfirmed);
+             });
+         });
+}
+
+void ControlPlaneClient::endHold(const QString& holdId, EndHoldCallback callback)
+{
+    // ADR-0187 AD-2: only the hold route. Ending the hold never ends a session and never releases
+    // anything but the hold itself.
+    const QString path = QStringLiteral("/api/holds/") + encodedPathSegment(holdId)
+                         + QStringLiteral("/end");
+    send(QStringLiteral("POST"), path, QByteArray(), true,
+         [callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             if (result.wasAborted || result.statusCode == 0) {
+                 callback(EndHoldOutcome::Failed);
+             }
+             else if (result.statusCode == 204 || (result.statusCode >= 200 && result.statusCode < 300)) {
+                 callback(EndHoldOutcome::Ended);
+             }
+             else if (result.statusCode == 404) {
+                 callback(EndHoldOutcome::NotFound);
+             }
+             else if (result.statusCode == 409) {
+                 callback(EndHoldOutcome::Busy);
+             }
+             else {
+                 callback(EndHoldOutcome::Failed);
+             }
+         });
+}
+
+void ControlPlaneClient::resumeHold(const QString& holdId, const QString& key,
+                                    ResumeCallback callback)
+{
+    const QString path = QStringLiteral("/api/holds/") + encodedPathSegment(holdId)
+                         + QStringLiteral("/resume");
+    QHash<QByteArray, QByteArray> headers;
+    headers.insert(QByteArrayLiteral("Idempotency-Key"), key.toUtf8());
+    send(QStringLiteral("POST"), path, QByteArray(), true,
+         [callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             const QString error = result.error;
+             const QString reference = result.reference;
+             if (result.wasAborted || result.statusCode == 0) {
+                 callback(ResumeOutcome::Failed, QString(), error, reference);
+                 return;
+             }
+             if (result.statusCode == 201) {
+                 SessionInfo session;
+                 SessionInfo::parse(result.body, &session);
+                 callback(ResumeOutcome::Resumed, session.id, error, reference);
+                 return;
+             }
+             if (result.statusCode == 402) {
+                 callback(ResumeOutcome::RefusedBalance, QString(), error, reference);
+                 return;
+             }
+             if (result.statusCode == 422) {
+                 callback(ResumeOutcome::InvalidKey, QString(), error, reference);
+                 return;
+             }
+             if (result.statusCode == 404) {
+                 callback(ResumeOutcome::HoldExpired, QString(), error, reference);
+                 return;
+             }
+             if (result.statusCode == 409) {
+                 const QString kind = result.kind;
+                 if (kind == QLatin1String("hold_expired")) {
+                     callback(ResumeOutcome::HoldExpired, QString(), error, reference);
+                 }
+                 else if (kind == QLatin1String("USER_HAS_NONTERMINAL_SESSION")) {
+                     callback(ResumeOutcome::UserHasSession, QString(), error, reference);
+                 }
+                 else if (kind == QLatin1String("PREVIOUS_SESSION_ENDING")) {
+                     callback(ResumeOutcome::PreviousEnding, QString(), error, reference);
+                 }
+                 else {
+                     callback(ResumeOutcome::HoldBusy, QString(), error, reference);
+                 }
+                 return;
+             }
+             callback(ResumeOutcome::Failed, QString(), error, reference);
+         }, headers);
 }
 
 void ControlPlaneClient::postSessionQuality(const QString& sessionId, const QJsonObject& report,

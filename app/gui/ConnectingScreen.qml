@@ -48,6 +48,9 @@ Item {
                                          ? String(root.client.queuePlaceText) : ""
     readonly property string queuePlaceArabic: root.client && root.client.queuePlaceTextArabic
                                                ? String(root.client.queuePlaceTextArabic) : ""
+    // ADR-0187 AD-2: Connecting for a Resume session. The hold is still the customer's until the
+    // stream actually starts, so the two ways out are Keep hold and End hold, never Cancel.
+    readonly property bool resumeFromHold: root.client && root.client.hasReturnHold === true
 
     Column {
         id: column
@@ -219,16 +222,53 @@ Item {
             onClicked: root.client.dismissError()
         }
 
-        // While it is still going: the one way out of a wait. A real control (audit F3).
+        // ADR-0187 AD-1: a Cancel the server could not be reached about shows this, keeps the
+        // strict record for the next launch, and never falls back to `/end`.
+        Text {
+            objectName: "cancelUnconfirmed"
+            width: parent.width
+            visible: !root.failed && root.client && root.client.cancelUnconfirmed === true
+            text: qsTr("We couldn't confirm the cancellation.")
+            wrapMode: Text.WordWrap
+            color: Tokens.foregroundMutedDefault
+            font.family: Tokens.fontSansDefault
+            font.pixelSize: Metrics.fontSm
+        }
+
+        // While it is still going: the one way out of a wait. A real control (audit F3). On a Resume
+        // session ADR-0187 AD-2 replaces it with the two hold choices below.
         SeatHubButton {
             id: cancelButton
             objectName: "cancelButton"
             width: parent.width
             variant: "ghost"
-            visible: !root.failed
+            visible: !root.failed && !root.resumeFromHold
             text: qsTr("Cancel")
 
-            onClicked: root.client.requestEndChoice(Window.window)
+            // ADR-0187 AD-1: a strict cancel before the engine, not the End question.
+            onClicked: root.client.cancelConnecting(Window.window)
+        }
+
+        SeatHubButton {
+            id: keepHoldButton
+            objectName: "keepHoldButton"
+            width: parent.width
+            variant: "ghost"
+            visible: !root.failed && root.resumeFromHold
+            text: qsTr("Keep hold")
+
+            onClicked: root.client.keepHoldAndCancel(Window.window)
+        }
+
+        SeatHubButton {
+            id: endHoldButton
+            objectName: "endHoldButton"
+            width: parent.width
+            variant: "ghost"
+            visible: !root.failed && root.resumeFromHold
+            text: qsTr("End hold")
+
+            onClicked: root.client.endHoldAndCancel(Window.window)
         }
 
         // v2.0 03-06 (REQ-CUST01, DD-6): only the combined PC-problem outcome (copy.md row 652) offers

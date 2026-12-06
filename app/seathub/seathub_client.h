@@ -191,9 +191,19 @@ class SeatHubClient : public QObject
     /// time, including for a Play from Home with nothing attached. The view shows its busy state
     /// (as `Play` already does) while this holds.
     ///
-    /// There is no customer Resume (UD-04 R14, RS01): Play always starts a NEW session, and the
-    /// client never reattaches an earlier one after a sign-in, restart, close or crash.
+    /// There is no customer Resume of an ordinary ended session (UD-04 R14, RS01): Play always
+    /// starts a NEW session. ADR-0187's Resume is different - it takes back the one held PC whose
+    /// id the server put in `return_hold`, and it never allocates another rig.
     Q_PROPERTY(bool retryBusy READ retryBusy NOTIFY retryBusyChanged)
+
+    /// ADR-0187 AD-2/AD-3: the customer's held PC as the last account frame carried it. Empty means
+    /// no hold, so Home draws no hold line and no Resume/End hold. `returnHoldKind` is the server's
+    /// `free`/`charged`; `returnHoldPaid` is true only for a charged hold (its paid-minutes line is
+    /// drawn then). There is no countdown and no client clock: a stale hold is cleared by the next
+    /// account frame or the first `hold_expired` answer, never by a timer here.
+    Q_PROPERTY(bool hasReturnHold READ hasReturnHold NOTIFY returnHoldChanged)
+    Q_PROPERTY(QString returnHoldKind READ returnHoldKind NOTIFY returnHoldChanged)
+    Q_PROPERTY(bool returnHoldPaid READ returnHoldPaid NOTIFY returnHoldChanged)
 
     Q_PROPERTY(int liveRetrySeconds READ liveRetrySeconds NOTIFY liveRetrySecondsChanged)
 
@@ -434,9 +444,41 @@ public:
     Q_INVOKABLE void interrupt();
 
     /// CUST-22 / ADR-0176: every deliberate exit asks one question first. The in-stream Q key, the
-    /// End action, closing the RentaPC window and Connecting's Cancel all route here; the answer is
-    /// saved with the End and the first POST starts before the stream is stopped.
+    /// End action and closing the RentaPC window route here; the answer is saved with the End and
+    /// the first POST starts before the stream is stopped. Connecting's pre-stream Cancel does not
+    /// (ADR-0187 AD-1, `cancelConnecting()` below).
     Q_INVOKABLE bool requestEndChoice(QWindow* owner = nullptr);
+
+    /// 3.53.0 / ADR-0187 AD-1: Connecting's Cancel. Before the engine exists it is a strict cancel:
+    /// journal the record, `POST /api/sessions/{id}/cancel` once, and return Home without asking the
+    /// Hold/Stop question, never posting `/end`, never creating or releasing a hold and never
+    /// charging. A 409 means the session became ACTIVE first, so the strict record is dropped and
+    /// the one End dialog is opened instead. A 404 is confirmed only by an authoritative read.
+    /// After the engine handoff the route is unchanged: this is the ordinary End question.
+    Q_INVOKABLE void cancelConnecting(QWindow* owner = nullptr);
+
+    /// True when the last strict Cancel could not be confirmed; the server may still own the
+    /// session, so the strict record stays for the next launch. Cleared by the next confirmed
+    /// attempt or a new Play.
+    bool cancelUnconfirmed() const { return m_cancelUnconfirmed; }
+
+    bool hasReturnHold() const { return !m_returnHoldId.isEmpty(); }
+    QString returnHoldKind() const { return m_returnHoldKind; }
+    bool returnHoldPaid() const { return m_returnHoldKind == QLatin1String("charged"); }
+
+    /// ADR-0187 AD-2: Resume the held PC. Starts the normal Connecting flow only when the server
+    /// answers 201; a refusal shows its own sentence and never calls Play or End. The key is
+    /// `hold-resume:{hold}:{client-uuid}`, with the UUID kept in per-install settings so a retry
+    /// replays the same request.
+    Q_INVOKABLE void resumeHold();
+    /// End the held PC from Home. Only `POST /api/holds/{id}/end`; never a session `/end`.
+    Q_INVOKABLE void endHold();
+    /// Connecting on a Resume session: strict Cancel, then keep the hold. The hold changes hands
+    /// only when the Cancel is confirmed.
+    Q_INVOKABLE void keepHoldAndCancel(QWindow* owner = nullptr);
+    /// Connecting on a Resume session: strict Cancel, then End hold once the Cancel is confirmed.
+    /// An unconfirmed Cancel keeps the journal and never sends the hold end.
+    Q_INVOKABLE void endHoldAndCancel(QWindow* owner = nullptr);
 
     /// V-WAKE (ADR-0083 decision 3): the platform network came back. A wake-up hint only - never a
     /// connectivity gate. Public so a test can drive it without a platform backend.
@@ -450,6 +492,8 @@ public:
 
     /// Test seam: point the durable End outbox at a temporary directory.
     void setEndOutboxDirectory(const QString& directory);
+    /// Test hook: put the held PC on Home exactly as an account frame would (ADR-0187 AD-3).
+    void setReturnHoldForTests(const ReturnHoldInfo& hold) { applyReturnHold(hold); }
 
     /// Test seam: point the per-Play evidence journal (ADR-0105) at a temporary directory.
     void setEvidenceJournalDirectory(const QString& directory);
@@ -615,6 +659,8 @@ signals:
     void billingChanged();
     void sessionWarningChanged();
     void homeStatusChanged();
+    void cancelUnconfirmedChanged();
+    void returnHoldChanged();
     void endReasonTextChanged();
     void outcomeExtrasChanged();
     void publicContentChanged();
@@ -775,6 +821,19 @@ private:
     bool hasUnconfirmedEnd(const QString& sessionId) const;
     /// V-OUTBOX (V42): re-send every saved End for the signed-in account; drop on 2xx/404.
     void drainEndOutbox();
+    /// ADR-0187 AD-1: replay the strict-Cancel journal. Called from the same places as the End
+    /// drain; only a confirmation or a 409 removes the record, never a hold release and never `/end`.
+    void drainCancelOutbox();
+    /// ADR-0187: apply one account frame's hold (from SSE or the fallback GET) and emit only on a
+    /// change. Empty `holdId` clears the hold, which is how an ended or expired hold leaves Home.
+    void applyReturnHold(const ReturnHoldInfo& hold);
+    /// `hold-resume:{hold}:{client}`, with a UUID created once per install.
+    QString resumeIdempotencyKey(const QString& holdId);
+    /// The Resume refusal sentence and state. Never touches the Play path.
+    void resumeRefused(const QString& sentence);
+    /// Called after a strict Cancel is confirmed: end the hold that was being resumed, if this
+    /// Cancel was the End hold action.
+    void afterCancelConfirmed();
     /// V-OUTBOX (V42): 1 s doubling with jitter to a 10 s cap.
     void scheduleEndOutboxRetry();
 
@@ -1390,6 +1449,18 @@ private:
     /// overlap of launch/sign-in/network/wake/before-Play cannot post the same record twice.
     bool m_endOutboxInFlight = false;
     int m_endOutboxPending = 0;
+    /// ADR-0187 AD-1: one strict-Cancel drain at a time, and whether the last one could not be
+    /// confirmed (the record stays on disk; Connecting shows the `copy.md` line).
+    bool m_cancelOutboxInFlight = false;
+    bool m_cancelUnconfirmed = false;
+    QString m_returnHoldId;
+    QString m_returnHoldKind;
+    QString m_returnHoldExpiresAt;
+    bool m_returnHoldPaused = false;
+    /// Set by endHoldAndCancel: the hold to end once the strict Cancel is confirmed.
+    QString m_endHoldAfterCancel;
+    /// The key suffix for this install, loaded lazily from QSettings.
+    QString m_resumeClientUuid;
     /// V-OUTBOX: an End whose disk record could not be written. The account tag scopes it exactly
     /// like the on-disk record, so a replaced sign-in never blocks - or is blocked by - it, and it
     /// is cleared by this End's own 2xx/404 answer or the session's terminal teardown result.

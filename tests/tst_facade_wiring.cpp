@@ -501,6 +501,29 @@ public:
         m_endDelay = delayMs;
     }
 
+    /// What `POST /api/sessions/{id}/cancel` answers (3.53.0, ADR-0187 AD-1): 200 confirms, a 404
+    /// is followed by the authoritative GET, and any 409 means the session became ACTIVE first.
+    void answerCancel(int status, const QByteArray& body = QByteArrayLiteral("{\"status\":true}"))
+    {
+        QMutexLocker lock(&m_mutex);
+        m_cancelStatus = status;
+        m_cancelBody = body;
+    }
+
+    /// ADR-0187 AD-2: the customer hold routes.
+    void answerResume(int status, const QByteArray& body = QByteArray())
+    {
+        QMutexLocker lock(&m_mutex);
+        m_resumeStatus = status;
+        m_resumeBody = body;
+    }
+    void answerEndHold(int status, const QByteArray& body = QByteArray())
+    {
+        QMutexLocker lock(&m_mutex);
+        m_endHoldStatus = status;
+        m_endHoldBody = body;
+    }
+
     /// R7 F2: finish the most recent `/end` reply now, on its own thread, so a test can hold an End
     /// open and then release it without waiting for the delay.
     void releaseHeldEnd()
@@ -803,6 +826,34 @@ protected:
             return new FakeReply(loginStatus, loginBody, this);
         }
 
+        if (path.endsWith(QLatin1String("/cancel"))) {
+            int cancelStatus;
+            QByteArray cancelBody;
+            {
+                QMutexLocker lock(&m_mutex);
+                cancelStatus = m_cancelStatus;
+                cancelBody = m_cancelBody;
+            }
+            return new FakeReply(cancelStatus, cancelBody, this);
+        }
+
+        if (path.startsWith(QLatin1String("/api/holds/"))) {
+            int status;
+            QByteArray body;
+            {
+                QMutexLocker lock(&m_mutex);
+                if (path.endsWith(QLatin1String("/resume"))) {
+                    status = m_resumeStatus;
+                    body = m_resumeBody;
+                }
+                else {
+                    status = m_endHoldStatus;
+                    body = m_endHoldBody;
+                }
+            }
+            return new FakeReply(status, body, this);
+        }
+
         if (path.endsWith(QLatin1String("/end"))) {
             {
                 QMutexLocker lock(&m_mutex);
@@ -861,8 +912,7 @@ private:
     int m_listDelay = 0;
     int m_usageStatus = 200;
     QByteArray m_usageBody = QByteArrayLiteral("{\"minutes_played\":0,\"balance_minutes\":0}");
-    int m_accountStateStatus = 200;
-    QByteArray m_accountStateBody = QByteArrayLiteral(
+    int m_accountStateStatus = 200;    QByteArray m_accountStateBody = QByteArrayLiteral(
         "{\"topic\":\"account:acc-1\",\"at\":\"2026-09-27T00:00:00Z\","
         "\"account\":{\"wallet\":{\"balance_minutes\":0},\"live_session_id\":\"\","
         "\"open_topup_notice\":null,\"signup_stage\":\"complete\"}}");
@@ -875,6 +925,12 @@ private:
     QList<QByteArray> m_traceparents;
     QHash<QString, QByteArray> m_bodies;
     QHash<QString, QList<QByteArray>> m_bodyHistory;
+    int m_cancelStatus = 200;
+    QByteArray m_cancelBody = QByteArrayLiteral("{\"status\":true}");
+    int m_resumeStatus = 201;
+    QByteArray m_resumeBody;
+    int m_endHoldStatus = 204;
+    QByteArray m_endHoldBody;
     int m_loginStatus = 200;
     QByteArray m_loginBody;
     int m_playStatus = 201;
@@ -8245,6 +8301,187 @@ private slots:
         client.start();
         QTest::qWait(200);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), endsBeforePlay);
+    }
+
+    // 04-26 T2 / ADR-0187 AD-1: Connecting's Cancel is a strict cancel, not the End question. It
+    // posts `/cancel` once, never `/end`, never opens the dialog, and returns Home.
+    void cancelConnectingBeforeTheEngineCancelsOnceAndReturnsHome()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        m_fake->answerCancel(200);
+
+        seathub::g_showEndChoiceCalls = 0;
+        client.cancelConnecting(nullptr);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+
+        // A confirmed cancel leaves no journal record behind.
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                         "s-stages.json"));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+    }
+
+    // A Cancel that lost the race to ACTIVE drops its strict record and opens the one End dialog;
+    // only the customer's answer there may send an End.
+    void cancelThatLosesTheRaceDropsTheStrictEntryAndOpensTheEndDialog()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        m_fake->answerCancel(409,
+                             playRefusalBody(QStringLiteral("You already have a session running."),
+                                             QStringLiteral("SH-4K2XQ1")));
+
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                         "s-stages.json"));
+
+        seathub::g_showEndChoiceCalls = 0;
+        client.cancelConnecting(nullptr);
+
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+    }
+
+    // The server could not be reached: the sentence shows, the app stays on Connecting, and the
+    // strict record is kept for the next launch. It never posts `/end` on its own.
+    void cancelConnectingThatCannotBeConfirmedKeepsTheJournalAndShowsTheLine()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        m_fake->answerCancel(0);
+
+        seathub::g_showEndChoiceCalls = 0;
+        client.cancelConnecting(nullptr);
+
+        QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 15000);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                         "s-stages.json"));
+        QVERIFY(QFile::exists(journal));
+    }
+
+    // A crash between the Cancel tap and its confirmation leaves the record on disk; the relaunch
+    // replays it through `/cancel` and removes it only once the server confirms.
+    void aJournalledCancelIsReplayedOnRelaunchAndDeletedOnlyWhenConfirmed()
+    {
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                         "s-live.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(journal).absolutePath()));
+        {
+            QFile file(journal);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(QJsonObject{
+                { QStringLiteral("account_id"),
+                  QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e") },
+                { QStringLiteral("session_id"), QStringLiteral("s-live") },
+            }).toJson(QJsonDocument::Compact));
+        }
+
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void homeEndHoldSendsOnlyTheHoldRoute()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+        QVERIFY(client.hasReturnHold());
+
+        m_fake->answerEndHold(204);
+        client.endHold();
+
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasReturnHold(), 10000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+        for (const QString& path : m_fake->requestPaths()) {
+            QVERIFY2(!(path.startsWith(QStringLiteral("/api/sessions/"))
+                       && path.endsWith(QStringLiteral("/end"))),
+                     "End hold must never post a session End");
+        }
+    }
+
+    void aResumeRefusalNeverStartsAnOrdinaryPlayOrEnd()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try again "
+            "or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"kind\":\"hold_busy\"}"));
+        client.resumeHold();
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 10000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/resume")), 1);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QVERIFY2(client.hasReturnHold(), "a busy Resume keeps the hold");
+        QVERIFY(client.failure().value(QStringLiteral("error")).toString().contains(
+            QStringLiteral("not ready")));
+    }
+
+    void aResumeThatIsAcceptedEntersConnectingAndNeverPlays()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-resumed\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+        client.resumeHold();
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/resume")), 1);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
     }
 
     void aRestoredEndBlocksPlayAndFollowsTheOutboxAnswers()

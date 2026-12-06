@@ -40,6 +40,17 @@ bool AccountStateInfo::parse(const QJsonObject& account, AccountStateInfo* out)
 
     info.signupStage = account.value(QStringLiteral("signup_stage")).toString();
 
+    // ADR-0187 AD-3: the held PC, or nothing. Null, an object without a hold id and a non-object
+    // all read as "no hold"; a `host_id` is never read even if an old server sent one.
+    const QJsonValue hold = account.value(QStringLiteral("return_hold"));
+    if (hold.isObject()) {
+        const QJsonObject held = hold.toObject();
+        info.returnHold.holdId = held.value(QStringLiteral("hold_id")).toString();
+        info.returnHold.kind = held.value(QStringLiteral("kind")).toString();
+        info.returnHold.expiresAt = held.value(QStringLiteral("expires_at")).toString();
+        info.returnHold.paused = held.value(QStringLiteral("paused")).toBool();
+    }
+
     *out = info;
     return true;
 }
@@ -635,6 +646,7 @@ void SseClient::dispatchFrame()
     else if (eventType == "account.state") {
         AccountStateInfo info;
         if (AccountStateInfo::parse(data.value(QStringLiteral("account")).toObject(), &info)) {
+            ++m_accountFrameSeq;
             emit accountState(info);
         }
     }

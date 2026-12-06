@@ -26,6 +26,7 @@ SOURCES += \
     tst_teardown.cpp \
     ../app/seathub/teardown_controller.cpp \
     ../app/seathub/control_plane_client.cpp \
+    ../app/seathub/end_outbox.cpp \
     ../app/seathub/token_store.cpp \
     ../app/seathub/error_map.cpp
 
@@ -33,5 +34,6 @@ HEADERS += \
     ../app/seathub/teardown_controller.h \
     ../app/seathub/teardown_guard.h \
     ../app/seathub/control_plane_client.h \
+    ../app/seathub/end_outbox.h \
     ../app/seathub/token_store.h \
     ../app/seathub/error_map.h

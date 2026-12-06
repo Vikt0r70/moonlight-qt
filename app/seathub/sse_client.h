@@ -32,6 +32,16 @@ class QNetworkReply;
 class QTimer;
 class ControlPlaneClient;
 
+/// `Account1.return_hold` (ADR-0187 AD-3): the customer's held PC as the account frame carries it.
+/// Absent/null reads as no hold; the struct never carries a host id.
+struct ReturnHoldInfo
+{
+    QString holdId;
+    QString kind;
+    QString expiresAt;
+    bool paused = false;
+};
+
 /// `AccountStateEvent.account` (`docs/spec/openapi.yaml`): the `account:{user_id}` topic's
 /// snapshot and `GET /api/account-state`'s body. Defensive like `SessionInfo::parse` - a
 /// malformed or absent field reads empty/zero, never a crash (T-06.4-46).
@@ -47,6 +57,8 @@ struct AccountStateInfo
     QString openTopupNoticeId;
     /// `SignupStage`: `email_pending` | `phone_pending` | `complete`.
     QString signupStage;
+    /// The held PC, or an empty `holdId` when the account has none.
+    ReturnHoldInfo returnHold;
 
     static bool parse(const QJsonObject& account, AccountStateInfo* out);
 };
@@ -91,6 +103,12 @@ public:
     void stop();
 
     QString state() const { return m_state; }
+
+    /// ADR-0187 AD-3/B5: a counter incremented for every `account.state` frame this connection
+    /// dispatches. The facade records it before an account GET and drops the answer if it moved, so
+    /// a slower read can never restore a hold a newer frame already cleared. Monotonic for the life
+    /// of the object, across reconnects.
+    quint64 accountFrameSequence() const { return m_accountFrameSeq; }
 
     /// V-COUNTDOWN (ADR-0083 decision 7): whole seconds until this client's own scheduled
     /// reconnect fires, or -1 when no retry is armed (an attempt is in flight, or it is live or
@@ -251,6 +269,7 @@ private:
     /// metadata arrives, stopped by the first dispatched frame. A headered connection that stays
     /// silent is aborted and retried through the ordinary loss path.
     QTimer* m_firstFrameTimer = nullptr;
+    quint64 m_accountFrameSeq = 0;
     /// R7: single-shot, `m_pausedDelayMs` (L5's 10 s - the only duration); see `liveUpdatesLostChanged`.
     QTimer* m_lostTimer = nullptr;
     QTimer* m_reconnectTimer = nullptr;

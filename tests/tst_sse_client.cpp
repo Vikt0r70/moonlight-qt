@@ -447,10 +447,16 @@ private slots:
 
         const AccountStateInfo info = spy.at(0).at(0).value<AccountStateInfo>();
         QCOMPARE(info.balanceMinutes, qint64(294));
-        QCOMPARE(info.liveSessionId, QStringLiteral("11111111-1111-4111-8111-111111111111"));
+        QCOMPARE(info.liveSessionId, QString());
         // The fixture's open_topup_notice is null.
         QCOMPARE(info.openTopupNoticeId, QString());
         QCOMPARE(info.signupStage, QStringLiteral("complete"));
+        QCOMPARE(info.returnHold.holdId,
+                 QStringLiteral("33333333-3333-4333-8333-333333333333"));
+        QCOMPARE(info.returnHold.kind, QStringLiteral("free"));
+        QCOMPARE(info.returnHold.expiresAt, QStringLiteral("2026-09-27T10:03:00Z"));
+        QCOMPARE(info.returnHold.paused, false);
+        QCOMPARE(client.accountFrameSequence(), quint64(1));
 
         // A malformed/empty account object never crashes and reads empty/zero throughout.
         AccountStateInfo malformed;
@@ -459,6 +465,26 @@ private slots:
         QCOMPARE(malformed.liveSessionId, QString());
         QCOMPARE(malformed.openTopupNoticeId, QString());
         QCOMPARE(malformed.signupStage, QString());
+        QVERIFY(malformed.returnHold.holdId.isEmpty());
+    }
+
+    void accountFrameSequenceCountsEveryAccountFrame()
+    {
+        // ADR-0187 AD-3/B5: the facade uses this to discard a GET that started before a newer push.
+        SseClient client;
+        QSignalSpy spy(&client, &SseClient::accountState);
+        const QByteArray frame = QByteArrayLiteral(
+            "event: account.state\n"
+            "data: {\"topic\":\"account:acc-1\",\"at\":\"2026-09-27T00:00:00Z\","
+            "\"account\":{\"wallet\":{\"balance_minutes\":5},\"live_session_id\":\"\","
+            "\"open_topup_notice\":null,\"signup_stage\":\"complete\"}}\n"
+            "\n");
+        client.feed(frame);
+        QCOMPARE(client.accountFrameSequence(), quint64(1));
+        client.feed(frame);
+        QCOMPARE(client.accountFrameSequence(), quint64(2));
+        QCOMPARE(spy.count(), 2);
+        QVERIFY(spy.at(0).at(0).value<AccountStateInfo>().returnHold.holdId.isEmpty());
     }
 
     void accountStateCarriesANegativeBalanceUnclamped()

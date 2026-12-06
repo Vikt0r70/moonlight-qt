@@ -88,8 +88,32 @@ public:
     /// Every entry queued for `accountId`, oldest filename first.
     QList<Entry> entriesForAccount(const QString& accountId) const;
 
+    /// One queued strict Cancel (3.53.0, ADR-0187 AD-1). It deliberately carries no answer: the
+    /// Cancel asks nothing, so there is nothing to remember beyond "this session was cancelled".
+    struct CancelEntry {
+        QString sessionId;
+    };
+
+    /// Write (or overwrite) the strict-Cancel record for `sessionId` under
+    /// `cancel/<account>/<session>.json`. The subdirectory is what keeps an older app from
+    /// mistaking a Cancel for an End: 0.1.43's drain scans the root for `*.json` and never
+    /// recurses. Same `QSaveFile` write as `put()`. Returns false only when the file could not be
+    /// written; the caller still sends, and reports the unconfirmed cancel it now cannot prove.
+    bool putCancel(const QString& sessionId, const QString& accountId);
+
+    /// Remove the strict-Cancel record for `sessionId` under `accountId`.
+    void removeCancel(const QString& sessionId, const QString& accountId);
+
+    /// True when a strict-Cancel record for `sessionId` is on disk for `accountId`.
+    bool hasQueuedCancel(const QString& sessionId, const QString& accountId) const;
+
+    /// Every strict-Cancel record queued for `accountId`, oldest filename first.
+    QList<CancelEntry> cancelEntriesForAccount(const QString& accountId) const;
+
 private:
     QString pathFor(const QString& sessionId) const;
+    QString cancelDirectory(const QString& accountId) const;
+    QString cancelPathFor(const QString& sessionId, const QString& accountId) const;
 
     mutable QMutex m_mutex;
     QString m_directory;

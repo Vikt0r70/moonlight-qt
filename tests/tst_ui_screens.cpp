@@ -187,6 +187,8 @@ QObject* findTextItem(QObject* root, const QString& text)
     return nullptr;
 }
 
+QObject* buttonNamed(QObject* screen, const QString& name);
+
 QObject* findVisibleTextItem(QObject* root, const QString& text)
 {
     for (QObject* item : textItems(root)) {
@@ -385,6 +387,9 @@ class FakeShellClient : public QObject
     Q_PROPERTY(QString creditLeftText READ creditLeftText NOTIFY totalsChanged)
     Q_PROPERTY(QString totalsError READ totalsError NOTIFY totalsChanged)
     Q_PROPERTY(QString totalsErrorReference READ totalsErrorReference NOTIFY totalsChanged)
+    // ADR-0187 AD-2: the held PC. Default false, like the real facade with no hold.
+    Q_PROPERTY(bool hasReturnHold READ hasReturnHold NOTIFY returnHoldChanged)
+    Q_PROPERTY(bool returnHoldPaid READ returnHoldPaid NOTIFY returnHoldChanged)
     Q_PROPERTY(QObject* sessionHistory READ sessionHistory CONSTANT)
     Q_PROPERTY(QObject* creditHistory READ creditHistory CONSTANT)
     Q_PROPERTY(QObject* topupHistory READ topupHistory CONSTANT)
@@ -393,6 +398,14 @@ public:
     // --- the profile: the identity, the totals and the three lists, as the facade reports them ---
     QVariantMap account() const { return m_account; }
     QString accountStatus() const { return m_accountStatus; }
+    bool hasReturnHold() const { return m_hasReturnHold; }
+    bool returnHoldPaid() const { return m_returnHoldPaid; }
+    void setReturnHold(bool has, bool paid)
+    {
+        m_hasReturnHold = has;
+        m_returnHoldPaid = paid;
+        emit returnHoldChanged();
+    }
     QString accountError() const { return m_accountError; }
     QString accountErrorReference() const { return m_accountErrorReference; }
     void setAccount(const QString& username, const QString& email, const QString& phone,
@@ -708,6 +721,7 @@ public:
 signals:
     void accountChanged();
     void totalsChanged();
+    void returnHoldChanged();
     void balanceChanged();
     void animationEffectsChanged();
     void liveUpdatesPausedChanged();
@@ -773,6 +787,8 @@ private:
     QString m_engineEndMessage;
     QVariantMap m_account;
     QString m_accountStatus = QStringLiteral("loading");
+    bool m_hasReturnHold = false;
+    bool m_returnHoldPaid = false;
     QString m_accountError;
     QString m_accountErrorReference;
     QString m_totalsStatus = QStringLiteral("loading");
@@ -928,6 +944,7 @@ private slots:
     void noHomeStateRendersACountAQueuePositionOrANotifyControl();
     void homeWrapsLongSentencesAndNeverBreaksAReference();
     void homeScreenRendersTheSessionEndReason();
+    void homeScreenShowsTheHeldPcAndItsTwoActions();
     void homeShowsTheLivePublicContentAsPlainText();
     void homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure();
     void homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy();
@@ -1550,6 +1567,49 @@ void TstUiScreens::homeScreenRendersTheSessionEndReason()
     client.setEndReasonText(QString());
     QVERIFY2(!findVisibleTextItem(screen.data(), ended),
              "a cleared end reason must not stay on screen");
+}
+
+void TstUiScreens::homeScreenShowsTheHeldPcAndItsTwoActions()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    // Empty: no hold, no card and neither action.
+    QObject* card = screen->findChild<QObject*>(QStringLiteral("returnHoldCard"));
+    QVERIFY(card);
+    QCOMPARE(card->property("visible").toBool(), false);
+    QCOMPARE(buttonNamed(screen.data(), QStringLiteral("resumeHoldButton"))->property("visible").toBool(),
+             false);
+
+    // A free hold: the line and both actions, with no paid line. The account read has finished, so
+    // the controls are enabled (a pending read disables them, per `screens.md`).
+    client.setAccountState(QStringLiteral("ready"));
+    client.setReturnHold(true, false);
+    QCOMPARE(card->property("visible").toBool(), true);
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Your PC is on hold.")));
+    QVERIFY(!findVisibleTextItem(screen.data(), QStringLiteral("Holding this PC uses your minutes.")));
+    QObject* resume = buttonNamed(screen.data(), QStringLiteral("resumeHoldButton"));
+    QObject* end = buttonNamed(screen.data(), QStringLiteral("endHoldButton"));
+    QCOMPARE(resume->property("visible").toBool(), true);
+    QCOMPARE(end->property("visible").toBool(), true);
+    QCOMPARE(resume->property("enabled").toBool(), true);
+
+    // A charged hold adds the paid line.
+    client.setReturnHold(true, true);
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Holding this PC uses your minutes.")));
+
+    // A failed account read keeps the last hold but hides End hold.
+    client.setAccountState(QStringLiteral("error"), QStringLiteral("offline"),
+                           QStringLiteral("SH-9K2XQ1"));
+    QCOMPARE(card->property("visible").toBool(), true);
+    QCOMPARE(end->property("visible").toBool(), false);
 }
 
 void TstUiScreens::homeNoLongerCarriesTheBalanceElement()
@@ -2310,12 +2370,15 @@ void TstUiScreens::everyDeliberateExitAsksTheOneEndQuestion()
     QVERIFY2(closingBlock.contains(QStringLiteral("seatHub.requestEndChoice(window)")),
              "the close must ask the same question");
 
-    // Connecting's Cancel is the fourth deliberate exit; it must ask the same question rather than
-    // cancelling straight away (CUST-22, ADR-0176).
+    // Connecting's Cancel is not the End question any more: before the engine exists it is the
+    // strict cancel (ADR-0187 AD-1), which asks nothing, never holds and never posts `/end`. The
+    // three exits above still ask.
     const QString connecting = readSource(guiDir() + QStringLiteral("/ConnectingScreen.qml"));
     QVERIFY2(!connecting.isEmpty(), "ConnectingScreen.qml must be readable");
-    QVERIFY2(connecting.contains(QStringLiteral("root.client.requestEndChoice(Window.window)")),
-             "Connecting's Cancel must ask the one question, not call interrupt()");
+    QVERIFY2(connecting.contains(QStringLiteral("root.client.cancelConnecting(Window.window)")),
+             "Connecting's Cancel must call cancelConnecting(), not the End question or interrupt()");
+    QVERIFY2(!connecting.contains(QStringLiteral("requestEndChoice")),
+             "Connecting's Cancel must not open the End dialog (ADR-0187 AD-1)");
 
     QVERIFY2(!source.contains(QStringLiteral("endSessionConfirm")),
              "the old in-window QML confirm is replaced by the native question, not kept alongside it");

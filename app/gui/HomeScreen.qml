@@ -76,6 +76,16 @@ Item {
                                             ? String(client.endReasonTextArabic) : ""
     readonly property bool contactSupport: client && client.contactSupportVisible === true
 
+    // ADR-0187 AD-2: the held PC. There is no countdown and no client clock; the next account frame
+    // or the first `hold_expired` is what clears a stale hold.
+    readonly property bool hasReturnHold: client !== undefined && client !== null
+                                          && client.hasReturnHold === true
+    readonly property bool returnHoldPaid: root.hasReturnHold && client.returnHoldPaid === true
+    readonly property string accountPhase: client && client.accountStatus !== undefined
+                                           ? String(client.accountStatus) : ""
+    readonly property bool accountPending: root.accountPhase === "loading"
+    readonly property bool accountFailed: root.accountPhase === "error"
+
     // CUST-26 / CONT-02: the operator's live public content. A slot is shown only while it holds
     // text; an absent slot is no content and an authored-empty one stays empty (the facade never
     // substitutes client wording for either). Support hours are shown only once a read succeeded, so
@@ -435,6 +445,68 @@ Item {
             text: qsTr("Contact support")
 
             onClicked: root.client.openSupport()
+        }
+
+        // ADR-0187 AD-2: the held PC. Nothing is drawn without a hold, there is no countdown, and
+        // the two actions are the same button component as everywhere else. A failed account read
+        // keeps the last known hold and hides End hold (the client may not have the right id any
+        // more); Resume stays the one way back to that PC.
+        Column {
+            id: returnHoldCard
+            objectName: "returnHoldCard"
+            width: parent.width
+            spacing: Metrics.s1
+            visible: root.hasReturnHold
+
+            Text {
+                objectName: "returnHoldLine"
+                width: parent.width
+                text: qsTr("Your PC is on hold.")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+            }
+
+            Text {
+                objectName: "returnHoldPaidLine"
+                width: parent.width
+                visible: root.returnHoldPaid
+                text: qsTr("Holding this PC uses your minutes.")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundMutedDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+            }
+
+            Text {
+                objectName: "returnHoldErrorLine"
+                width: parent.width
+                visible: root.accountFailed
+                text: qsTr("We couldn't reach RentaPC. Try again in a moment.")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundMutedDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+            }
+
+            SeatHubButton {
+                objectName: "resumeHoldButton"
+                width: parent.width
+                text: qsTr("Resume")
+                enabled: !root.accountPending
+                onClicked: root.client.resumeHold()
+            }
+
+            SeatHubButton {
+                objectName: "endHoldButton"
+                width: parent.width
+                variant: "ghost"
+                visible: !root.accountFailed
+                text: qsTr("End hold")
+                enabled: !root.accountPending
+                onClicked: root.client.endHold()
+            }
         }
 
         // The state line: named loading, the no-rig sentence, or the offline sentence.

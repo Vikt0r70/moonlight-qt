@@ -9,6 +9,7 @@
 #include <QNetworkInformation>
 #include <QRandomGenerator>
 #include <QSettings>
+#include <QUuid>
 #include <QStringList>
 #include <QThread>
 #include <QWindow>
@@ -1637,6 +1638,48 @@ void SeatHubClient::scheduleEndOutboxRetry()
     m_endOutboxBackoffMs = qMin(m_endOutboxBackoffMs * 2, kEndOutboxMaxBackoffMs);
 }
 
+void SeatHubClient::drainCancelOutbox()
+{
+    // ADR-0187 AD-1: strict-cancel records are replayed on the same triggers as End records but
+    // have their own one-at-a-time guard and counters - an End in flight must not stop a cancel,
+    // and a cancel answer must never clear the End outbox's state.
+    if (m_cancelOutboxInFlight || m_accountId.isEmpty()) {
+        return;
+    }
+    const QString accountId = m_accountId;
+    const quint64 epoch = m_authEpoch;
+    const QList<EndOutbox::CancelEntry> entries = m_endOutbox.cancelEntriesForAccount(accountId);
+    if (entries.isEmpty()) {
+        return;
+    }
+    m_cancelOutboxInFlight = true;
+    auto remaining = std::make_shared<int>(entries.size());
+    for (const EndOutbox::CancelEntry& entry : entries) {
+        m_controlPlane->cancelSession(
+            entry.sessionId,
+            [this, accountId, epoch, sessionId = entry.sessionId, remaining](
+                ControlPlaneClient::CancelOutcome outcome) {
+                onClientThread(this, [this, accountId, epoch, sessionId, outcome, remaining]() {
+                    if (m_accountId == accountId && m_authEpoch == epoch) {
+                        if (outcome == ControlPlaneClient::CancelOutcome::Unconfirmed) {
+                            // The server may still own it: keep the record and try again later
+                            // through the same paced retry the End outbox uses.
+                            scheduleEndOutboxRetry();
+                        } else {
+                            // Confirmed a cancel, or the session is ACTIVE and the ordinary End
+                            // question owns it: either way the strict record is spent and no
+                            // `/end` is ever sent from here.
+                            m_endOutbox.removeCancel(sessionId, accountId);
+                        }
+                    }
+                    if (--(*remaining) <= 0) {
+                        m_cancelOutboxInFlight = false;
+                    }
+                });
+            });
+    }
+}
+
 void SeatHubClient::drainEndOutbox()
 {
     // ADR-0105: every End-outbox trigger (launch, sign-in, before the next Play, the paced retry
@@ -1645,6 +1688,7 @@ void SeatHubClient::drainEndOutbox()
     // retry timer, before the next Play); its own guards keep a second drain from doubling a send.
     deliverEvidence();
     drainQualityOutbox();
+    drainCancelOutbox();
     // One drain at a time: launch, sign-in, network-back, before-Play and the retry timer can all
     // ask at once, and a second concurrent drain would post every record twice.
     if (m_endOutboxInFlight) {
@@ -2733,8 +2777,221 @@ bool SeatHubClient::requestEndChoice(QWindow* owner)
     });
 }
 
-QString SeatHubClient::signInFailureText(const ControlPlaneResult& result, QString* reference)
+void SeatHubClient::cancelConnecting(QWindow* owner)
 {
+    // ADR-0187 AD-1: Connecting's Cancel is not the End question. Before the engine exists it is a
+    // strict cancel: journal the record, post `/cancel` once, and return Home with no question.
+    // It never posts `/end`, never creates or releases a hold and never charges. After the engine
+    // handoff the route is unchanged, so the ordinary End question decides.
+    if (!inControlPlaneSession()) {
+        interrupt();
+        return;
+    }
+    if (m_session && m_session->active()) {
+        requestEndChoice(owner);
+        return;
+    }
+    const QString sessionId = m_sessionId;
+    if (sessionId.isEmpty()) {
+        interrupt();
+        return;
+    }
+    const QString accountId = m_accountId;
+    if (m_cancelUnconfirmed) {
+        m_cancelUnconfirmed = false;
+        emit cancelUnconfirmedChanged();
+    }
+    // Written before the POST, like the End record (V-OUTBOX): a crash between the tap and the
+    // answer leaves a record the next launch replays through `/cancel`.
+    m_endOutbox.putCancel(sessionId, accountId);
+    m_controlPlane->cancelSession(
+        sessionId, [this, sessionId, accountId, owner](ControlPlaneClient::CancelOutcome outcome) {
+            onClientThread(this, [this, sessionId, accountId, owner, outcome]() {
+                if (m_sessionId != sessionId) {
+                    // A different Play owns the facade now; the journal entry is the next launch's
+                    // (or the next drain's) to answer, never this stale callback's.
+                    return;
+                }
+                if (outcome == ControlPlaneClient::CancelOutcome::CancelLostToActive) {
+                    // The session became ACTIVE first: only the customer's answer on the one End
+                    // dialog may post `/end`. The strict record is dropped; no hold is touched.
+                    m_endOutbox.removeCancel(sessionId, accountId);
+                    requestEndChoice(owner);
+                    return;
+                }
+                if (outcome == ControlPlaneClient::CancelOutcome::Unconfirmed) {
+                    // The server may still own the session: show the copy.md line and keep the
+                    // record for the next launch. Nothing is claimed about the hold.
+                    m_cancelUnconfirmed = true;
+                    emit cancelUnconfirmedChanged();
+                    return;
+                }
+                m_endOutbox.removeCancel(sessionId, accountId);
+                // Confirmed: the pending Play is over. This mirrors `interrupt()`'s pre-engine
+                // branch exactly, minus the End - a cancel sends nothing more.
+                cancelPairingBeforeJournalClose(m_pairing);
+                finishPlay(QStringLiteral("cancelled"), QStringLiteral("cancelled"),
+                           m_lastFailedStep);
+                m_liveness->stop();
+                m_sessionChannel->close();
+                resetConnecting();
+                setHomeStatus(QString::fromLatin1(kHomeReady));
+                setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
+                                        : QString::fromLatin1(kStateHome));
+                afterCancelConfirmed();
+            });
+        });
+}
+
+void SeatHubClient::applyReturnHold(const ReturnHoldInfo& hold)
+{
+    const QString id = hold.holdId;
+    const bool changed = id != m_returnHoldId || hold.kind != m_returnHoldKind
+                         || hold.expiresAt != m_returnHoldExpiresAt
+                         || hold.paused != m_returnHoldPaused;
+    m_returnHoldId = id;
+    m_returnHoldKind = hold.kind;
+    m_returnHoldExpiresAt = hold.expiresAt;
+    m_returnHoldPaused = hold.paused;
+    if (changed) {
+        emit returnHoldChanged();
+    }
+}
+
+QString SeatHubClient::resumeIdempotencyKey(const QString& holdId)
+{
+    if (m_resumeClientUuid.isEmpty()) {
+        QSettings settings;
+        m_resumeClientUuid = settings.value(QStringLiteral("resumeClientUuid")).toString();
+        if (m_resumeClientUuid.isEmpty()) {
+            m_resumeClientUuid =
+                QUuid::createUuid().toString(QUuid::WithoutBraces);
+            settings.setValue(QStringLiteral("resumeClientUuid"), m_resumeClientUuid);
+            settings.sync();
+        }
+    }
+    return QStringLiteral("hold-resume:%1:%2").arg(holdId, m_resumeClientUuid);
+}
+
+void SeatHubClient::resumeHold()
+{
+    if (!m_signedIn || m_returnHoldId.isEmpty()) {
+        return;
+    }
+    const QString holdId = m_returnHoldId;
+    const QString key = resumeIdempotencyKey(holdId);
+    setHomeStatus(QString::fromLatin1(kHomeChecking));
+    m_controlPlane->resumeHold(
+        holdId, key, [this, holdId](ControlPlaneClient::ResumeOutcome outcome,
+                                    const QString& sessionId, const QString& error,
+                                    const QString& reference) {
+            onClientThread(this, [this, holdId, outcome, sessionId, error, reference]() {
+                if (outcome == ControlPlaneClient::ResumeOutcome::Resumed && !sessionId.isEmpty()) {
+                    // The held PC is ours again: the ordinary Connecting flow, nothing else.
+                    setHomeStatus(QString::fromLatin1(kHomeReady));
+                    beginSession(sessionId);
+                    return;
+                }
+                if (outcome == ControlPlaneClient::ResumeOutcome::HoldExpired
+                    || outcome == ControlPlaneClient::ResumeOutcome::InvalidKey) {
+                    // The hold is over (or this key can never work again): drop it locally and
+                    // re-read, never fall back to Play and never End the session.
+                    applyReturnHold(ReturnHoldInfo());
+                    fetchAccountStateFallback();
+                }
+                if (outcome == ControlPlaneClient::ResumeOutcome::UserHasSession
+                    || outcome == ControlPlaneClient::ResumeOutcome::PreviousEnding
+                    || outcome == ControlPlaneClient::ResumeOutcome::HoldBusy
+                    || outcome == ControlPlaneClient::ResumeOutcome::RefusedBalance
+                    || outcome == ControlPlaneClient::ResumeOutcome::HoldExpired
+                    || outcome == ControlPlaneClient::ResumeOutcome::InvalidKey) {
+                    // The server's own sentence, exactly as `POST /api/sessions` refusals show:
+                    // Home, the sentence, the reference, and a way to top up when it is the floor.
+                    SeatHubFailure failure = SeatHubFailure::local(error);
+                    failure.reference = reference;
+                    m_failure = failure.toVariantMap();
+                    emit failureChanged();
+                    setHomeStatus(QString::fromLatin1(kHomeRefused));
+                    return;
+                }
+                // A transport failure or an answer outside the frozen set: the error view, still
+                // never a Play and never an End.
+                raiseFailure(SeatHubFailure::local(
+                    QStringLiteral("We couldn't resume this PC. Try again in a moment.")));
+            });
+        });
+}
+
+void SeatHubClient::endHold()
+{
+    if (!m_signedIn || m_returnHoldId.isEmpty()) {
+        return;
+    }
+    const QString holdId = m_returnHoldId;
+    m_controlPlane->endHold(holdId, [this, holdId](ControlPlaneClient::EndHoldOutcome outcome) {
+        onClientThread(this, [this, holdId, outcome]() {
+            if (outcome == ControlPlaneClient::EndHoldOutcome::Ended
+                || outcome == ControlPlaneClient::EndHoldOutcome::NotFound) {
+                // 204 ends it; 404 means it already is. Either way Home has no hold left, and a
+                // fresh read is the source of truth.
+                if (m_returnHoldId == holdId) {
+                    applyReturnHold(ReturnHoldInfo());
+                }
+                fetchAccountStateFallback();
+                return;
+            }
+            if (outcome == ControlPlaneClient::EndHoldOutcome::Busy) {
+                // The owner is streaming on that PC right now: keep the hold and say the frozen
+                // copy sentence, never retry into the session End.
+                m_failure = SeatHubFailure::local(
+                                QStringLiteral("Your PC is not ready yet. Try again or end the hold."))
+                                .toVariantMap();
+                emit failureChanged();
+                setHomeStatus(QString::fromLatin1(kHomeRefused));
+                return;
+            }
+            raiseFailure(SeatHubFailure::local(
+                QStringLiteral("We couldn't end this hold. Try again in a moment.")));
+        });
+    });
+}
+
+void SeatHubClient::keepHoldAndCancel(QWindow* owner)
+{
+    // Keep hold: the strict Cancel and nothing else. The hold stays exactly as it was.
+    m_endHoldAfterCancel.clear();
+    cancelConnecting(owner);
+}
+
+void SeatHubClient::endHoldAndCancel(QWindow* owner)
+{
+    // End hold: strict Cancel first. The hold end is sent only from `afterCancelConfirmed()`, so a
+    // cancel that cannot be confirmed never releases the hold.
+    m_endHoldAfterCancel = m_returnHoldId;
+    cancelConnecting(owner);
+}
+
+void SeatHubClient::afterCancelConfirmed()
+{
+    const QString holdId = m_endHoldAfterCancel;
+    m_endHoldAfterCancel.clear();
+    if (holdId.isEmpty()) {
+        return;
+    }
+    m_controlPlane->endHold(holdId, [this, holdId](ControlPlaneClient::EndHoldOutcome outcome) {
+        onClientThread(this, [this, holdId, outcome]() {
+            if (outcome == ControlPlaneClient::EndHoldOutcome::Ended
+                || outcome == ControlPlaneClient::EndHoldOutcome::NotFound) {
+                if (m_returnHoldId == holdId) {
+                    applyReturnHold(ReturnHoldInfo());
+                }
+                fetchAccountStateFallback();
+            }
+        });
+    });
+}
+
+QString SeatHubClient::signInFailureText(const ControlPlaneResult& result, QString* reference){
     // No HTTP status at all means the request never reached the control plane (`statusCode` is 0 on
     // that path). The deck has one sentence for that and it is the only one this screen adds.
     if (result.statusCode == 0) {
@@ -3486,6 +3743,9 @@ void SeatHubClient::applyLiveBalance(qint64 minutes)
 
 void SeatHubClient::resetBalance()
 {
+    if (!m_returnHoldId.isEmpty()) {
+        applyReturnHold(ReturnHoldInfo());
+    }
     if (!m_balanceKnown && m_balanceText.isEmpty() && !m_balanceStale) {
         return;
     }
@@ -4383,6 +4643,7 @@ void SeatHubClient::handleAccountState(const AccountStateInfo& account)
     // signed in as someone else, since the channel this frame arrived on was opened) is not shown.
     if (m_signedIn) {
         setBalance(account.balanceMinutes);
+        applyReturnHold(account.returnHold);
     }
 
     // The profile's Top-ups tab and its two totals only reload when the open notice actually
@@ -4437,11 +4698,17 @@ void SeatHubClient::fetchAccountStateFallback()
     }
 
     const quint64 epoch = m_authEpoch;
-    m_controlPlane->fetchAccountState(true, [this, epoch](const ControlPlaneResult& result) {
-        onClientThread(this, [this, epoch, result]() {
+    const quint64 frameSeq = m_sse ? m_sse->accountFrameSequence() : 0;
+    m_controlPlane->fetchAccountState(true, [this, epoch, frameSeq](const ControlPlaneResult& result) {
+        onClientThread(this, [this, epoch, frameSeq, result]() {
             // Signed out, or signed in as someone else, since this read was issued: not this
             // read's to show.
             if (epoch != m_authEpoch || !m_signedIn) {
+                return;
+            }
+            // ADR-0187 AD-3/B5: a frame arrived while this read was in flight, so the read is older
+            // than what Home already shows. Dropping it is what stops an ended hold coming back.
+            if (m_sse && m_sse->accountFrameSequence() != frameSeq) {
                 return;
             }
 
@@ -4461,6 +4728,7 @@ void SeatHubClient::fetchAccountStateFallback()
                 && AccountStateInfo::parse(result.body.value(QStringLiteral("account")).toObject(),
                                            &account)) {
                 setBalance(account.balanceMinutes);
+                applyReturnHold(account.returnHold);
             }
         });
     });

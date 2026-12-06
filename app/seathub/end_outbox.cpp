@@ -166,6 +166,106 @@ QString EndOutbox::pathFor(const QString& sessionId) const
     return QDir(m_directory).filePath(sanitiseForFile(sessionId) + QStringLiteral(".json"));
 }
 
+QString EndOutbox::cancelDirectory(const QString& accountId) const
+{
+    // ADR-0187 AD-1: the subdirectory is the compatibility boundary. 0.1.43's drain lists the
+    // root for `*.json` non-recursively, so it can never read - or mistake - a strict Cancel.
+    return QDir(m_directory)
+        .filePath(QStringLiteral("cancel/") + sanitiseForFile(accountId));
+}
+
+QString EndOutbox::cancelPathFor(const QString& sessionId, const QString& accountId) const
+{
+    return QDir(cancelDirectory(accountId))
+        .filePath(sanitiseForFile(sessionId) + QStringLiteral(".json"));
+}
+
+bool EndOutbox::putCancel(const QString& sessionId, const QString& accountId)
+{
+    if (sessionId.isEmpty() || accountId.isEmpty()) {
+        return false;
+    }
+
+    bool written = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        QDir().mkpath(cancelDirectory(accountId));
+
+        QJsonObject object;
+        object.insert(QStringLiteral("account_id"), accountId);
+        object.insert(QStringLiteral("session_id"), sessionId);
+
+        QSaveFile file(cancelPathFor(sessionId, accountId));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+            written = file.commit();
+        }
+    }
+    noteEvent(written ? QStringLiteral("put") : QStringLiteral("dropped"), sessionId,
+              QStringLiteral("none"), 1);
+    return written;
+}
+
+void EndOutbox::removeCancel(const QString& sessionId, const QString& accountId)
+{
+    if (sessionId.isEmpty() || accountId.isEmpty()) {
+        return;
+    }
+    QMutexLocker locker(&m_mutex);
+    QFile::remove(cancelPathFor(sessionId, accountId));
+}
+
+bool EndOutbox::hasQueuedCancel(const QString& sessionId, const QString& accountId) const
+{
+    if (sessionId.isEmpty() || accountId.isEmpty()) {
+        return false;
+    }
+    QMutexLocker locker(&m_mutex);
+    return QFile::exists(cancelPathFor(sessionId, accountId));
+}
+
+QList<EndOutbox::CancelEntry> EndOutbox::cancelEntriesForAccount(const QString& accountId) const
+{
+    QList<CancelEntry> entries;
+    if (accountId.isEmpty()) {
+        return entries;
+    }
+
+    int unreadable = 0;
+    QMutexLocker locker(&m_mutex);
+    QDir dir(cancelDirectory(accountId));
+    const QStringList names =
+        dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+    for (const QString& name : names) {
+        QFile file(dir.filePath(name));
+        if (!file.open(QIODevice::ReadOnly)) {
+            ++unreadable;
+            continue;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+        if (!doc.isObject()) {
+            ++unreadable;
+            continue;
+        }
+        const QJsonObject object = doc.object();
+        if (object.value(QStringLiteral("account_id")).toString() != accountId) {
+            continue;
+        }
+        const QString sessionId = object.value(QStringLiteral("session_id")).toString();
+        if (sessionId.isEmpty()) {
+            continue;
+        }
+        CancelEntry entry;
+        entry.sessionId = sessionId;
+        entries.append(entry);
+    }
+    locker.unlock();
+    if (unreadable > 0) {
+        noteEvent(QStringLiteral("unreadable"), QString(), QStringLiteral("none"), unreadable);
+    }
+    return entries;
+}
+
 bool EndOutbox::put(const QString& sessionId, const QString& accountId, bool failed,
                     const EndReport& report)
 {

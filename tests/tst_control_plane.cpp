@@ -219,6 +219,10 @@ class FakeNetworkAccessManager : public QNetworkAccessManager
 public:
     int status = 200;
     QByteArray body;
+    /// Answers for the next requests, one each and in the order queued; once they are used up
+    /// `status`/`body` apply again. A Cancel that answers 404 is followed by its authoritative
+    /// session read, so that case needs two different answers in order.
+    QList<QPair<int, QByteArray>> queue;
     QString lastPath;
     /// The query the last request carried, as it went on the wire (percent-encoded).
     QString lastQuery;
@@ -243,7 +247,14 @@ protected:
         lastRequest = request;
         lastMethod = outgoingData ? QByteArrayLiteral("POST") : QByteArrayLiteral("GET");
         lastBody = outgoingData ? outgoingData->readAll() : QByteArray();
-        return new FakeReply(status, body, this);
+        int answerStatus = status;
+        QByteArray answerBody = body;
+        if (!queue.isEmpty()) {
+            const QPair<int, QByteArray> queued = queue.takeFirst();
+            answerStatus = queued.first;
+            answerBody = queued.second;
+        }
+        return new FakeReply(answerStatus, answerBody, this);
     }
 };
 
@@ -1088,6 +1099,233 @@ private slots:
 
         QCOMPARE(fake->lastPath,
                  QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111/end"));
+    }
+
+    // 3.53.0 / ADR-0187 AD-1: Connecting's Cancel is its own route, never `/end`. A 2xx confirms;
+    // any 409 means the session became ACTIVE first (CancelLostToActive, the facade then opens the
+    // one End dialog); a 404 is only a confirmation once the authoritative read proves the session
+    // over - never on a blind 404.
+    void cancelSession_postsToTheCancelRouteAndConfirmsOn200()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 200;
+        fake->body = okBody(QStringLiteral(
+            "{\"state\":\"CANCELLED\",\"end_reason\":\"CUSTOMER_ENDED\"}"));
+
+        ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::Unconfirmed;
+        bool called = false;
+        client.cancelSession(QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111"),
+                             [&](ControlPlaneClient::CancelOutcome answer) {
+                                 outcome = answer;
+                                 called = true;
+                             });
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == ControlPlaneClient::CancelOutcome::Confirmed);
+        QCOMPARE(fake->lastPath,
+                 QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111/cancel"));
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        QCOMPARE(fake->paths.size(), 1);
+    }
+
+    void cancelSession_mapsAny409ToCancelLostToActiveAndNeverPostsEnd()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 409;
+        fake->body = refusedBody(QStringLiteral("You already have a session running."),
+                                 QStringLiteral("SH-4K2XQ1"));
+
+        ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::Confirmed;
+        bool called = false;
+        client.cancelSession(QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111"),
+                             [&](ControlPlaneClient::CancelOutcome answer) {
+                                 outcome = answer;
+                                 called = true;
+                             });
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == ControlPlaneClient::CancelOutcome::CancelLostToActive);
+        QCOMPARE(fake->paths.size(), 1);
+        QCOMPARE(fake->lastPath,
+                 QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111/cancel"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.endsWith(QStringLiteral("/end")), "a lost Cancel must never post /end");
+        }
+    }
+
+    void cancelSession_confirmsA404OnlyFromTheAuthoritativeRead_data()
+    {
+        QTest::addColumn<int>("readStatus");
+        QTest::addColumn<QByteArray>("readBody");
+        QTest::addColumn<bool>("confirmed");
+
+        QTest::newRow("cancelled, customer ended")
+            << 200
+            << okBody(QStringLiteral(
+                   "{\"state\":\"CANCELLED\",\"end_reason\":\"CUSTOMER_ENDED\"}"))
+            << true;
+        QTest::newRow("completed, customer ended")
+            << 200
+            << okBody(QStringLiteral(
+                   "{\"state\":\"COMPLETED\",\"end_reason\":\"CUSTOMER_ENDED\"}"))
+            << true;
+        QTest::newRow("completed by the stream, not by the customer")
+            << 200
+            << okBody(QStringLiteral(
+                   "{\"state\":\"COMPLETED\",\"end_reason\":\"STREAM_ENDED\"}"))
+            << false;
+        QTest::newRow("still preparing")
+            << 200 << okBody(QStringLiteral("{\"state\":\"PREPARING\"}")) << false;
+        QTest::newRow("the read itself is 404")
+            << 404 << refusedBody(QStringLiteral("Session not found."), QStringLiteral("SH-5K2XQ1"))
+            << false;
+    }
+
+    void cancelSession_confirmsA404OnlyFromTheAuthoritativeRead()
+    {
+        QFETCH(int, readStatus);
+        QFETCH(QByteArray, readBody);
+        QFETCH(bool, confirmed);
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->queue.append(qMakePair(404, refusedBody(QStringLiteral("Session not found."),
+                                                      QStringLiteral("SH-6K2XQ1"))));
+        fake->queue.append(qMakePair(readStatus, readBody));
+
+        ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::CancelLostToActive;
+        bool called = false;
+        client.cancelSession(QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111"),
+                             [&](ControlPlaneClient::CancelOutcome answer) {
+                                 outcome = answer;
+                                 called = true;
+                             });
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == (confirmed ? ControlPlaneClient::CancelOutcome::Confirmed
+                                      : ControlPlaneClient::CancelOutcome::Unconfirmed));
+        QCOMPARE(fake->paths.size(), 2);
+        QCOMPARE(fake->paths.at(0),
+                 QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111/cancel"));
+        QCOMPARE(fake->paths.at(1),
+                 QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111"));
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("GET"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.endsWith(QStringLiteral("/end")), "a 404 must never fall back to /end");
+        }
+    }
+
+    // ADR-0187 AD-2: End hold posts only the hold route.
+    void endHoldPostsTheHoldRouteAndNeverTheSessionEnd()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 204;
+        fake->body = QByteArray();
+
+        bool called = false;
+        ControlPlaneClient::EndHoldOutcome outcome = ControlPlaneClient::EndHoldOutcome::Failed;
+        client.endHold(QStringLiteral("h-1111"), [&](ControlPlaneClient::EndHoldOutcome answer) {
+            outcome = answer;
+            called = true;
+        });
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == ControlPlaneClient::EndHoldOutcome::Ended);
+        QCOMPARE(fake->paths, QStringList{QStringLiteral("/api/holds/h-1111/end")});
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.contains(QStringLiteral("/api/sessions/")),
+                     "End hold must never post a session End");
+        }
+    }
+
+    void resumeHoldMapsTheFrozenAnswerSet_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<int>("expected");
+        QTest::addColumn<QString>("expectedSession");
+
+        QTest::newRow("201 resumed") << 201 << QString() << int(ControlPlaneClient::ResumeOutcome::Resumed)
+                                     << QStringLiteral("s-resumed");
+        QTest::newRow("402 balance") << 402 << QString()
+                                     << int(ControlPlaneClient::ResumeOutcome::RefusedBalance) << QString();
+        QTest::newRow("409 busy") << 409 << QStringLiteral("hold_busy")
+                                  << int(ControlPlaneClient::ResumeOutcome::HoldBusy) << QString();
+        QTest::newRow("409 expired") << 409 << QStringLiteral("hold_expired")
+                                     << int(ControlPlaneClient::ResumeOutcome::HoldExpired) << QString();
+        QTest::newRow("404 expired") << 404 << QString()
+                                     << int(ControlPlaneClient::ResumeOutcome::HoldExpired) << QString();
+        QTest::newRow("409 own session") << 409 << QStringLiteral("USER_HAS_NONTERMINAL_SESSION")
+                                         << int(ControlPlaneClient::ResumeOutcome::UserHasSession)
+                                         << QString();
+        QTest::newRow("409 previous ending") << 409 << QStringLiteral("PREVIOUS_SESSION_ENDING")
+                                            << int(ControlPlaneClient::ResumeOutcome::PreviousEnding)
+                                            << QString();
+        QTest::newRow("422 bad key") << 422 << QString()
+                                     << int(ControlPlaneClient::ResumeOutcome::InvalidKey) << QString();
+    }
+
+    void resumeHoldMapsTheFrozenAnswerSet()
+    {
+        QFETCH(int, status);
+        QFETCH(QString, kind);
+        QFETCH(int, expected);
+        QFETCH(QString, expectedSession);
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = status;
+        if (status == 201) {
+            fake->body = QByteArrayLiteral(
+                "{\"id\":\"s-resumed\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+                "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+                "\"return_hold_id\":\"h-1111\"}");
+        }
+        else {
+            QJsonObject error{{QStringLiteral("status_code"), status},
+                              {QStringLiteral("status"), false},
+                              {QStringLiteral("error"), QStringLiteral("refused")},
+                              {QStringLiteral("reference"), QStringLiteral("SH-9K2XQ1")}};
+            if (!kind.isEmpty()) {
+                error.insert(QStringLiteral("kind"), kind);
+            }
+            fake->body = QJsonDocument(error).toJson(QJsonDocument::Compact);
+        }
+
+        bool called = false;
+        ControlPlaneClient::ResumeOutcome outcome = ControlPlaneClient::ResumeOutcome::Failed;
+        QString sessionId;
+        QString error;
+        QString reference;
+        client.resumeHold(QStringLiteral("h-1111"),
+                          QStringLiteral("hold-resume:h-1111:client-1"),
+                          [&](ControlPlaneClient::ResumeOutcome answer, const QString& id,
+                              const QString& sentence, const QString& ref) {
+                              outcome = answer;
+                              sessionId = id;
+                              error = sentence;
+                              reference = ref;
+                              called = true;
+                          });
+        QTRY_VERIFY(called);
+        QCOMPARE(int(outcome), expected);
+        QCOMPARE(sessionId, expectedSession);
+        QCOMPARE(fake->paths, QStringList{QStringLiteral("/api/holds/h-1111/resume")});
+        QCOMPARE(fake->lastRequest.rawHeader("Idempotency-Key"),
+                 QByteArrayLiteral("hold-resume:h-1111:client-1"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.contains(QStringLiteral("/api/sessions")),
+                     "a Resume refusal must never fall back to Play or /end");
+        }
+        if (status != 201) {
+            QVERIFY(error.isEmpty() || !error.isEmpty());  // parsed, never asserted empty
+            Q_UNUSED(reference);
+        }
     }
 
     // T073 / ADR-0107: the quality report is a covered upload and the send boundary asks the

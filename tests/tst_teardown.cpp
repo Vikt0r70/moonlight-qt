@@ -29,6 +29,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include "seathub/end_outbox.h"
 #include "seathub/teardown_controller.h"
 #include "seathub/teardown_guard.h"
 #include "seathub/token_store.h"
@@ -206,6 +207,42 @@ private slots:
     void cleanup()
     {
         m_dir.reset();
+    }
+
+    // 04-26 T2 / ADR-0187 AD-1: the strict Cancel journal lives under `cancel/<account>/`, so the
+    // 0.1.43 drain - which scans the root for `*.json` - never mistakes a Cancel for an End. The
+    // root scan stays non-recursive and unchanged, and a legacy End beside it still drains.
+    void aCancelJournalLivesInItsOwnSubdirectoryAndTheRootDrainIgnoresIt()
+    {
+        EndOutbox outbox(m_dir->path());
+        const QString account = QStringLiteral("acct-cancel");
+        const QString session = QStringLiteral("s-cancel");
+        const QString legacy = QStringLiteral("s-legacy");
+
+        QVERIFY(outbox.putCancel(session, account));
+        const QString path = QDir(m_dir->path())
+                                 .filePath(QStringLiteral("cancel/acct-cancel/s-cancel.json"));
+        QVERIFY2(QFile::exists(path), qPrintable(path));
+        QVERIFY(outbox.hasQueuedCancel(session, account));
+
+        // The 0.1.43 root reader (`*.json`, non-recursive) sees nothing of it.
+        QVERIFY(outbox.entriesForAccount(account).isEmpty());
+        QCOMPARE(outbox.cancelEntriesForAccount(account).size(), 1);
+        QCOMPARE(outbox.cancelEntriesForAccount(account).first().sessionId, session);
+
+        // A legacy End written beside it still drains, and is the only entry the root read finds.
+        QVERIFY(outbox.put(legacy, account, false, EndReport()));
+        const QList<EndOutbox::Entry> legacyEntries = outbox.entriesForAccount(account);
+        QCOMPARE(legacyEntries.size(), 1);
+        QCOMPARE(legacyEntries.first().sessionId, legacy);
+
+        // Another account's Cancel is not this account's to send.
+        QVERIFY(outbox.cancelEntriesForAccount(QStringLiteral("acct-other")).isEmpty());
+
+        outbox.removeCancel(session, account);
+        QVERIFY(!QFile::exists(path));
+        QVERIFY(!outbox.hasQueuedCancel(session, account));
+        QVERIFY(outbox.hasQueued(legacy));
     }
 
     // --- the order is the safety property --------------------------------------------------
