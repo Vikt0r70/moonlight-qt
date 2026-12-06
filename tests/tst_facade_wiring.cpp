@@ -8600,6 +8600,50 @@ private slots:
                  "a per-press key is never written to QSettings (CR-01)");
     }
 
+    void aResumeServerErrorReusesThatPressesKey()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->queueResume(500, QByteArrayLiteral("{\"status_code\":500}"));
+        m_fake->queueResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-after-500\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.failure().isEmpty(), 10000);
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 2, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+
+        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
+
+        m_fake->queueResume(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
+            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 3, 10000);
+
+        const QList<QByteArray> keys = m_fake->resumeKeys();
+        QCOMPARE(keys.size(), 3);
+        QCOMPARE(keys.at(0), keys.at(1));
+        QVERIFY2(keys.at(2) != keys.at(0), "a refusal proves the server answered; the next press is new");
+    }
+
     void resumeRefusalsMapByFailure()
     {
         SeatHubClient client;

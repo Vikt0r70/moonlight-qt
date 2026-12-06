@@ -2892,9 +2892,12 @@ void SeatHubClient::resumeHold()
                                     const QString& reference, int statusCode) {
             onClientThread(this, [this, holdId, outcome, sessionId, error, reference,
                                   statusCode]() {
-                // Only a transport retry of this same press keeps its key. Any HTTP answer is
-                // final for the press, so the next tap is a fresh request (CR-01).
-                if (!(outcome == ControlPlaneClient::ResumeOutcome::Failed && statusCode == 0)) {
+                // A transport failure or a 5xx does not prove the server missed this press: the
+                // Resume may have committed before the answer was lost. Keep this press's key so the
+                // retry replays the same request. Any other HTTP answer is final, so the next tap is
+                // a fresh request (CR-01, WR-03).
+                if (!(outcome == ControlPlaneClient::ResumeOutcome::Failed
+                      && (statusCode == 0 || statusCode >= 500))) {
                     m_resumeAttemptKey.clear();
                     m_resumeAttemptHoldId.clear();
                 }
