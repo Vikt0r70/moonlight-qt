@@ -184,6 +184,8 @@ class SeatHubClient : public QObject
     /// previous session…`) - and "ready" for the populated state `screens.md` §23 draws. QML turns
     /// each into a sentence; none of them is a failure, so none of them raises the error screen.
     Q_PROPERTY(QString homeStatus READ homeStatus NOTIFY homeStatusChanged)
+    /// ADR-0187 AD-1: the strict Cancel could not be confirmed; Connecting shows the copy.md line.
+    Q_PROPERTY(bool cancelUnconfirmed READ cancelUnconfirmed NOTIFY cancelUnconfirmedChanged)
 
     /// D-05/C4: true while `retry()`'s own end-then-fresh-Play sequence is running - the session
     /// attached here never streamed, so it is being ended first and this is waiting for that
@@ -467,9 +469,9 @@ public:
     bool returnHoldPaid() const { return m_returnHoldKind == QLatin1String("charged"); }
 
     /// ADR-0187 AD-2: Resume the held PC. Starts the normal Connecting flow only when the server
-    /// answers 201; a refusal shows its own sentence and never calls Play or End. The key is
-    /// `hold-resume:{hold}:{client-uuid}`, with the UUID kept in per-install settings so a retry
-    /// replays the same request.
+    /// answers 201; a refusal shows its own sentence and never calls Play or End. Every press sends
+    /// a new `hold-resume:{hold}:{client-uuid}` key; only a transport retry of that same press
+    /// reuses it (CR-01).
     Q_INVOKABLE void resumeHold();
     /// End the held PC from Home. Only `POST /api/holds/{id}/end`; never a session `/end`.
     Q_INVOKABLE void endHold();
@@ -827,7 +829,7 @@ private:
     /// ADR-0187: apply one account frame's hold (from SSE or the fallback GET) and emit only on a
     /// change. Empty `holdId` clears the hold, which is how an ended or expired hold leaves Home.
     void applyReturnHold(const ReturnHoldInfo& hold);
-    /// `hold-resume:{hold}:{client}`, with a UUID created once per install.
+    /// `hold-resume:{hold}:{client}` for one Resume press. In memory only (CR-01).
     QString resumeIdempotencyKey(const QString& holdId);
     /// The Resume refusal sentence and state. Never touches the Play path.
     void resumeRefused(const QString& sentence);
@@ -1459,8 +1461,10 @@ private:
     bool m_returnHoldPaused = false;
     /// Set by endHoldAndCancel: the hold to end once the strict Cancel is confirmed.
     QString m_endHoldAfterCancel;
-    /// The key suffix for this install, loaded lazily from QSettings.
-    QString m_resumeClientUuid;
+    /// The key for the one in-flight Resume press, kept only for a transport retry (CR-01).
+    QString m_resumeAttemptKey;
+    /// The hold `m_resumeAttemptKey` belongs to; a different hold always starts a new key.
+    QString m_resumeAttemptHoldId;
     /// V-OUTBOX: an End whose disk record could not be written. The account tag scopes it exactly
     /// like the on-disk record, so a replaced sign-in never blocks - or is blocked by - it, and it
     /// is cleared by this End's own 2xx/404 answer or the session's terminal teardown result.

@@ -703,16 +703,20 @@ public:
     void cancelSession(const QString& sessionId, CancelCallback callback);
 
     /// 3.53.0 / ADR-0187 AD-2: the customer hold controls. `Ended` is 204; `NotFound` is 404;
-    /// `Busy` is any 409 `hold_busy`; anything else is `Failed` and changes nothing locally.
+    /// `Busy` is any 409 `hold_busy` and carries the server's sentence and reference; anything else
+    /// is `Failed` and changes nothing locally.
     enum class EndHoldOutcome { Ended, NotFound, Busy, Failed };
-    using EndHoldCallback = std::function<void(EndHoldOutcome)>;
+    using EndHoldCallback = std::function<void(EndHoldOutcome, const QString& error,
+                                               const QString& reference)>;
     /// `POST /api/holds/{hold_id}/end`, authenticated. Never posts a session `/end`.
     void endHold(const QString& holdId, EndHoldCallback callback);
 
     /// The Resume answer set (ADR-0187 AD-2): 201 starts a session on the held PC; 402 is the
     /// one-minute balance refusal; 404/409 `hold_expired`; 409 `hold_busy`; 409
-    /// `USER_HAS_NONTERMINAL_SESSION`/`PREVIOUS_SESSION_ENDING` keep the Play meanings; 422 is a
-    /// malformed key. A refusal never falls back to Play or `/end`.
+    /// `user_has_nonterminal_session`/`previous_session_ending` keep the Play meanings; 409
+    /// `idempotency_key_conflict` is its own refusal; 422 is a malformed key. A refusal never
+    /// falls back to Play or `/end`. `statusCode` is 0 only for a transport failure, which the
+    /// caller may retry with the same `Idempotency-Key` because the request may not have arrived.
     enum class ResumeOutcome {
         Resumed,
         RefusedBalance,
@@ -720,11 +724,13 @@ public:
         HoldBusy,
         UserHasSession,
         PreviousEnding,
+        KeyConflict,
         InvalidKey,
         Failed,
     };
     using ResumeCallback = std::function<void(ResumeOutcome, const QString& sessionId,
-                                              const QString& error, const QString& reference)>;
+                                              const QString& error, const QString& reference,
+                                              int statusCode)>;
     /// `POST /api/holds/{hold_id}/resume` with `key` as `Idempotency-Key`.
     void resumeHold(const QString& holdId, const QString& key, ResumeCallback callback);
 

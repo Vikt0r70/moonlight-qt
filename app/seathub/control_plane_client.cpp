@@ -1644,20 +1644,22 @@ void ControlPlaneClient::endHold(const QString& holdId, EndHoldCallback callback
              if (!callback) {
                  return;
              }
+             const QString error = result.error;
+             const QString reference = result.reference;
              if (result.wasAborted || result.statusCode == 0) {
-                 callback(EndHoldOutcome::Failed);
+                 callback(EndHoldOutcome::Failed, error, reference);
              }
              else if (result.statusCode == 204 || (result.statusCode >= 200 && result.statusCode < 300)) {
-                 callback(EndHoldOutcome::Ended);
+                 callback(EndHoldOutcome::Ended, error, reference);
              }
              else if (result.statusCode == 404) {
-                 callback(EndHoldOutcome::NotFound);
+                 callback(EndHoldOutcome::NotFound, error, reference);
              }
              else if (result.statusCode == 409) {
-                 callback(EndHoldOutcome::Busy);
+                 callback(EndHoldOutcome::Busy, error, reference);
              }
              else {
-                 callback(EndHoldOutcome::Failed);
+                 callback(EndHoldOutcome::Failed, error, reference);
              }
          });
 }
@@ -1676,45 +1678,49 @@ void ControlPlaneClient::resumeHold(const QString& holdId, const QString& key,
              }
              const QString error = result.error;
              const QString reference = result.reference;
+             const int status = result.statusCode;
              if (result.wasAborted || result.statusCode == 0) {
-                 callback(ResumeOutcome::Failed, QString(), error, reference);
+                 callback(ResumeOutcome::Failed, QString(), error, reference, status);
                  return;
              }
              if (result.statusCode == 201) {
                  SessionInfo session;
                  SessionInfo::parse(result.body, &session);
-                 callback(ResumeOutcome::Resumed, session.id, error, reference);
+                 callback(ResumeOutcome::Resumed, session.id, error, reference, status);
                  return;
              }
              if (result.statusCode == 402) {
-                 callback(ResumeOutcome::RefusedBalance, QString(), error, reference);
+                 callback(ResumeOutcome::RefusedBalance, QString(), error, reference, status);
                  return;
              }
              if (result.statusCode == 422) {
-                 callback(ResumeOutcome::InvalidKey, QString(), error, reference);
+                 callback(ResumeOutcome::InvalidKey, QString(), error, reference, status);
                  return;
              }
              if (result.statusCode == 404) {
-                 callback(ResumeOutcome::HoldExpired, QString(), error, reference);
+                 callback(ResumeOutcome::HoldExpired, QString(), error, reference, status);
                  return;
              }
              if (result.statusCode == 409) {
-                 const QString kind = result.kind;
-                 if (kind == QLatin1String("hold_expired")) {
-                     callback(ResumeOutcome::HoldExpired, QString(), error, reference);
+                 const QString failure = result.failure;
+                 if (failure == QLatin1String("hold_expired")) {
+                     callback(ResumeOutcome::HoldExpired, QString(), error, reference, status);
                  }
-                 else if (kind == QLatin1String("USER_HAS_NONTERMINAL_SESSION")) {
-                     callback(ResumeOutcome::UserHasSession, QString(), error, reference);
+                 else if (failure == QLatin1String("user_has_nonterminal_session")) {
+                     callback(ResumeOutcome::UserHasSession, QString(), error, reference, status);
                  }
-                 else if (kind == QLatin1String("PREVIOUS_SESSION_ENDING")) {
-                     callback(ResumeOutcome::PreviousEnding, QString(), error, reference);
+                 else if (failure == QLatin1String("previous_session_ending")) {
+                     callback(ResumeOutcome::PreviousEnding, QString(), error, reference, status);
+                 }
+                 else if (failure == QLatin1String("idempotency_key_conflict")) {
+                     callback(ResumeOutcome::KeyConflict, QString(), error, reference, status);
                  }
                  else {
-                     callback(ResumeOutcome::HoldBusy, QString(), error, reference);
+                     callback(ResumeOutcome::HoldBusy, QString(), error, reference, status);
                  }
                  return;
              }
-             callback(ResumeOutcome::Failed, QString(), error, reference);
+             callback(ResumeOutcome::Failed, QString(), error, reference, status);
          }, headers);
 }
 

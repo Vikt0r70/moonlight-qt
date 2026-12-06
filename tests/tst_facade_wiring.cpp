@@ -471,6 +471,14 @@ public:
         QMutexLocker lock(&m_mutex);
         return m_playKeys;
     }
+
+    /// Every Resume `Idempotency-Key`, in request order. A press is one key; a transport retry of
+    /// that same press reuses it.
+    QList<QByteArray> resumeKeys() const
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_resumeKeys;
+    }
     /// What `POST /api/auth/login` answers (status 0 is a transport failure).
     void answerLogin(int status, const QByteArray& body)
     {
@@ -516,6 +524,12 @@ public:
         QMutexLocker lock(&m_mutex);
         m_resumeStatus = status;
         m_resumeBody = body;
+    }
+    /// One answer per Resume request, in order, so a transport failure can be followed by its retry.
+    void queueResume(int status, const QByteArray& body = QByteArray())
+    {
+        QMutexLocker lock(&m_mutex);
+        m_resumeQueue.append(qMakePair(status, body));
     }
     void answerEndHold(int status, const QByteArray& body = QByteArray())
     {
@@ -843,8 +857,16 @@ protected:
             {
                 QMutexLocker lock(&m_mutex);
                 if (path.endsWith(QLatin1String("/resume"))) {
-                    status = m_resumeStatus;
-                    body = m_resumeBody;
+                    m_resumeKeys.append(request.rawHeader("Idempotency-Key"));
+                    if (!m_resumeQueue.isEmpty()) {
+                        const QPair<int, QByteArray> queued = m_resumeQueue.takeFirst();
+                        status = queued.first;
+                        body = queued.second;
+                    }
+                    else {
+                        status = m_resumeStatus;
+                        body = m_resumeBody;
+                    }
                 }
                 else {
                     status = m_endHoldStatus;
@@ -929,6 +951,8 @@ private:
     QByteArray m_cancelBody = QByteArrayLiteral("{\"status\":true}");
     int m_resumeStatus = 201;
     QByteArray m_resumeBody;
+    QList<QPair<int, QByteArray>> m_resumeQueue;
+    QList<QByteArray> m_resumeKeys;
     int m_endHoldStatus = 204;
     QByteArray m_endHoldBody;
     int m_loginStatus = 200;
@@ -8482,6 +8506,358 @@ private slots:
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/resume")), 1);
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void aSecondResumeAfterCancelSendsADifferentKey()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-first\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+
+        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
+        QVERIFY2(client.hasReturnHold(), "Keep hold leaves the hold in place");
+
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-second\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+
+        const QList<QByteArray> keys = m_fake->resumeKeys();
+        QCOMPARE(keys.size(), 2);
+        QVERIFY2(keys.at(0) != keys.at(1), "each Resume press gets its own key (CR-01)");
+        const QRegularExpression shape(
+            QStringLiteral("^hold-resume:h-1111:[0-9a-fA-F-]{36}$"));
+        QVERIFY(shape.match(QString::fromUtf8(keys.at(0))).hasMatch());
+        QVERIFY(shape.match(QString::fromUtf8(keys.at(1))).hasMatch());
+    }
+
+    void aResumeTransportRetryReusesThatPressesKey()
+    {
+        {
+            QSettings settings;
+            settings.remove(QStringLiteral("resumeClientUuid"));
+            settings.sync();
+        }
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->queueResume(0, QByteArray());
+        m_fake->queueResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-retried\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.failure().isEmpty(), 10000);
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 2, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+
+        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
+
+        m_fake->queueResume(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
+            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 3, 10000);
+
+        const QList<QByteArray> keys = m_fake->resumeKeys();
+        QCOMPARE(keys.size(), 3);
+        QCOMPARE(keys.at(0), keys.at(1));
+        QVERIFY2(keys.at(2) != keys.at(0), "a completed press never reuses its key");
+        QSettings settings;
+        QVERIFY2(!settings.contains(QStringLiteral("resumeClientUuid")),
+                 "a per-press key is never written to QSettings (CR-01)");
+    }
+
+    void resumeRefusalsMapByFailure()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        struct Case
+        {
+            const char* failure;
+            const char* sentence;
+            bool clearsHold;
+        };
+        const Case cases[] = {
+            { "hold_busy", "Your PC is not ready yet. Try again or end the hold.", false },
+            { "user_has_nonterminal_session", "You already have a session running.", false },
+            { "previous_session_ending",
+              "Your previous session is still ending. Try again in a moment.", false },
+            { "idempotency_key_conflict",
+              "This request has already been used for a different session.", false },
+            { "something_else", "Refused for another reason.", false },
+            { "hold_expired", "This hold has ended. No new session was started.", true },
+        };
+
+        int expected = 0;
+        for (const Case& item : cases) {
+            ++expected;
+            m_fake->answerResume(
+                409,
+                QByteArrayLiteral("{\"status_code\":409,\"status\":false,\"error\":\"")
+                    + QByteArray(item.sentence) + QByteArrayLiteral(
+                          "\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"")
+                    + QByteArray(item.failure) + QByteArrayLiteral("\"}"));
+            client.resumeHold();
+            QTRY_COMPARE_WITH_TIMEOUT(
+                m_fake->countOfPathEndingWith(QStringLiteral("/resume")), expected, 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(client.failure().value(QStringLiteral("error")).toString(),
+                                      QString::fromUtf8(item.sentence), 10000);
+            QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
+                     QStringLiteral("SH-9K2XQ1"));
+            QCOMPARE(client.hasReturnHold(), !item.clearsHold);
+        }
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void cancelUnconfirmedClearsOnNewPlay()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        m_fake->answerCancel(0);
+        QSignalSpy cleared(&client, &SeatHubClient::cancelUnconfirmedChanged);
+
+        client.cancelConnecting(nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 10000);
+        const int before = cleared.size();
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        client.beginSession(QStringLiteral("s-next"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.cancelUnconfirmed(), false, 10000);
+        QVERIFY2(cleared.size() > before, "clearing the unconfirmed Cancel emits its signal");
+    }
+
+    void endHoldBusyShowsTheServerSentence()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerEndHold(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
+            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}"));
+        client.endHold();
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 10000);
+        QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
+                 QStringLiteral("Your PC is not ready yet. Try again or end the hold."));
+        QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
+                 QStringLiteral("SH-9K2XQ1"));
+        QVERIFY2(client.hasReturnHold(), "a busy End hold keeps the card");
+    }
+
+    void cancelConfirmedButHoldEndFailedShowsItsSentence()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-2222");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
+        m_fake->answerEndHold(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
+            "again or end the hold.\",\"reference\":\"SH-7Q4M2A\",\"failure\":\"hold_busy\"}"));
+        client.endHoldAndCancel(nullptr);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.failure().value(QStringLiteral("error")).toString(),
+                                  QStringLiteral("Connection cancelled. We couldn't confirm that the "
+                                                 "hold ended."),
+                                  10000);
+        QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
+                 QStringLiteral("SH-7Q4M2A"));
+        QVERIFY2(client.hasReturnHold(), "an unconfirmed hold end keeps the hold card");
+    }
+
+    void resumeHoldNotFoundShowsTheHoldEndedSentence()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-3333");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(404, QByteArrayLiteral(
+            "{\"status_code\":404,\"status\":false,\"error\":\"We couldn't find that "
+            "hold.\",\"reference\":\"SH-5B8N1C\"}"));
+        client.resumeHold();
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 10000);
+        QVERIFY2(!client.hasReturnHold(), "a missing hold clears the card");
+        QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
+                 QStringLiteral("This hold has ended. No new session was started."));
+        QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
+                 QStringLiteral("SH-5B8N1C"));
+    }
+
+    void resumeHoldExpiredShowsTheHoldEndedSentence()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-4444");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"This hold has ended. No new "
+            "session was started.\",\"reference\":\"SH-2D6F9G\",\"failure\":\"hold_expired\"}"));
+        client.resumeHold();
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 10000);
+        QVERIFY(!client.hasReturnHold());
+        QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
+                 QStringLiteral("This hold has ended. No new session was started."));
+        QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
+                 QStringLiteral("SH-2D6F9G"));
+    }
+
+    void resumeBelowFloorShowsTheServerSentence()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-5555");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(402, QByteArrayLiteral(
+            "{\"status_code\":402,\"status\":false,\"error\":\"You need at least 1 minute in "
+            "your wallet to resume this PC.\",\"reference\":\"SH-1A3E7H\"}"));
+        client.resumeHold();
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 10000);
+        QVERIFY2(client.hasReturnHold(), "the one-minute refusal keeps the hold");
+        QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
+                 QStringLiteral("You need at least 1 minute in your wallet to resume this PC."));
+        QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
+                 QStringLiteral("SH-1A3E7H"));
+    }
+
+    void endHoldFromConnectingShowsTheHoldEndedSentence()
+    {
+        for (const int answer : { 204, 404 }) {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            isolateStore(client);
+            beginStagedSession(client);
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-6666");
+            hold.kind = QStringLiteral("free");
+            client.setReturnHoldForTests(hold);
+
+            m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
+            m_fake->answerEndHold(answer, QByteArray());
+            client.endHoldAndCancel(nullptr);
+
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.failure().value(QStringLiteral("error")).toString(),
+                QStringLiteral("This hold has ended. No new session was started."), 10000);
+            QVERIFY(!client.hasReturnHold());
+        }
+    }
+
+    void aLostOrUnconfirmedCancelForgetsTheHoldToEnd()
+    {
+        for (const int firstAnswer : { 409, 0 }) {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            isolateStore(client);
+            beginStagedSession(client);
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-7777");
+            hold.kind = QStringLiteral("free");
+            client.setReturnHoldForTests(hold);
+
+            m_fake->answerCancel(firstAnswer,
+                                 firstAnswer == 409
+                                     ? QByteArrayLiteral("{\"status_code\":409,\"status\":false,"
+                                                         "\"error\":\"The session is already ACTIVE.\","
+                                                         "\"reference\":\"SH-3C5D8E\"}")
+                                     : QByteArray());
+            const int dialogCalls = seathub::g_showEndChoiceCalls;
+            client.endHoldAndCancel(nullptr);
+            if (firstAnswer == 409) {
+                QTRY_VERIFY_WITH_TIMEOUT(seathub::g_showEndChoiceCalls > dialogCalls, 10000);
+            } else {
+                QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 10000);
+            }
+
+            // A later, different session is cancelled for real. The lost/unconfirmed press must
+            // not leave its hold end armed (CR-04).
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                       QStringLiteral("SH-2K2XQ1")));
+            client.beginSession(QStringLiteral("s-after-%1").arg(firstAnswer));
+            m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
+            client.cancelConnecting(nullptr);
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
+
+            int holdEnds = 0;
+            for (const QString& path : m_fake->requestPaths()) {
+                if (path.startsWith(QStringLiteral("/api/holds/")) && path.endsWith(QStringLiteral("/end"))) {
+                    ++holdEnds;
+                }
+            }
+            QCOMPARE(holdEnds, 0);
+        }
     }
 
     void aRestoredEndBlocksPlayAndFollowsTheOutboxAnswers()

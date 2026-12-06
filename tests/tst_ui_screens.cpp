@@ -390,6 +390,8 @@ class FakeShellClient : public QObject
     // ADR-0187 AD-2: the held PC. Default false, like the real facade with no hold.
     Q_PROPERTY(bool hasReturnHold READ hasReturnHold NOTIFY returnHoldChanged)
     Q_PROPERTY(bool returnHoldPaid READ returnHoldPaid NOTIFY returnHoldChanged)
+    // ADR-0187 AD-1: the unconfirmed-Cancel line's live state, mirroring the facade property.
+    Q_PROPERTY(bool cancelUnconfirmed READ cancelUnconfirmed WRITE setCancelUnconfirmed NOTIFY cancelUnconfirmedChanged)
     Q_PROPERTY(QObject* sessionHistory READ sessionHistory CONSTANT)
     Q_PROPERTY(QObject* creditHistory READ creditHistory CONSTANT)
     Q_PROPERTY(QObject* topupHistory READ topupHistory CONSTANT)
@@ -405,6 +407,15 @@ public:
         m_hasReturnHold = has;
         m_returnHoldPaid = paid;
         emit returnHoldChanged();
+    }
+    bool cancelUnconfirmed() const { return m_cancelUnconfirmed; }
+    void setCancelUnconfirmed(bool unconfirmed)
+    {
+        if (m_cancelUnconfirmed == unconfirmed) {
+            return;
+        }
+        m_cancelUnconfirmed = unconfirmed;
+        emit cancelUnconfirmedChanged();
     }
     QString accountError() const { return m_accountError; }
     QString accountErrorReference() const { return m_accountErrorReference; }
@@ -722,6 +733,7 @@ signals:
     void accountChanged();
     void totalsChanged();
     void returnHoldChanged();
+    void cancelUnconfirmedChanged();
     void balanceChanged();
     void animationEffectsChanged();
     void liveUpdatesPausedChanged();
@@ -789,6 +801,7 @@ private:
     QString m_accountStatus = QStringLiteral("loading");
     bool m_hasReturnHold = false;
     bool m_returnHoldPaid = false;
+    bool m_cancelUnconfirmed = false;
     QString m_accountError;
     QString m_accountErrorReference;
     QString m_totalsStatus = QStringLiteral("loading");
@@ -945,6 +958,8 @@ private slots:
     void homeWrapsLongSentencesAndNeverBreaksAReference();
     void homeScreenRendersTheSessionEndReason();
     void homeScreenShowsTheHeldPcAndItsTwoActions();
+    void cancelUnconfirmedIsVisible();
+    void homeShowsTheHoldEndedSentence();
     void homeShowsTheLivePublicContentAsPlainText();
     void homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure();
     void homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy();
@@ -1600,6 +1615,8 @@ void TstUiScreens::homeScreenShowsTheHeldPcAndItsTwoActions()
     QCOMPARE(resume->property("visible").toBool(), true);
     QCOMPARE(end->property("visible").toBool(), true);
     QCOMPARE(resume->property("enabled").toBool(), true);
+    QCOMPARE(resume->property("text").toString(), QStringLiteral("Resume"));
+    QCOMPARE(end->property("text").toString(), QStringLiteral("End hold"));
 
     // A charged hold adds the paid line.
     client.setReturnHold(true, true);
@@ -1610,6 +1627,59 @@ void TstUiScreens::homeScreenShowsTheHeldPcAndItsTwoActions()
                            QStringLiteral("SH-9K2XQ1"));
     QCOMPARE(card->property("visible").toBool(), true);
     QCOMPARE(end->property("visible").toBool(), false);
+}
+
+void TstUiScreens::cancelUnconfirmedIsVisible()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(
+        instantiate(&engine, QStringLiteral("ConnectingScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    QObject* line = screen->findChild<QObject*>(QStringLiteral("cancelUnconfirmed"));
+    QVERIFY2(line, "Connecting must carry the unconfirmed-Cancel line");
+    QCOMPARE(line->property("visible").toBool(), false);
+
+    QVERIFY2(client.setProperty("cancelUnconfirmed", true),
+             "the fake client mirrors the facade's cancelUnconfirmed property");
+    QTRY_COMPARE(line->property("visible").toBool(), true);
+    QCOMPARE(line->property("text").toString(),
+             QStringLiteral("We couldn't confirm the cancellation."));
+
+    QVERIFY2(client.setProperty("cancelUnconfirmed", false), "the property clears");
+    QTRY_COMPARE(line->property("visible").toBool(), false);
+
+    client.setReturnHold(true, false);
+    QObject* keep = buttonNamed(screen.data(), QStringLiteral("keepHoldButton"));
+    QVERIFY(keep);
+    QTRY_COMPARE(keep->property("visible").toBool(), true);
+    QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep hold"));
+}
+
+void TstUiScreens::homeShowsTheHoldEndedSentence()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    const QString sentence = QStringLiteral("This hold has ended. No new session was started.");
+    client.setFailure(sentence, QStringLiteral("SH-9K2XQ1"));
+    client.setHomeStatus(QStringLiteral("refused"));
+
+    QTRY_VERIFY(findVisibleTextItem(screen.data(), sentence));
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("SH-9K2XQ1")));
 }
 
 void TstUiScreens::homeNoLongerCarriesTheBalanceElement()

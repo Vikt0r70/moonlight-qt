@@ -1228,10 +1228,14 @@ private slots:
 
         bool called = false;
         ControlPlaneClient::EndHoldOutcome outcome = ControlPlaneClient::EndHoldOutcome::Failed;
-        client.endHold(QStringLiteral("h-1111"), [&](ControlPlaneClient::EndHoldOutcome answer) {
-            outcome = answer;
-            called = true;
-        });
+        client.endHold(QStringLiteral("h-1111"),
+                       [&](ControlPlaneClient::EndHoldOutcome answer, const QString& error,
+                           const QString& reference) {
+                           Q_UNUSED(error);
+                           Q_UNUSED(reference);
+                           outcome = answer;
+                           called = true;
+                       });
         QTRY_VERIFY(called);
         QVERIFY(outcome == ControlPlaneClient::EndHoldOutcome::Ended);
         QCOMPARE(fake->paths, QStringList{QStringLiteral("/api/holds/h-1111/end")});
@@ -1245,7 +1249,7 @@ private slots:
     void resumeHoldMapsTheFrozenAnswerSet_data()
     {
         QTest::addColumn<int>("status");
-        QTest::addColumn<QString>("kind");
+        QTest::addColumn<QString>("failure");
         QTest::addColumn<int>("expected");
         QTest::addColumn<QString>("expectedSession");
 
@@ -1259,12 +1263,15 @@ private slots:
                                      << int(ControlPlaneClient::ResumeOutcome::HoldExpired) << QString();
         QTest::newRow("404 expired") << 404 << QString()
                                      << int(ControlPlaneClient::ResumeOutcome::HoldExpired) << QString();
-        QTest::newRow("409 own session") << 409 << QStringLiteral("USER_HAS_NONTERMINAL_SESSION")
+        QTest::newRow("409 own session") << 409 << QStringLiteral("user_has_nonterminal_session")
                                          << int(ControlPlaneClient::ResumeOutcome::UserHasSession)
                                          << QString();
-        QTest::newRow("409 previous ending") << 409 << QStringLiteral("PREVIOUS_SESSION_ENDING")
+        QTest::newRow("409 previous ending") << 409 << QStringLiteral("previous_session_ending")
                                             << int(ControlPlaneClient::ResumeOutcome::PreviousEnding)
                                             << QString();
+        QTest::newRow("409 key conflict") << 409 << QStringLiteral("idempotency_key_conflict")
+                                          << int(ControlPlaneClient::ResumeOutcome::KeyConflict)
+                                          << QString();
         QTest::newRow("422 bad key") << 422 << QString()
                                      << int(ControlPlaneClient::ResumeOutcome::InvalidKey) << QString();
     }
@@ -1272,7 +1279,7 @@ private slots:
     void resumeHoldMapsTheFrozenAnswerSet()
     {
         QFETCH(int, status);
-        QFETCH(QString, kind);
+        QFETCH(QString, failure);
         QFETCH(int, expected);
         QFETCH(QString, expectedSession);
 
@@ -1291,8 +1298,8 @@ private slots:
                               {QStringLiteral("status"), false},
                               {QStringLiteral("error"), QStringLiteral("refused")},
                               {QStringLiteral("reference"), QStringLiteral("SH-9K2XQ1")}};
-            if (!kind.isEmpty()) {
-                error.insert(QStringLiteral("kind"), kind);
+            if (!failure.isEmpty()) {
+                error.insert(QStringLiteral("failure"), failure);
             }
             fake->body = QJsonDocument(error).toJson(QJsonDocument::Compact);
         }
@@ -1305,11 +1312,12 @@ private slots:
         client.resumeHold(QStringLiteral("h-1111"),
                           QStringLiteral("hold-resume:h-1111:client-1"),
                           [&](ControlPlaneClient::ResumeOutcome answer, const QString& id,
-                              const QString& sentence, const QString& ref) {
+                              const QString& sentence, const QString& ref, int code) {
                               outcome = answer;
                               sessionId = id;
                               error = sentence;
                               reference = ref;
+                              QCOMPARE(code, status);
                               called = true;
                           });
         QTRY_VERIFY(called);
