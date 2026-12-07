@@ -2935,27 +2935,49 @@ QString SeatHubClient::resumeIdempotencyKey(const QString& holdId)
 
 void SeatHubClient::resumeHold()
 {
-    if (!m_signedIn || m_returnHoldId.isEmpty()) {
+    // C-SAMEPLAY for Resume (screens.md §24): while a busy Resume waits, Home's Resume is disabled,
+    // and any press that still arrives is this press, not a new one.
+    if (!m_signedIn || m_returnHoldId.isEmpty()
+            || m_homeStatus == QLatin1String(kHomePreviousEnding)) {
         return;
     }
     const QString holdId = m_returnHoldId;
     const QString key = resumeIdempotencyKey(holdId);
+    // A new press: any repeat still armed for an earlier one finds the token moved on.
+    ++m_resumeToken;
+    m_resumeRepeatBackoffMs = kPlayRepeatInitialBackoffMs;
     setHomeStatus(QString::fromLatin1(kHomeChecking));
+    postResumeRequest(holdId, key);
+}
+
+void SeatHubClient::postResumeRequest(const QString& holdId, const QString& key)
+{
+    const quint64 resumeToken = m_resumeToken;
     m_controlPlane->resumeHold(
         holdId, ownClientCertificateFingerprint(), key,
-        [this, holdId](ControlPlaneClient::ResumeOutcome outcome,
+        [this, holdId, resumeToken](ControlPlaneClient::ResumeOutcome outcome,
                                     const QString& sessionId, const QString& error,
                                     const QString& reference, int statusCode) {
-            onClientThread(this, [this, holdId, outcome, sessionId, error, reference,
+            onClientThread(this, [this, holdId, resumeToken, outcome, sessionId, error, reference,
                                   statusCode]() {
+                // The answer of a press that is no longer the current one (a sign-out, an End hold
+                // or a newer press) is not this Resume's to act on.
+                if (resumeToken != m_resumeToken) {
+                    return;
+                }
                 // A transport failure or a 5xx does not prove the server missed this press: the
                 // Resume may have committed before the answer was lost. Keep this press's key so the
-                // retry replays the same request. Any other HTTP answer is final, so the next tap is
-                // a fresh request (CR-01, WR-03).
-                if (!(outcome == ControlPlaneClient::ResumeOutcome::Failed
-                      && (statusCode == 0 || statusCode >= 500))) {
+                // retry replays the same request. `hold_busy` is not final either - the server
+                // rolled back and stored nothing - so its repeat keeps the key too. Any other HTTP
+                // answer is final, so the next tap is a fresh request (CR-01, WR-03).
+                const bool finalAnswer =
+                    outcome != ControlPlaneClient::ResumeOutcome::HoldBusy
+                    && !(outcome == ControlPlaneClient::ResumeOutcome::Failed
+                         && (statusCode == 0 || statusCode >= 500));
+                if (finalAnswer) {
                     m_resumeAttemptKey.clear();
                     m_resumeAttemptHoldId.clear();
+                    endResumeRepeat();
                 }
                 if (outcome == ControlPlaneClient::ResumeOutcome::Resumed && !sessionId.isEmpty()) {
                     // The held PC is ours again: the ordinary Connecting flow, nothing else.
@@ -2968,6 +2990,12 @@ void SeatHubClient::resumeHold()
                     beginSession(sessionId);
                     return;
                 }
+                if (outcome == ControlPlaneClient::ResumeOutcome::HoldBusy) {
+                    // C-SAMEPLAY: the busy Resume stays on Home, no sentence and no refusal, and the
+                    // same request is repeated with the same Idempotency-Key until another answer.
+                    scheduleResumeRepeat();
+                    return;
+                }
                 if (outcome == ControlPlaneClient::ResumeOutcome::HoldExpired
                     || outcome == ControlPlaneClient::ResumeOutcome::InvalidKey) {
                     // The hold is over (or this key can never work again): drop it locally and
@@ -2978,7 +3006,6 @@ void SeatHubClient::resumeHold()
                 if (outcome == ControlPlaneClient::ResumeOutcome::UserHasSession
                     || outcome == ControlPlaneClient::ResumeOutcome::PreviousEnding
                     || outcome == ControlPlaneClient::ResumeOutcome::KeyConflict
-                    || outcome == ControlPlaneClient::ResumeOutcome::HoldBusy
                     || outcome == ControlPlaneClient::ResumeOutcome::RefusedBalance
                     || outcome == ControlPlaneClient::ResumeOutcome::HoldExpired
                     || outcome == ControlPlaneClient::ResumeOutcome::InvalidKey) {
@@ -3004,12 +3031,58 @@ void SeatHubClient::resumeHold()
         });
 }
 
+void SeatHubClient::scheduleResumeRepeat()
+{
+    // C-SAMEPLAY: Home keeps the busy Resume and names what is happening.
+    setHomeStatus(QString::fromLatin1(kHomePreviousEnding));
+
+    // Spacing: the same reconnect pace the Play wait uses (V9 - 1 s growing x1.6 with up to 20%
+    // jitter to a 5 s cap). `docs/spec` names no pace for this repeat and this adds no value of its
+    // own; the repeat ends with the first answer that is not `hold_busy`.
+    const int delayMs = jitteredReconnectDelay(m_resumeRepeatBackoffMs);
+    m_resumeRepeatBackoffMs = qMin(int(m_resumeRepeatBackoffMs * 1.6), kPlayRepeatMaxBackoffMs);
+
+    const quint64 resumeToken = m_resumeToken;
+    const quint64 authEpoch = m_authEpoch;
+    QTimer::singleShot(delayMs, this, [this, resumeToken, authEpoch]() {
+        repeatResumeRequest(resumeToken, authEpoch);
+    });
+}
+
+void SeatHubClient::repeatResumeRequest(quint64 resumeToken, quint64 authEpoch)
+{
+    // Only the press that armed this repeat, for the sign-in it was armed under, and only while
+    // Home is still showing the wait and a hold is there to resume.
+    if (resumeToken != m_resumeToken || authEpoch != m_authEpoch || !m_signedIn
+            || m_returnHoldId.isEmpty()
+            || m_homeStatus != QLatin1String(kHomePreviousEnding)) {
+        return;
+    }
+    postResumeRequest(m_returnHoldId, resumeIdempotencyKey(m_returnHoldId));
+}
+
+void SeatHubClient::endResumeRepeat()
+{
+    // The press is answered (or abandoned): any repeat still armed finds the token moved on, and
+    // the next press mints a new key.
+    ++m_resumeToken;
+    m_resumeRepeatBackoffMs = 0;
+    m_resumeAttemptKey.clear();
+    m_resumeAttemptHoldId.clear();
+}
+
 void SeatHubClient::endHold()
 {
     if (!m_signedIn || m_returnHoldId.isEmpty()) {
         return;
     }
     const QString holdId = m_returnHoldId;
+    // C-SAMEPLAY: End hold is the way out of a busy Resume's wait. The press is abandoned here, and
+    // Home leaves the wait even before the server answers.
+    endResumeRepeat();
+    if (m_homeStatus == QLatin1String(kHomePreviousEnding)) {
+        setHomeStatus(QString::fromLatin1(kHomeReady));
+    }
     m_controlPlane->endHold(
         holdId, [this, holdId](ControlPlaneClient::EndHoldOutcome outcome, const QString& error,
                                const QString& reference) {
@@ -3315,9 +3388,11 @@ void SeatHubClient::signOut()
     // leaving the NEXT, unrelated session's ordinary teardown to find the flag still set and fire
     // an unrequested `beginPlayRequest()` for a customer who is no longer signed in.
     setRetryBusy(false);
-    // C-SAMEPLAY: a Play that is waiting on its previous session's ending is abandoned with the
-    // sign-in that pressed it, and the next sign-in does not meet its wait on Home.
+    // C-SAMEPLAY: a Play or a busy Resume that is waiting on its previous session's ending is
+    // abandoned with the sign-in that pressed it, and the next sign-in does not meet its wait on
+    // Home.
     endPlayRepeat();
+    endResumeRepeat();
     if (m_homeStatus == QLatin1String(kHomePreviousEnding)) {
         setHomeStatus(QString::fromLatin1(kHomeReady));
     }

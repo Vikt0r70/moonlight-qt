@@ -1102,6 +1102,20 @@ private:
     void repeatPlayRequest(quint64 playToken, quint64 authEpoch);
     /// The Play in progress is over (a session, another answer, a sign-out): no repeat is pending.
     void endPlayRepeat();
+    /// One `POST /api/holds/{id}/resume` of the Resume press in progress, with that press's own
+    /// `Idempotency-Key`. `resumeHold()` sends the first; `repeatResumeRequest()` sends each repeat
+    /// with the SAME key.
+    void postResumeRequest(const QString& holdId, const QString& key);
+    /// C-SAMEPLAY for Resume (`screens.md` §24): the Resume answered the retryable `hold_busy` - the
+    /// server rolled back and stored nothing. Keeps the busy Resume (`homeStatus` "previous_ending")
+    /// and arms the next repeat on the existing reconnect pace (V9: 1 s growing x1.6 with up to 20%
+    /// jitter to a 5 s cap - the Play wait's own pace, adding no value).
+    void scheduleResumeRepeat();
+    /// Sends the repeat `scheduleResumeRepeat()` armed, unless the press it belongs to is over.
+    void repeatResumeRequest(quint64 resumeToken, quint64 authEpoch);
+    /// The Resume press in progress is over (accepted, another answer, End hold, a sign-out): no
+    /// repeat is pending, and the next press is a new request.
+    void endResumeRepeat();
     /// Turns an allocation result into a home state: a refusal is the empty state, an
     /// unreachable control plane is the offline state, and anything else is a real failure.
     void applyPlayFailure(const ControlPlaneResult& result);
@@ -1507,6 +1521,10 @@ private:
     QString m_resumeAttemptKey;
     /// The hold `m_resumeAttemptKey` belongs to; a different hold always starts a new key.
     QString m_resumeAttemptHoldId;
+    /// C-SAMEPLAY for Resume: names the press `m_resumeAttemptKey` belongs to, so a repeat armed
+    /// for an earlier press can never act on this one, and the V9 backoff its repeats grow on.
+    quint64 m_resumeToken = 0;
+    int m_resumeRepeatBackoffMs = 0;
     /// V-OUTBOX: an End whose disk record could not be written. The account tag scopes it exactly
     /// like the on-disk record, so a replaced sign-in never blocks - or is blocked by - it, and it
     /// is cleared by this End's own 2xx/404 answer or the session's terminal teardown result.

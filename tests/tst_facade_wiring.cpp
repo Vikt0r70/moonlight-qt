@@ -8585,17 +8585,17 @@ private slots:
         client.setReturnHoldForTests(hold);
 
         m_fake->answerResume(409, QByteArrayLiteral(
-            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try again "
-            "or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"kind\":\"hold_busy\"}"));
+            "{\"status_code\":409,\"status\":false,\"error\":\"You already have a session "
+            "running.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"user_has_nonterminal_session\"}"));
         client.resumeHold();
 
         QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 10000);
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/resume")), 1);
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
-        QVERIFY2(client.hasReturnHold(), "a busy Resume keeps the hold");
+        QVERIFY2(client.hasReturnHold(), "a refused Resume keeps the hold");
         QVERIFY(client.failure().value(QStringLiteral("error")).toString().contains(
-            QStringLiteral("not ready")));
+            QStringLiteral("already have a session")));
     }
 
     void aResumeThatIsAcceptedEntersConnectingAndNeverPlays()
@@ -9655,8 +9655,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
 
         m_fake->queueResume(409, QByteArrayLiteral(
-            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
-            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}"));
+            "{\"status_code\":409,\"status\":false,\"error\":\"You already have a session "
+            "running.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"user_has_nonterminal_session\"}"));
         client.resumeHold();
         QTRY_COMPARE_WITH_TIMEOUT(
             m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 3, 10000);
@@ -9702,8 +9702,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
 
         m_fake->queueResume(409, QByteArrayLiteral(
-            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
-            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}"));
+            "{\"status_code\":409,\"status\":false,\"error\":\"You already have a session "
+            "running.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"user_has_nonterminal_session\"}"));
         client.resumeHold();
         QTRY_COMPARE_WITH_TIMEOUT(
             m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 3, 10000);
@@ -9733,13 +9733,11 @@ private slots:
             bool clearsHold;
         };
         const Case cases[] = {
-            { "hold_busy", "Your PC is not ready yet. Try again or end the hold.", false },
             { "user_has_nonterminal_session", "You already have a session running.", false },
             { "previous_session_ending",
               "Your previous session is still ending. Try again in a moment.", false },
             { "idempotency_key_conflict",
               "This request has already been used for a different session.", false },
-            { "something_else", "Refused for another reason.", false },
             { "hold_expired", "This hold has ended. No new session was started.", true },
         };
 
@@ -9763,6 +9761,170 @@ private slots:
         }
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    // --- 04-30 T3 (screens.md §24, C-SAMEPLAY for Resume): a Resume answered `hold_busy` waits on
+    // Home and repeats with the same key ----------------------------------------------------------
+
+    void aBusyResumeWaitsOnHomeAndRepeatsWithTheSameKey()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        // No jitter, so the repeat lands on the schedule (V9: 1 s, then x1.6).
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        const QByteArray busy = QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
+            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}");
+        m_fake->queueResume(409, busy);
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-resumed\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+
+        QStringList statuses;
+        // The wait is judged at the instant Home leaves `previous_ending`: the Resume has succeeded
+        // there, and whatever the session's own pairing later reports is not this Resume's failure.
+        QVariantMap failureWhenTheWaitEnded;
+        QString lastStatus;
+        QObject::connect(&client, &SeatHubClient::homeStatusChanged, [&]() {
+            const QString status = client.homeStatus();
+            statuses.append(status);
+            if (lastStatus == QStringLiteral("previous_ending")
+                && status != QStringLiteral("previous_ending")) {
+                failureWhenTheWaitEnded = client.failure();
+            }
+            lastStatus = status;
+        });
+        client.resumeHold();
+
+        // The busy Resume stays and says what is happening: no failure, no refusal, still Home.
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("previous_ending"), 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(client.failure().isEmpty());
+        // A second press while it waits is the same press, not a new one.
+        client.resumeHold();
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+
+        // Then the repeat lands and connects, on the same key.
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-resumed"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 2);
+        const QList<QByteArray> keys = m_fake->resumeKeys();
+        QCOMPARE(keys.size(), 2);
+        QVERIFY(!keys.at(0).isEmpty());
+        QCOMPARE(keys.at(1), keys.at(0));
+        QVERIFY2(!statuses.contains(QStringLiteral("refused")), qPrintable(statuses.join(',')));
+        QVERIFY2(failureWhenTheWaitEnded.isEmpty(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(
+                                                  failureWhenTheWaitEnded))
+                                                  .toJson(QJsonDocument::Compact))));
+        // And the successful repeat never leaves the busy sentence behind (nothing stale survives).
+        QVERIFY2(!client.failure().value(QStringLiteral("error")).toString().contains(
+                     QStringLiteral("not ready yet")),
+                 qPrintable(client.failure().value(QStringLiteral("error")).toString()));
+        // The wait never turns into a Play or an End.
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void endHoldDuringABusyResumeStopsTheRepeat()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
+            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("previous_ending"), 15000);
+
+        // End hold is the way out of the wait: the repeat is abandoned with it.
+        m_fake->answerEndHold(204);
+        client.endHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        const int sent = m_fake->countOfPathEndingWith(QStringLiteral("/resume"));
+        QTest::qWait(3000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), sent);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+    }
+
+    void signOutDuringABusyResumeStopsTheRepeat()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
+            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("previous_ending"), 15000);
+
+        const int sent = m_fake->countOfPathEndingWith(QStringLiteral("/resume"));
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        // The armed repeat finds nothing to repeat for.
+        QTest::qWait(2500);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), sent);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+    }
+
+    void aBusyResumeEndsWithTheHoldEndedSentenceWhenTheHoldRunsOut()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->queueResume(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
+            "again or end the hold.\",\"reference\":\"SH-9K2XQ1\",\"failure\":\"hold_busy\"}"));
+        m_fake->answerResume(404, QByteArrayLiteral(
+            "{\"status_code\":404,\"status\":false,\"error\":\"Not found.\","
+            "\"reference\":\"SH-4K2XQ1\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.failure().value(QStringLiteral("error")).toString(),
+            QStringLiteral("This hold has ended. No new session was started."), 15000);
+        QCOMPARE(client.hasReturnHold(), false);
+
+        // The next press is a new hold, and it carries a new key.
+        QTest::qWait(500);
+        hold.holdId = QStringLiteral("h-2222");
+        client.setReturnHoldForTests(hold);
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-second\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-2222\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        const QList<QByteArray> keys = m_fake->resumeKeys();
+        QCOMPARE(keys.size(), 3);
+        QCOMPARE(keys.at(1), keys.at(0));
+        QVERIFY(keys.at(2).startsWith(QByteArrayLiteral("hold-resume:h-2222:")));
+        QVERIFY(keys.at(2) != keys.at(0));
     }
 
     void cancelUnconfirmedClearsOnNewPlay()

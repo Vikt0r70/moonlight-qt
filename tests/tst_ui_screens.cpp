@@ -976,6 +976,7 @@ private slots:
     void homePlayNeverReadsResumeSessionWhateverTheFacadeClaims();
     void noCustomerResumeAfterRestart();
     void homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed();
+    void homeResumeIsBusyAndEndHoldStaysPressableWhileAResumeWaits();
     void homePlayStartsANewSessionWithoutAHold();
     void homePlayWaitsForTheHoldReadBeforeStarting();
     void homePlayIsBusyWhileThePreviousSessionEnds();
@@ -1725,6 +1726,56 @@ void TstUiScreens::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
     QCOMPARE(end->property("visible").toBool(), false);
     QVERIFY(findVisibleTextItem(screen.data(),
                                 QStringLiteral("We couldn't reach RentaPC. Try again in a moment.")));
+}
+
+void TstUiScreens::homeResumeIsBusyAndEndHoldStaysPressableWhileAResumeWaits()
+{
+    // 04-30 T3 (screens.md §24 Resume, C-SAMEPLAY): a Resume answered `hold_busy` is waited out on
+    // Home, so the busy Resume cannot be pressed again and `End hold` stays the way out.
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+    screen->setProperty("width", 960);
+    screen->setProperty("height", 640);
+
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+    QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
+    QVERIFY(end);
+    client.setAccountState(QStringLiteral("ready"));
+    client.setReturnHold(true, false);
+
+    // The wait: `Resume` is busy and disabled, and the gate is read before any press.
+    client.setHomeStatus(QStringLiteral("previous_ending"));
+    QCOMPARE(play->property("text").toString(), QStringLiteral("Resume"));
+    QCOMPARE(play->property("enabled").toBool(), false);
+    QCOMPARE(play->property("busy").toBool(), true);
+    QCOMPARE(client.resumeHolds(), 0);
+
+    // A press on the disabled control is dropped by the button (Qt refuses activation while
+    // disabled), so the same activation path reaches `resumeHold()` only once the wait ends.
+    QVERIFY(QMetaObject::invokeMethod(play, "accessiblePressAction"));
+    QCOMPARE(client.resumeHolds(), 0);
+
+    // End hold, the way out of the wait, stays visible and pressable.
+    QCOMPARE(end->property("visible").toBool(), true);
+    QCOMPARE(end->property("enabled").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QCOMPARE(client.endHolds(), 1);
+
+    // When the wait ends, the same button presses Resume again.
+    client.setHomeStatus(QStringLiteral("ready"));
+    QCOMPARE(play->property("text").toString(), QStringLiteral("Resume"));
+    QCOMPARE(play->property("enabled").toBool(), true);
+    QCOMPARE(play->property("busy").toBool(), false);
+    QVERIFY(QMetaObject::invokeMethod(play, "accessiblePressAction"));
+    QCOMPARE(client.resumeHolds(), 1);
 }
 
 void TstUiScreens::homePlayWaitsForTheHoldReadBeforeStarting()
