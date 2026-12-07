@@ -497,7 +497,9 @@ public:
     /// connectivity gate. Public so a test can drive it without a platform backend.
     Q_INVOKABLE void onNetworkBack();
 
-    /// `Try now` on Home/offline: wake the live-updates stream, the fallback read and any unconfirmed End.
+    /// `Try now` on Home/offline: wake the live-updates stream, read the wallet, retry the fallback
+    /// read and any unconfirmed End. Since 04-30 T7 the wallet read is what ends the offline notice
+    /// when the stream is already up, so it does not need an answer from elsewhere.
     Q_INVOKABLE void retryNow();
 
     /// Test seam: the jitter source for the reconnect/outbox backoff (defaults to 0-20% random).
@@ -822,6 +824,10 @@ private:
     /// only time a failure becomes a stall rather than the error view.
     bool connectingSession() const;
     void setHomeStatus(const QString& status);
+    /// 04-30 T7 (Finding 1): the first successful control-plane answer after a loss ends the
+    /// offline notice. Only `kHomeOffline` is replaced, so a reachable answer never overwrites
+    /// `ending`, `previous_ending`, `checking`, `refused` or `busy`.
+    void clearOfflineHomeStatus();
     void setPublicContentStatus(const QString& status);
     void applyPublicContentResult(quint64 read, quint64 epoch, const ControlPlaneResult& result);
     /// V-OUTBOX (L06): show Home's ending state while an End is saved but unconfirmed.
@@ -995,11 +1001,10 @@ private:
     void resetBalance();
     /// Fills `m_identity` and `m_account` from a confirmed account. Also fills `m_accountId`
     /// (D-17, Plan 30), flushes any `m_untaggedQualityReports` entry still waiting on it (WR-06),
-    /// and, once a token is present, drains the quality outbox. Called by `applyRestoreResult()`
-    /// and by the profile's own reads - `adoptSignIn()`'s own `fetchMe` callback fills
-    /// `m_accountId` the same way but does not route back through this method (it has no
-    /// `AccountInfo::displayName`/`username`/etc. worth re-filling `m_account`/`m_identity` from a
-    /// second time, having just set both from what the customer typed).
+    /// and, once a token is present, drains the quality outbox. Called by `applyRestoreResult()`,
+    /// by the profile's own reads, and by `adoptSignIn()`'s own `fetchMe` callback (04-30 T6), so
+    /// an interactive sign-in settles `accountStatus()` at "ready" the same way a launch restore
+    /// does instead of leaving it "loading" until a restart.
     void setAccount(const AccountInfo& account);
     void adoptJournal();
     bool m_journalAdopted = false;
@@ -1046,8 +1051,9 @@ private:
     QString streamTimeOutboxDirectory() const;
     /// WR-06: tags and stores every `m_untaggedQualityReports` entry whose epoch is still
     /// `m_authEpoch` - a report parsed before this sign-in's account id was known, now that it is.
-    /// Called from `setAccount()` and from `adoptSignIn()`'s own `fetchMe` callback, both right
-    /// after `m_accountId` is filled. A no-op with no account id or nothing held.
+    /// Called from `setAccount()`, which `adoptSignIn()`'s own `fetchMe` callback now goes
+    /// through (04-30 T6), right after `m_accountId` is filled. A no-op with no account id or
+    /// nothing held.
     void flushUntaggedQualityReports();
     /// WR-01: clears this Play's trace id, but only after any liveness report `reportFailure()`/
     /// `stop()` just queued onto `m_liveness`'s own (network) thread has actually run there -

@@ -2623,6 +2623,229 @@ private slots:
         }
     }
 
+    /// 04-30 T6 (Finding 2): an interactive sign-in used to leave `accountStatus` at "loading" -
+    /// `adoptSignIn()`'s `fetchMe` callback filled `m_accountId` by hand and never called
+    /// `setAccount()` - so Home kept Play disabled until the app was restarted. A valid `/api/me`
+    /// now settles the store through the same method a launch restore uses.
+    void aPasswordSignInFillsTheAccountSoPlayIsNotLeftLoading()
+    {
+        SeatHubClient client;
+        isolateStore(client);
+        // The account stream opens on its own manager (not the fake), as in `reachHome()`; an
+        // address that resolves nowhere keeps the real network out of this test.
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_from_login\"}"));
+        m_fake->answerMe(200, accountBody());
+        m_fake->answerWallet(200, walletBody(45));
+
+        QSignalSpy accountSpy(&client, &SeatHubClient::accountStatusChanged);
+        // Lesson 590: record the state at the transition under test, inside the signal itself.
+        QString errorWhenReady;
+        QObject::connect(&client, &SeatHubClient::accountStatusChanged, &client,
+                         [&client, &errorWhenReady]() {
+                             if (client.accountStatus() == QStringLiteral("ready")) {
+                                 errorWhenReady = client.accountError();
+                             }
+                         });
+
+        client.signInWithPassword(QStringLiteral("lina@example.com"),
+                                  QStringLiteral("correct horse battery"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("ready"), 15000);
+
+        QVERIFY(accountSpy.count() >= 1);
+        QVERIFY(!client.account().isEmpty());
+        QCOMPARE(client.account().value(QStringLiteral("email")).toString(),
+                 QStringLiteral("lina@example.com"));
+        // `setAccount()` normalises the shown identity to the account's phone-first identity, as a
+        // launch restore does; the typed address is still the account's email.
+        QCOMPARE(client.identity(), QStringLiteral("+962790000000"));
+        QVERIFY2(errorWhenReady.isEmpty(), qPrintable(errorWhenReady));
+        QVERIFY(client.accountError().isEmpty());
+        QVERIFY(client.accountErrorReference().isEmpty());
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")), 1);
+    }
+
+    /// 04-30 T6 (Finding 2): a `/api/me` that fails at sign-in must unlock Home as `error` (with the
+    /// sentence and reference), never leave it "loading", and never sign the customer out.
+    void aPasswordSignInWhoseAccountReadFailsUnlocksPlayAsError()
+    {
+        {
+            SeatHubClient client;
+            isolateStore(client);
+            client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+            armControlPlane(client);
+            m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_from_login\"}"));
+            m_fake->answerMe(0, QByteArray());
+            m_fake->answerWallet(200, walletBody(45));
+
+            client.signInWithPassword(QStringLiteral("lina@example.com"),
+                                      QStringLiteral("correct horse battery"));
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("error"), 15000);
+            QCOMPARE(client.accountError(), SeatHubFailure::offlineSentence());
+            QVERIFY(client.accountErrorReference().isEmpty());
+            QVERIFY(client.signedIn());
+            QVERIFY(!client.credentialStore()->retrieveToken(TokenStore::accessTokenName())
+                         .isEmpty());
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")), 1);
+        }
+        m_fake = nullptr;
+        {
+            SeatHubClient client;
+            isolateStore(client);
+            client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+            armControlPlane(client);
+            m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_from_login\"}"));
+            m_fake->answerMe(500, errorJson(QStringLiteral("Try again."),
+                                            QStringLiteral("SH-4F7KQ2")));
+            m_fake->answerWallet(200, walletBody(45));
+
+            client.signInWithPassword(QStringLiteral("lina@example.com"),
+                                      QStringLiteral("correct horse battery"));
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("error"), 15000);
+            QCOMPARE(client.accountError(), QStringLiteral("Try again."));
+            QCOMPARE(client.accountErrorReference(), QStringLiteral("SH-4F7KQ2"));
+            QVERIFY(client.signedIn());
+            QVERIFY(!client.credentialStore()->retrieveToken(TokenStore::accessTokenName())
+                         .isEmpty());
+        }
+    }
+
+    /// 04-30 T7 (Finding 1): a pushed `account.state` after a lost control plane is the first
+    /// successful answer, so it must end Home's offline notice - not only `Try now`.
+    void anAccountStateFrameAfterReconnectClearsTheOfflineLabel()
+    {
+        SeatHubClient client;
+        QString tokenPath;
+        QVERIFY(storeACredential(client, &tokenPath));
+        // The account stream opens on its own manager (not the fake); an address that resolves
+        // nowhere keeps the real network out of this test.
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        m_fake->answerMe(0, QByteArray());
+        m_fake->answerWallet(0, QByteArray());
+
+        client.restoreSession();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("error"), 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("offline"));
+
+        QSignalSpy statusSpy(&client, &SeatHubClient::homeStatusChanged);
+        QString statusWhenAnnounced;
+        QObject::connect(&client, &SeatHubClient::homeStatusChanged, &client,
+                         [&client, &statusWhenAnnounced]() {
+                             statusWhenAnnounced = client.homeStatus();
+                         });
+
+        AccountStateInfo state;
+        state.balanceMinutes = 45;
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection,
+                                          Q_ARG(AccountStateInfo, state)));
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QCOMPARE(client.balanceText(), QStringLiteral("45 min"));
+        QVERIFY(!client.balanceStale());
+        QVERIFY(statusSpy.count() >= 1);
+        QCOMPARE(statusWhenAnnounced, QStringLiteral("ready"));
+    }
+
+    /// 04-30 T7 (Finding 1, LEARNINGS lesson 587: its own test per writer): the paused-stream
+    /// fallback read is a successful answer too, so it ends the offline notice.
+    void aFallbackAccountStateReadAfterReconnectClearsTheOfflineLabel()
+    {
+        SeatHubClient client;
+        QString tokenPath;
+        QVERIFY(storeACredential(client, &tokenPath));
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        client.setAccountFallbackMs(50);
+        m_fake->answerMe(0, QByteArray());
+        m_fake->answerWallet(0, QByteArray());
+
+        client.restoreSession();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("error"), 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("offline"));
+
+        m_fake->answerAccountState(200, QByteArrayLiteral(
+                                            "{\"topic\":\"account:acc-1\","
+                                            "\"at\":\"2026-09-27T00:00:00Z\","
+                                            "\"account\":{\"wallet\":{\"balance_minutes\":77},"
+                                            "\"live_session_id\":\"\",\"open_topup_notice\":null,"
+                                            "\"signup_stage\":\"complete\"}}"));
+        emit client.sse()->pausedChanged(true);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QCOMPARE(client.balanceText(), QStringLiteral("1 h 17 min"));
+        QVERIFY(!client.balanceStale());
+        emit client.sse()->pausedChanged(false);
+    }
+
+    /// 04-30 T7 (Finding 1b): a pushed frame after a failed start re-reads `/api/me` once, so
+    /// `accountStatus` settles and Home's hold card restores `End hold`.
+    void anAccountStateFrameAfterAFailedStartReReadsTheAccount()
+    {
+        SeatHubClient client;
+        QString tokenPath;
+        QVERIFY(storeACredential(client, &tokenPath));
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        m_fake->queueMe(0, QByteArray());
+        m_fake->queueMe(0, QByteArray());
+        m_fake->answerMe(200, accountBody());
+        m_fake->answerWallet(0, QByteArray());
+
+        client.restoreSession();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("error"), 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("offline"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")), 2);
+
+        AccountStateInfo state;
+        state.balanceMinutes = 35;
+        state.returnHold.holdId = QStringLiteral("h-reconnect");
+        state.returnHold.kind = QStringLiteral("free");
+        state.returnHold.expiresAt = QStringLiteral("2026-12-07T23:00:00Z");
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection,
+                                          Q_ARG(AccountStateInfo, state)));
+
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")), 3,
+                                  15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("ready"), 15000);
+        QVERIFY(client.hasReturnHold());
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        QVERIFY(!client.account().isEmpty());
+
+        // Once populated, a second frame must not start a duplicate read.
+        QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection,
+                                  Q_ARG(AccountStateInfo, state));
+        QTest::qWait(100);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")), 3);
+    }
+
+    /// 04-30 T7 (Finding 1): `Try now` is the customer's own recovery, so it must read the wallet
+    /// and clear the offline state even when the stream is up and no fallback timer is running.
+    void tryNowAfterAnOfflinePlayReadsTheWalletAndClearsTheState()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+
+        m_fake->answerPlay(0, QByteArray());
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("offline"), 15000);
+
+        const int walletBefore = m_fake->countOfPathEndingWith(QStringLiteral("/api/wallet"));
+        m_fake->answerWallet(200, walletBody(85));
+        client.retryNow();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/api/wallet")),
+                                  walletBefore + 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QCOMPARE(client.balanceText(), QStringLiteral("1 h 25 min"));
+    }
+
     void aPhoneSignsInWithThePasswordThroughLogin()
     {
         // A-ID / C-SIGNIN: a phone number signs in through the same call as an email. The client sends
@@ -9810,6 +10033,11 @@ private slots:
         // A second press while it waits is the same press, not a new one.
         client.resumeHold();
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+        // The wait itself never turns into a Play or an End. Asserted here, inside the wait: once
+        // the repeat connects, the new session's own failed-pairing cleanup ends it, which is not
+        // this wait's doing (04-30 T7 run: that cleanup raced the old end-of-test assertion).
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
 
         // Then the repeat lands and connects, on the same key.
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
@@ -9828,9 +10056,6 @@ private slots:
         QVERIFY2(!client.failure().value(QStringLiteral("error")).toString().contains(
                      QStringLiteral("not ready yet")),
                  qPrintable(client.failure().value(QStringLiteral("error")).toString()));
-        // The wait never turns into a Play or an End.
-        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
     }
 
     void endHoldDuringABusyResumeStopsTheRepeat()

@@ -1569,7 +1569,9 @@ void SeatHubClient::onNetworkBack()
 void SeatHubClient::retryNow()
 {
     // Home/offline `Try now` wakes the live-updates stream, the fallback read and any unconfirmed
-    // End, which are what those surfaces are counting down.
+    // End, which are what those surfaces are counting down. 04-30 T7 (Finding 1): it also reads
+    // the wallet, so it can end the offline notice even when the stream is already up (or paused
+    // with no fallback timer running) and no other answer will arrive.
     if (m_sse) {
         onClientThread(m_sse, [this]() { m_sse->wakeNow(); });
     }
@@ -1584,6 +1586,7 @@ void SeatHubClient::retryNow()
         drainEndOutbox();
     }
     deliverEvidence();
+    refreshBalance();
 }
 
 void SeatHubClient::handleTeardownEndAnswered(const QString& sessionId, int statusCode)
@@ -2298,6 +2301,15 @@ void SeatHubClient::setHomeStatus(const QString& status)
     qCInfo(seathubClient) << "home status" << m_homeStatus << "->" << status;
     m_homeStatus = status;
     emit homeStatusChanged();
+}
+
+void SeatHubClient::clearOfflineHomeStatus()
+{
+    // 04-30 T7 (Finding 1): only the offline notice is ended here. Keeping the guard means a
+    // reachable answer never touches ending, previous_ending, checking, refused or busy.
+    if (m_homeStatus == QLatin1String(kHomeOffline)) {
+        setHomeStatus(QString::fromLatin1(kHomeReady));
+    }
 }
 
 void SeatHubClient::setEndReasonText(const QString& text, const QString& endReason)
@@ -3152,6 +3164,15 @@ bool SeatHubClient::adoptSignIn(const AuthTokenPair& pair, const QString& identi
     ++m_authEpoch;
     setSignedIn(true);
     m_account.clear();
+    // 04-30 T6 (Finding 2): a sign-in starts a fresh account store, so a failure sentence left by
+    // the credential this one replaces must not outlive it - and clearing one is a state Home has
+    // to see, or it keeps showing the old sentence.
+    if (m_accountFailed || !m_accountError.isEmpty() || !m_accountErrorReference.isEmpty()) {
+        m_accountFailed = false;
+        m_accountError.clear();
+        m_accountErrorReference.clear();
+        emit accountStatusChanged();
+    }
     m_identity = identity;
     emit identityChanged();
 
@@ -3180,26 +3201,33 @@ bool SeatHubClient::adoptSignIn(const AuthTokenPair& pair, const QString& identi
     const quint64 epoch = m_authEpoch;
     m_controlPlane->fetchMe([this, epoch](const ControlPlaneResult& result) {
         onClientThread(this, [this, epoch, result]() {
-            if (epoch != m_authEpoch) {
+            // T-04-92: a reply from an earlier sign-in on a shared PC must never fill this one's
+            // account, id or outboxes - `m_authEpoch` moves on every sign-in and sign-out.
+            if (epoch != m_authEpoch || !m_signedIn) {
                 return;
             }
             AccountInfo account;
             if (result.ok && AccountInfo::parse(result.body, &account)) {
-                m_accountId = account.id;
-                SeatHubTelemetry::setUser(account.id);
-                flushUntaggedQualityReports();
-                drainQualityOutbox();
-                // ADR-0074 HI06: the stream-time records an earlier run left are sent again now
-                // that the account is known - to their own session ids and this account only.
-                m_streamTime->setAccountId(m_accountId);
-                drainStreamTimeOutbox();
-                // ADR-0105: a Play that began before the account was known gets its capsule now.
-                if (m_playSummaryPending && !m_journalOpen.load() && !m_sessionId.isEmpty()) {
-                    openEvidenceJournal(m_sessionId);
-                }
-                // V-OUTBOX (L06): the same for an End an earlier run could not confirm.
-                drainEndOutbox();
+                // 04-30 T6 (Finding 2): go through the same write a launch restore uses, so
+                // `accountStatus()` settles at "ready" (fields, identity, id, telemetry, the
+                // tagged outboxes, the pending evidence journal) instead of staying "loading"
+                // until the app is restarted.
+                m_accountFailed = false;
+                m_accountError.clear();
+                m_accountErrorReference.clear();
+                setAccount(account);
+                emit accountStatusChanged();
+                return;
             }
+            // A failed read must still settle the store, exactly as `readAccount()` does, so Home
+            // shows the sentence and unlocks Play as "error". The credential stays: only a 401
+            // means the credential itself was refused, and `readAccount()` owns that path.
+            const SeatHubFailure failure =
+                result.ok ? SeatHubFailure::generic() : result.toFailure();
+            m_accountFailed = true;
+            m_accountError = failure.error;
+            m_accountErrorReference = failure.reference;
+            emit accountStatusChanged();
         });
     });
 
@@ -3555,7 +3583,9 @@ void SeatHubClient::applyRestoreResult(const ControlPlaneResult& result)
 
     // Could not confirm it: no network, or the control plane had a bad moment. A lost connection
     // must never sign a customer out, so the credential stays and Home opens in its offline state
-    // (copy.md, Support and errors). The next successful read of the wallet clears that state.
+    // (copy.md, Support and errors). 04-30 T7 (Finding 1): the first successful control-plane
+    // answer ends it - the wallet read, a pushed `account.state`, the paused fallback read, or
+    // `Try now`'s own wallet read (which no longer waits for one of the others).
     qCInfo(seathubClient) << "could not confirm the stored credential (status" << result.statusCode
                           << "); staying signed in, offline";
     ++m_authEpoch;
@@ -3602,8 +3632,9 @@ void SeatHubClient::setAccount(const AccountInfo& account)
     // earlier one this process never got a chance to tag) is tagged and stored now.
     flushUntaggedQualityReports();
     drainQualityOutbox();
-    // ADR-0074 HI06: as in `adoptSignIn()`'s own `fetchMe` callback - records a killed run left are
-    // replayed after the relaunch, to the same session and the same account only.
+    // ADR-0074 HI06: as for an interactive sign-in (04-30 T6: `adoptSignIn()` now sets the
+    // account through this same method) - records a killed run left are replayed after the
+    // relaunch, to the same session and the same account only.
     m_streamTime->setAccountId(m_accountId);
     drainStreamTimeOutbox();
     // ADR-0105: a Play that began before the account was known gets its capsule now.
@@ -3760,10 +3791,9 @@ void SeatHubClient::applyWalletResult(quint64 epoch, const ControlPlaneResult& r
     setBalance(wallet.balanceMinutes);
 
     // The control plane is reachable, so an offline label from an unconfirmed restore (or a failed
-    // Play) no longer describes the world.
-    if (m_homeStatus == QLatin1String(kHomeOffline)) {
-        setHomeStatus(QString::fromLatin1(kHomeReady));
-    }
+    // Play) no longer describes the world. 04-30 T7 (Finding 1): a pushed `account.state` and the
+    // paused-stream fallback read end it the same way.
+    clearOfflineHomeStatus();
 }
 
 namespace {
@@ -4831,6 +4861,16 @@ void SeatHubClient::handleAccountState(const AccountStateInfo& account)
     if (m_signedIn) {
         setBalance(account.balanceMinutes);
         applyReturnHold(account.returnHold);
+        // 04-30 T7 (Finding 1): a frame on a reconnected channel is a successful answer, so it
+        // ends the offline notice instead of leaving Home saying it cannot reach RentaPC.
+        clearOfflineHomeStatus();
+        // 04-30 T7 (Finding 1b): after a start whose `/api/me` failed, this frame is the first
+        // proof the control plane is reachable again, so re-read the account once and let its own
+        // result settle `accountStatus` and Home's hold card. `readAccount()` clears
+        // `m_accountFailed` before posting, so a second frame during that read starts no second one.
+        if (m_account.isEmpty() && m_accountFailed) {
+            readAccount();
+        }
     }
 
     // The profile's Top-ups tab and its two totals only reload when the open notice actually
@@ -4979,6 +5019,9 @@ void SeatHubClient::fetchAccountStateFallback()
                                            &account)) {
                 setBalance(account.balanceMinutes);
                 applyReturnHold(account.returnHold);
+                // 04-30 T7 (Finding 1): a parsed fallback read is a successful answer, so it ends
+                // the offline notice as a pushed frame does.
+                clearOfflineHomeStatus();
             }
         });
     });
