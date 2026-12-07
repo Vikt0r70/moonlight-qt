@@ -321,6 +321,34 @@ private slots:
         }
     }
 
+    void parsesASessionCommandAndIgnoresACommandlessFrame()
+    {
+        // ADR-0190 AD-2: the exact wire shape Node Agent's command arrives in - one `command`
+        // object with `id`, `kind` and `issued_at`.
+        SseClient client;
+        QSignalSpy spy(&client, &SseClient::sessionCommand);
+
+        QJsonObject command;
+        command.insert(QStringLiteral("id"), QStringLiteral("c-1"));
+        command.insert(QStringLiteral("kind"), QStringLiteral("minimize"));
+        command.insert(QStringLiteral("issued_at"), QStringLiteral("2026-12-07T10:00:00Z"));
+        QJsonObject data;
+        data.insert(QStringLiteral("command"), command);
+        client.feed(sseFrame(QStringLiteral("session.command"), data));
+
+        QCOMPARE(spy.count(), 1);
+        const SessionCommandInfo parsed = spy.at(0).at(0).value<SessionCommandInfo>();
+        QCOMPARE(parsed.id, QStringLiteral("c-1"));
+        QCOMPARE(parsed.kind, QStringLiteral("minimize"));
+        QCOMPARE(parsed.issuedAt, QStringLiteral("2026-12-07T10:00:00Z"));
+
+        // A frame whose payload has no `command` object is ignored, never emitted empty: the facade
+        // would otherwise act on an empty kind.
+        client.feed(sseFrame(QStringLiteral("session.command"),
+                             QJsonObject{{QStringLiteral("other"), 1}}));
+        QCOMPARE(spy.count(), 1);
+    }
+
     void splitsFramesAtAnyByte()
     {
         const QByteArray frame = sseFrameFromFixture(QStringLiteral("account-state"));
@@ -343,6 +371,7 @@ private slots:
         QSignalSpy closing(&client, &SseClient::closing);
         QSignalSpy accountState(&client, &SseClient::accountState);
         QSignalSpy sessionState(&client, &SseClient::sessionState);
+        QSignalSpy sessionCommand(&client, &SseClient::sessionCommand);
 
         // The transport keep-alive: a comment line, never an event of its own.
         client.feed(QByteArrayLiteral(": ping\n\n"));
@@ -364,6 +393,7 @@ private slots:
         QCOMPARE(closing.count(), 0);
         QCOMPARE(accountState.count(), 0);
         QCOMPARE(sessionState.count(), 0);
+        QCOMPARE(sessionCommand.count(), 0);
     }
 
     // ADR-0105: the hello's `server_time` is exposed for the clock-skew bucket and nothing else.

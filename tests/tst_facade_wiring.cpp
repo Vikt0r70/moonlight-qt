@@ -7905,9 +7905,6 @@ private slots:
             { 200, QByteArrayLiteral("{}"), "an answer with no balance in it" },
             { 401, refusedBody(), "a rejected credential" },
         };
-        // The start hint (SC13) shares the bar for its first ten seconds; this test is about Time
-        // left, so the hint is cleared first.
-        client.hud()->compositor().showStartHint(false);
         for (const Failure& failure : failures) {
             m_fake->answerWallet(failure.status, failure.body);
             const int failedBefore = ticks.failed.load();
@@ -7951,7 +7948,6 @@ private slots:
         // tick can, and it leaves no earlier answer in flight to arrive one step late in the loop.
         QVERIFY(settleIntoTheStream(client, &ticks));
         QCOMPARE(client.hud()->creditMinutes(), qint64(90));
-        client.hud()->compositor().showStartHint(false); // the start hint (SC13) is not under test
         client.hud()->tick();
         QVERIFY2(client.hud()->compositor().composedBottom().isNull(), "ninety minutes shows nothing");
 
@@ -8078,7 +8074,6 @@ private slots:
         QCOMPARE(ticks.failed.load(), 2);
 
         QCOMPARE(client.hud()->creditMinutes(), qint64(1));
-        client.hud()->compositor().showStartHint(false); // the start hint (SC13) is not under test
         client.hud()->tick();
         QVERIFY2(client.hud()->compositor().composedBottom().isNull(),
                  "the seed alone must not show Time left (D-16) - a failed read fires nothing");
@@ -11222,113 +11217,22 @@ private slots:
         emit engine->readyForDeletion();
     }
 
-    // --- the start-of-stream hint (SC13) ---------------------------------------------------------
+    // --- the start-of-stream hint (SC13, ADR-0190 AD-7) -----------------------------------------
 
-    void theStartHintShowsFromConnectionStartedAndExpiresThroughTheHud()
+    /// ADR-0190 AD-7 (supersedes ADR-0172): the facade never turns the hint on, at the stream's
+    /// start, during it, or at its end. The compositor's own hint API stays for other callers and
+    /// is asserted by its own suite; this is the facade's negative pin.
+    void theStartHintNeverShowsDuringAStream()
     {
         auto* engine = new FakeEngineSession;
         SeatHubClient client;
         WalletTicks ticks;
-        std::atomic<qint64> now{1000000};
-        std::atomic<int> published{0};
-        client.hud()->compositor().setClock([&now]() { return now.load(); });
-        client.hud()->setPublisher([&published](SDL_Surface* surface) {
-            if (surface) {
-                ++published;
-                SDL_FreeSurface(surface);
-            }
-            return true;
-        });
         beginStreaming(client, engine, &ticks, 90, 80);
         QVERIFY(!QTest::currentTestFailed());
 
-        QVERIFY(client.hud()->compositor().isStartHintActive());
-        client.hud()->tick();
-        QVERIFY(published.load() >= 1);
-        const QImage withHint = client.hud()->compositor().composedBottom();
-        QVERIFY(!withHint.isNull());
-
-        now += 9999;
-        QVERIFY(client.hud()->compositor().isStartHintActive());
-        now += 2;
         QVERIFY(!client.hud()->compositor().isStartHintActive());
         client.hud()->tick();
-        QVERIFY(client.hud()->compositor().composedBottom() != withHint);
-
-        client.session()->attachSession(nullptr);
-        delete engine;
-    }
-
-    // 04-18 T2 (DS WR-03): pin the facade's seed at the engine's `connectionStarted` - unknown
-    // draws no minutes, a genuine wallet zero draws zero, and a known balance draws its minutes -
-    // read through the compositor's public lines, never by calling its seed setter.
-    void theFirstGreetingLineCarriesTheSeedTheFacadeHolds_data()
-    {
-        QTest::addColumn<QString>("state");
-        QTest::addColumn<int>("homeMinutes");
-        QTest::addColumn<int>("walletMinutes");
-        QTest::addColumn<QString>("expectedFirstLine");
-
-        QTest::newRow("unknown") << "unknown" << 45 << 45 << "Welcome.";
-        QTest::newRow("genuine zero") << "known" << 0 << 0 << "Welcome. 0 min left.";
-        QTest::newRow("known nonzero") << "known" << 45 << 45 << "Welcome. 45 min left.";
-    }
-
-    void theFirstGreetingLineCarriesTheSeedTheFacadeHolds()
-    {
-        QFETCH(QString, state);
-        QFETCH(int, homeMinutes);
-        QFETCH(int, walletMinutes);
-        QFETCH(QString, expectedFirstLine);
-
-        auto* engine = new FakeEngineSession;
-        SeatHubClient client;
-        WalletTicks ticks;
-
-        if (state == QLatin1String("unknown")) {
-            // No known balance yet: restore itself does not wait on the wallet, and the opening
-            // wallet answer stays held through the seed point, so the first line must carry no
-            // minutes rather than the value that arrives later.
-            isolateStore(client);
-            client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
-            armControlPlane(client);
-            m_fake->answerMe(200, accountBody());
-            m_fake->holdNextWalletAnswer();
-            QVERIFY(client.credentialStore()->storeToken(TokenStore::accessTokenName(),
-                                                        QString::fromLatin1(kAccessToken)));
-            client.restoreSession();
-            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
-            QVERIFY2(client.balanceText().isEmpty(), "the unknown row starts with no known balance");
-            client.session()->attachSession(engine);
-            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
-                                                       QStringLiteral("SH-2K2XQ1")));
-            client.beginSession(QStringLiteral("s-live"));
-            emit engine->connectionStarted();
-            QCOMPARE(client.appState(), QStringLiteral("streaming"));
-        }
-        else {
-            beginStreaming(client, engine, &ticks, homeMinutes, walletMinutes);
-            QVERIFY(!QTest::currentTestFailed());
-        }
-
-        QCOMPARE(client.hud()->compositor().startHintLines().first(), expectedFirstLine);
-
-        if (state == QLatin1String("unknown")) {
-            m_fake->releaseHeldWallet();
-        }
-
-        client.session()->attachSession(nullptr);
-        delete engine;
-    }
-
-    void theStartHintIsClearedWhenTheSessionFinishes()
-    {
-        auto* engine = new FakeEngineSession;
-        SeatHubClient client;
-        WalletTicks ticks;
-        beginStreaming(client, engine, &ticks, 90, 80);
-        QVERIFY(!QTest::currentTestFailed());
-        QVERIFY(client.hud()->compositor().isStartHintActive());
+        QVERIFY(!client.hud()->compositor().isStartHintActive());
 
         emit engine->sessionFinished(0);
         QVERIFY(!client.hud()->compositor().isStartHintActive());

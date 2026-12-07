@@ -617,6 +617,30 @@ private slots:
         QCOMPARE(firstDestructions, 1);   // exactly once: no re-release, no double-free
         QVERIFY(secondGuard.isNull());
     }
+    // --- ADR-0190: the five customer command kinds map onto the engine's own combos ----------
+
+    /// ADR-0190 AD-1: a customer command is the shortcut, so exactly these kinds send its letter.
+    /// End is not here: it opens the end question through the facade and sends no key at all.
+    void customerCommandKindsMapOntoTheEnginesOwnCombos_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<char>("letter");
+
+        QTest::newRow("minimize") << QStringLiteral("minimize") << 'D';
+        QTest::newRow("toggle_stats") << QStringLiteral("toggle_stats") << 'S';
+        QTest::newRow("toggle_fullscreen") << QStringLiteral("toggle_fullscreen") << 'X';
+        QTest::newRow("release_input") << QStringLiteral("release_input") << 'Z';
+        // ADR-0190 AD-3: only the five kinds exist; End asks the question and sends no key.
+        QTest::newRow("end_question sends no key") << QStringLiteral("end_question") << '\0';
+        QTest::newRow("an unknown kind sends no key") << QStringLiteral("reboot") << '\0';
+    }
+
+    void customerCommandKindsMapOntoTheEnginesOwnCombos()
+    {
+        QFETCH(QString, kind);
+        QFETCH(char, letter);
+        QCOMPARE(seathub::specialComboLetterForCommand(kind), letter);
+    }
 };
 
 QTEST_MAIN(TstEngineSeam)

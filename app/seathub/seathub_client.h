@@ -724,6 +724,11 @@ private slots:
     /// not wait out its own interval. The poll stays running as the fallback and the source of
     /// truth; this frame is never applied to any other state - `handleSessionState()` is.
     void handleSseSessionState(const SessionInfo& session);
+    /// ADR-0190 AD-2/AD-3 (HUB-03/HUB-04): one customer control RentaHub sent, re-emitted on this
+    /// customer's own live session topic. Acted on only for the attempt currently being connected,
+    /// and only once per command id; `end_question` opens the existing end question and sends no
+    /// key, the other four push the engine's own shortcut combo.
+    void handleSseSessionCommand(const SessionCommandInfo& command);
     /// `SseClient::pausedChanged` (D-04, D-06, L5): starts or stops the 10 s fallback read.
     void handleSsePaused(bool paused);
     /// `SseClient::liveUpdatesLostChanged` (R7): shows or hides the live-updates indicator.
@@ -1369,6 +1374,11 @@ private:
     bool m_endChoiceHold = false;
     /// CUST-22 / ADR-0176: one claim and one local stop per answered attempt.
     bool m_endDispatchedForAttempt = false;
+    /// ADR-0190 AD-3: the command ids already acted on for the attempt now running, so a repeat
+    /// delivery within the 10 s command life is not re-acted. Bounded: a handful arrive per rental,
+    /// and a fresh attempt starts a fresh set (`beginSession()`). The cap is a guard against a
+    /// misbehaving server, never a limit a real rental reaches.
+    QSet<QString> m_sessionCommandIds;
     /// CUST-22 / ADR-0176: one local stop per answered attempt, requested only after the End POST
     /// has been dispatched by `TeardownController` on its network thread.
     bool m_endStopRequested = false;

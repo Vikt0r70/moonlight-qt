@@ -30,6 +30,7 @@
 #include "reporting_consent.h"
 #include "session_lifecycle.h"
 #include "engine_session.h"
+#include "end_choice_trigger.h"
 #include "settings_bridge.h"
 #include "stream_record.h"
 #include "stream_stats.h"
@@ -764,6 +765,7 @@ SeatHubClient::SeatHubClient(QObject* parent)
     // once, so connecting speeds up on push; the poll keeps running as the fallback and the
     // source of truth (Task 2).
     connect(m_sse, &SseClient::sessionState, this, &SeatHubClient::handleSseSessionState);
+    connect(m_sse, &SseClient::sessionCommand, this, &SeatHubClient::handleSseSessionCommand);
 
     // 06.4/ADR-0067, D-04/D-06 (L5): the fallback read starts and stops with the channel's own
     // paused state. The indicator is separate (R7): it follows a missing `stream.hello`, not this.
@@ -1091,6 +1093,9 @@ void SeatHubClient::beginSession(const QString& sessionId)
     m_endDispatchedForAttempt = false;
     m_endStopRequested = false;
     m_engineFailed = false;
+    // ADR-0190 AD-3: a command id belongs to one attempt, so a repeated id from a previous rental
+    // can never suppress this one's command.
+    m_sessionCommandIds.clear();
     m_engineLaunchReason = EngineLaunchReason::Started;
     if (!m_playSummaryPending) {
         m_stepTimings.clear();
@@ -4016,13 +4021,6 @@ void SeatHubClient::handleConnectionStarted()
     // registered; the 1 Hz heartbeat re-publishes and the stream picks Time left up on its first
     // eligible read.
     m_hud.beginSession();
-    // CUST-25 / ADR-0172: the greeting carries this session's own known server balance, the same
-    // value/known pair Time left is seeded from below (never a separate read, never derived from
-    // time). Unknown stays the compositor's -1 sentinel and draws no minutes sentence at all.
-    m_hud.compositor().setStartHintMinutes(m_balanceKnown ? m_balanceMinutes : -1);
-    // SC13: the start hint shows for 10 seconds in the HUD's Time left slot; the HUD's 1 Hz
-    // heartbeat publishes it and hides it again when it expires.
-    m_hud.compositor().showStartHint(true);
 
     // WR-04: the moment the stream truly begins is the right anchor for the first decoder
     // segment's own duration - not the facade's `beginSession()`, which can run well before the
@@ -4126,7 +4124,8 @@ void SeatHubClient::handleSessionFinished(int portTestResult)
     m_sampler->finish();
     // D-56: the duration timer stops here, which is the interval the plan specifies.
     m_hud.endSession();
-    m_hud.compositor().showStartHint(false);
+    // ADR-0190 AD-3: the attempt is over, so its command ids go with it.
+    m_sessionCommandIds.clear();
 
     // Moonlight's own message for this stream, when held, is the only text (ADR-0091).
     if (portTestResult != 0 && portTestResult != -1 && m_failure.isEmpty()
@@ -4801,6 +4800,55 @@ void SeatHubClient::handleSseSessionState(const SessionInfo& session)
         return;
     }
     onClientThread(m_pairing, [this]() { m_pairing->pollNow(); });
+}
+
+void SeatHubClient::handleSseSessionCommand(const SessionCommandInfo& command)
+{
+    // ADR-0190 AD-2/AD-3: one customer control, arriving on this account's live session topic.
+    // Handled on the facade's own thread, where `m_sessionId` and the attached engine live.
+    onClientThread(this, [this, command]() {
+        // No attempt being connected: a command nobody is waiting for is not acted on. The frame
+        // carries no session id of its own (ADR-0190 AD-2 freezes the wire shape at
+        // `{command:{id,kind,issued_at}}`), so the reachable guard is "this client has an attempt";
+        // the server only emits onto `session:{live_session_id}`, which is this attempt's topic.
+        if (m_sessionId.isEmpty()) {
+            return;
+        }
+        if (m_sessionCommandIds.contains(command.id)) {
+            // ADR-0190 AD-3: acted on once. A repeat delivery within the command's 10 s life is
+            // not re-acted.
+            return;
+        }
+        EngineSession* engine = m_session
+                ? qobject_cast<EngineSession*>(m_session->upstreamSession())
+                : nullptr;
+        if (engine == nullptr) {
+            return;
+        }
+        // Recorded only when there is an engine to act through, so a command that arrived before
+        // the handoff is not counted as handled if it can still be acted on later.
+        if (m_sessionCommandIds.size() >= 32) {
+            m_sessionCommandIds.clear();
+        }
+        m_sessionCommandIds.insert(command.id);
+
+        if (command.kind == QStringLiteral("end_question")) {
+            // ADR-0190 AD-1: the same question the Q opens, over the running stream. It ends
+            // nothing on its own and sends no key; the queued hop is the one the quit-key hook
+            // uses (ADR-0169/ADR-0176), so it runs at the engine's own event points.
+            seathub::queueEndChoice(engine);
+            return;
+        }
+        const char letter = seathub::specialComboLetterForCommand(command.kind);
+        if (letter == '\0') {
+            // Not one of the five frozen kinds: ignored, never guessed at (ADR-0190 AD-2).
+            return;
+        }
+        // ADR-0190 AD-1 / ADR-0044: act as the customer's own Ctrl+Alt+Shift+<letter> shortcut. The
+        // adapter only pushes the synthetic key, so the engine's own matcher does the acting and
+        // `app/streaming/` stays unmodified.
+        engine->sendSpecialCombo(letter);
+    });
 }
 
 void SeatHubClient::handleSsePaused(bool paused)

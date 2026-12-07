@@ -65,6 +65,25 @@ struct AccountStateInfo
 // Crosses a QSignalSpy/queued-connection boundary the same way `SessionInfo` already does.
 Q_DECLARE_METATYPE(AccountStateInfo)
 
+/// `session.command` (ADR-0190 AD-2): one customer control RentaHub sent, as the control plane
+/// re-emits it on this customer's own live `session:{id}` topic. The frame is
+/// `{"command":{"id","kind","issued_at"}}`; `kind` is one of the five frozen values and is left
+/// unvalidated here, because "which kinds this build acts on" belongs with the action, not the
+/// wire parser. Defensive like `SessionInfo::parse`: a command with no id or no kind reads as
+/// nothing to act on, never a crash.
+struct SessionCommandInfo
+{
+    /// The server's own row id. RentaPC acts on one id once (ADR-0190 AD-3).
+    QString id;
+    /// `end_question` | `toggle_stats` | `toggle_fullscreen` | `minimize` | `release_input`.
+    QString kind;
+    /// The server's `issued_at`, evidence only; the client never compares it to its own clock.
+    QString issuedAt;
+
+    static bool parse(const QJsonObject& command, SessionCommandInfo* out);
+};
+Q_DECLARE_METATYPE(SessionCommandInfo)
+
 /// One connection's frame reader and the connection's own state machine (Task 2: L3-L5,
 /// ADR-0067). Owns no `QNetworkAccessManager` of its own - `openAccountStream()` on the
 /// `ControlPlaneClient` given to `setControlPlane()` opens each attempt, on its own manager, so
@@ -194,6 +213,9 @@ signals:
     /// `session.state`, parsed by the same `SessionInfo::parse` the REST routes use - one parser,
     /// so the two can never disagree.
     void sessionState(const SessionInfo& session);
+    /// `session.command` (ADR-0190 AD-2, HUB-03/HUB-04): one customer control, emitted once per
+    /// frame the server sends. The facade owns the session guard and the act-once rule.
+    void sessionCommand(const SessionCommandInfo& command);
 
 private:
     void processLine(const QByteArray& line);

@@ -218,7 +218,11 @@ void MoonlightEngineSession::run(QWindow* window)
     });
     SDL_AddEventWatch(&seathub::EndChoiceDialog::watchEvent, nullptr);
 
+    // ADR-0190: a customer command may push a synthetic combo; an event pushed with no loop to read
+    // it would otherwise be consumed by the next stream.
+    m_streaming = true;
     m_engine->exec(window);
+    m_streaming = false;
 
     SDL_DelEventWatch(&seathub::EndChoiceDialog::watchEvent, nullptr);
     seathub::EndChoiceDialog::endRun();
@@ -378,4 +382,35 @@ bool MoonlightEngineSession::publishOverlaySurface(SDL_Surface* surface)
     // `connectionStarted`, which is before the engine creates its stream window (D-01).
     manager.setOverlayState(Overlay::OverlayStatusUpdate, true);
     return manager.updateOverlaySurface(Overlay::OverlayStatusUpdate, surface);
+}
+
+void MoonlightEngineSession::sendSpecialCombo(char letter)
+{
+    // ADR-0190 AD-1: the same key combination the customer could press, pushed onto SDL's queue.
+    // The engine's own matcher (`app/streaming/input/keyboard.cpp`) tests `keysym.sym` and then
+    // `keysym.scancode`, and only acts on a non-repeat PRESS carrying all three modifiers, so the
+    // event is built to match exactly what a real Ctrl+Alt+Shift+letter press produces. The letter
+    // table's syms are lower case (`SDLK_d`), and the scancode is derived from the sym.
+    if (!m_streaming) {
+        qCWarning(seathubEngine) << "special combo" << letter
+                                 << "ignored: no engine event loop is reading events";
+        return;
+    }
+
+    const char lower = (letter >= 'A' && letter <= 'Z') ? char(letter - 'A' + 'a') : letter;
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_KEYDOWN;
+    event.key.timestamp = 0;
+    event.key.windowID = 0;
+    event.key.state = SDL_PRESSED;
+    event.key.repeat = 0;
+    event.key.keysym.sym = static_cast<SDL_Keycode>(lower);
+    event.key.keysym.scancode = SDL_GetScancodeFromKey(event.key.keysym.sym);
+    event.key.keysym.mod = KMOD_CTRL | KMOD_ALT | KMOD_SHIFT;
+
+    if (SDL_PushEvent(&event) < 0) {
+        qCWarning(seathubEngine) << "special combo" << letter
+                                 << "was refused by SDL:" << SDL_GetError();
+    }
 }

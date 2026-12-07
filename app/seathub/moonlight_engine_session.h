@@ -114,6 +114,13 @@ public:
     void stopAfterEndDispatched() override;
     bool publishOverlaySurface(SDL_Surface* surface) override;
 
+    /// ADR-0190 AD-1 (HUB-03/HUB-04): push one synthetic Ctrl+Alt+Shift+<letter> keydown, the
+    /// engine's own combo. No-op unless the stream is running: an event pushed with no engine loop
+    /// to read it would act on the NEXT stream. `SDL_PushEvent` is SDL's documented thread-safe
+    /// call, and this adapter runs on the same thread its `run()` blocks, so the facade may call it
+    /// directly.
+    void sendSpecialCombo(char letter) override;
+
 public slots:
     /// CUST-22 / ADR-0176: shows the one end question. A slot because the in-stream Q hook and the
     /// Qt-thread callers both reach it through a queued invocation - the engine blocks its thread
@@ -144,4 +151,6 @@ private:
 
     PairedHostPtr m_host;
     Session* m_engine = nullptr;
+    /// True only between `run()` entering and leaving the engine's own event loop (ADR-0190).
+    bool m_streaming = false;
 };

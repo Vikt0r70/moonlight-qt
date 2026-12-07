@@ -656,6 +656,30 @@ void SseClient::dispatchFrame()
             emit sessionState(info);
         }
     }
+    else if (eventType == "session.command") {
+        // ADR-0190 AD-2: one customer control, re-emitted on this customer's own live session
+        // topic. A frame with no command - or one with no id or kind - is ignored here; which
+        // kinds act, and whether an id was already acted on, belongs to the facade.
+        SessionCommandInfo command;
+        if (SessionCommandInfo::parse(data.value(QStringLiteral("command")).toObject(), &command)) {
+            emit sessionCommand(command);
+        }
+    }
     // Anything else (`agent.wake`, `rig.state`, a future event type this build predates) is not
     // SeatHub's to act on - ignored, exactly like an unrecognised field name above.
+}
+
+bool SessionCommandInfo::parse(const QJsonObject& command, SessionCommandInfo* out)
+{
+    // Defensive like `SessionInfo::parse`: a malformed or partial object reads as "nothing to act
+    // on". `issued_at` is evidence only and may be absent without making the command unusable.
+    const QString id = command.value(QStringLiteral("id")).toString();
+    const QString kind = command.value(QStringLiteral("kind")).toString();
+    if (id.isEmpty() || kind.isEmpty()) {
+        return false;
+    }
+    out->id = id;
+    out->kind = kind;
+    out->issuedAt = command.value(QStringLiteral("issued_at")).toString();
+    return true;
 }
