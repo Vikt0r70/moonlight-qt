@@ -48,13 +48,19 @@ Item {
                                          ? String(root.client.queuePlaceText) : ""
     readonly property string queuePlaceArabic: root.client && root.client.queuePlaceTextArabic
                                                ? String(root.client.queuePlaceTextArabic) : ""
-    // ADR-0189 AD-3: only an attempt that began as a Resume shows Keep hold and End hold. A
-    // customer who still holds a PC but pressed an ordinary Play sees Cancel like everyone else.
+    // ADR-0202 AD-1: an attempt that began as a warm Resume shows no control at all while it
+    // connects. An ordinary Play (even one with a hold still open) shows Cancel like everyone else.
     readonly property bool resumeFromHold: root.client && root.client.connectingFromHold === true
 
     Column {
         id: column
-        anchors.centerIn: parent
+        // D3 (0.1.47): the column is placed from its top against the height it has when no place
+        // text is showing (the queue slot below always reserves its lines), never against the live
+        // height. A place line that wraps past its reserve therefore grows downward instead of
+        // re-centring the screen under the customer's finger.
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: parent.top
+        anchors.topMargin: Math.max(0, (parent.height - column.implicitHeight) / 2)
         spacing: Metrics.s6
         width: Math.min(parent.width - Metrics.s16, 420)
 
@@ -71,38 +77,63 @@ Item {
         // CUST-21/ADR-0171 (copy.md:666-669): the customer's own place in the queue, under the
         // stepper. It is the server's latest answer - never an ETA, the queue's length or another
         // customer's place - and the Arabic line sits under the English one in the same
-        // non-mirrored layout (ADR-0043). Empty means no element and no gap.
-        Column {
-            id: queuePlaceRow
-            objectName: "queuePlace"
+        // non-mirrored layout (ADR-0043). D3 (0.1.47): the slot keeps room for one English and one
+        // Arabic line on an ordinary Play, so Cancel stays where it is when the place arrives; the
+        // row itself still appears only while it holds text, and a failed screen or a warm Resume
+        // reserves nothing.
+        Item {
+            id: queuePlaceSlot
+            objectName: "queuePlaceSlot"
             width: parent.width
-            spacing: Metrics.s2
-            visible: root.queuePlace.length > 0
+            height: queuePlaceSlot.reservesLines
+                    ? queueMeasure.implicitHeight * 2 + Metrics.s2
+                    : queuePlaceRow.implicitHeight
 
+            readonly property bool reservesLines: !root.failed && !root.resumeFromHold
+
+            // The one measurement the reserve uses: body text at the deck's line height. Hidden
+            // items take no space in the column, so this is a reading, not a layout element.
             Text {
-                objectName: "queuePlaceLine"
-                width: parent.width
-                text: root.queuePlace
-                wrapMode: Text.Wrap
-                color: Tokens.foregroundDefault
+                id: queueMeasure
+                visible: false
+                text: "Ag"
                 font.family: Tokens.fontSansDefault
                 font.pixelSize: Metrics.fontBody
                 lineHeight: 1.4
             }
 
-            Text {
-                objectName: "queuePlaceArabic"
+            Column {
+                id: queuePlaceRow
+                objectName: "queuePlace"
                 width: parent.width
-                visible: text.length > 0
-                text: root.queuePlaceArabic
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                horizontalAlignment: Text.AlignLeft
-                LayoutMirroring.enabled: false
-                color: Tokens.foregroundDefault
-                font.family: Tokens.fontArabicDefault
-                font.pixelSize: Metrics.fontBody
-                lineHeight: 1.4
+                spacing: Metrics.s2
+                visible: root.queuePlace.length > 0
+
+                Text {
+                    objectName: "queuePlaceLine"
+                    width: parent.width
+                    text: root.queuePlace
+                    wrapMode: Text.Wrap
+                    color: Tokens.foregroundDefault
+                    font.family: Tokens.fontSansDefault
+                    font.pixelSize: Metrics.fontBody
+                    lineHeight: 1.4
+                }
+
+                Text {
+                    objectName: "queuePlaceArabic"
+                    width: parent.width
+                    visible: text.length > 0
+                    text: root.queuePlaceArabic
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignLeft
+                    LayoutMirroring.enabled: false
+                    color: Tokens.foregroundDefault
+                    font.family: Tokens.fontArabicDefault
+                    font.pixelSize: Metrics.fontBody
+                    lineHeight: 1.4
+                }
             }
         }
 
@@ -235,8 +266,8 @@ Item {
             font.pixelSize: Metrics.fontSm
         }
 
-        // While it is still going: the one way out of a wait. A real control (audit F3). On a Resume
-        // session ADR-0187 AD-2 replaces it with the two hold choices below.
+        // While it is still going: the one way out of a wait. A real control (audit F3). A warm
+        // Resume shows no control at all (ADR-0202: the held PC is already on and never queues).
         SeatHubButton {
             id: cancelButton
             objectName: "cancelButton"
@@ -247,28 +278,6 @@ Item {
 
             // ADR-0187 AD-1: a strict cancel before the engine, not the End question.
             onClicked: root.client.cancelConnecting(Window.window)
-        }
-
-        SeatHubButton {
-            id: keepHoldButton
-            objectName: "keepHoldButton"
-            width: parent.width
-            variant: "ghost"
-            visible: !root.failed && root.resumeFromHold
-            text: qsTr("Keep hold")
-
-            onClicked: root.client.keepHoldAndCancel(Window.window)
-        }
-
-        SeatHubButton {
-            id: endHoldButton
-            objectName: "endHoldButton"
-            width: parent.width
-            variant: "ghost"
-            visible: !root.failed && root.resumeFromHold
-            text: qsTr("End hold")
-
-            onClicked: root.client.endHoldAndCancel(Window.window)
         }
 
         // v2.0 03-06 (REQ-CUST01, DD-6): only the combined PC-problem outcome (copy.md row 652) offers

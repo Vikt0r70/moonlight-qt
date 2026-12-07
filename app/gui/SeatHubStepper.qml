@@ -42,7 +42,7 @@ Item {
     ]
 
     readonly property var stageSentences: [
-        qsTr("Getting the rig ready. Usually a few seconds."),
+        qsTr("Getting the rig ready."),
         qsTr("Pairing your client with the rig. Usually a few seconds."),
         ""
     ]

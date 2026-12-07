@@ -1074,6 +1074,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // dismissed before any per-attempt flag is cleared. Nothing from it may bleed into this Play.
     seathub::dismissEndChoice();
     setAttachedSessionEnded(false);
+    m_attemptEndedByCancel = false; // 04-29 (D1): a new attempt was not ended by a Cancel.
     m_cancelRequested = false; // CR-01: a new attempt starts un-cancelled.
     m_cancelStopRequested = false; // CR-01/WR-01: and its engine has not been stopped yet.
     // ADR-0074 HI02/HI06: the delivered-time clock is bound to this app's own new session and the
@@ -1275,6 +1276,8 @@ void SeatHubClient::setAttachedSession(const QString& sessionId)
     m_sessionId = sessionId;
     if (sessionId.isEmpty()) {
         m_sessionEnded = false;
+        // 04-29 (D1): with no session attached there is no cancelled attempt for Play to skip.
+        m_attemptEndedByCancel = false;
     }
 }
 
@@ -2445,6 +2448,11 @@ bool SeatHubClient::endAttachedSessionBeforePlay()
     if (m_sessionId.isEmpty() || m_streamStarted) {
         return false;
     }
+    // 04-29 (D1, T-04-84): an attempt the customer's own Cancel already ended has nothing to end
+    // here - except when an End for it is still queued or unconfirmed, which the server still needs.
+    if (m_attemptEndedByCancel && !m_endOutbox.hasQueued(m_sessionId) && !hasUnconfirmedEnd(m_sessionId)) {
+        return false;
+    }
     setRetryBusy(true);
     if (m_teardownGuard.markStarted()) {
         // T026 / E20: a pre-stream End already saved for this session is asked again exactly as it
@@ -2855,7 +2863,6 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                     // The session became ACTIVE first: only the customer's answer on the one End
                     // dialog may post `/end`. The strict record is dropped; no hold is touched.
                     m_endOutbox.removeCancel(sessionId, accountId);
-                    m_endHoldAfterCancel.clear();
                     // CR-01: the server says a session is ACTIVE, so this is no longer a strict
                     // cancel; the customer's own answer on the End question takes over.
                     m_cancelRequested = false;
@@ -2866,7 +2873,6 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                     // The server may still own the session: show the copy.md line and keep the
                     // record for the next launch. Nothing is claimed about the hold.
                     m_cancelUnconfirmed = true;
-                    m_endHoldAfterCancel.clear();
                     emit cancelUnconfirmedChanged();
                     // CR-01: nothing new may start for this attempt, and an engine that already
                     // did stops here. No End is posted: the server's answer is unknown.
@@ -2879,6 +2885,9 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                 // branch exactly, minus the End - a cancel sends nothing more. ADR-0189 AD-4: the
                 // attempt is ended, so a late host or pairing answer for it is refused.
                 setAttachedSessionEnded(true);
+                // 04-29 (D1): the attempt ended by the customer's own confirmed Cancel, so Play's
+                // pre-Play End step has nothing to end for it (a stray `/end` otherwise).
+                m_attemptEndedByCancel = true;
                 cancelPairingBeforeJournalClose(m_pairing);
                 finishPlay(QStringLiteral("cancelled"), QStringLiteral("cancelled"),
                            m_lastFailedStep);
@@ -2891,7 +2900,6 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                 setHomeStatus(QString::fromLatin1(kHomeReady));
                 setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
                                         : QString::fromLatin1(kStateHome));
-                afterCancelConfirmed();
             });
         });
 }
@@ -3027,60 +3035,6 @@ void SeatHubClient::endHold()
                 }
                 raiseFailure(SeatHubFailure::local(
                     QStringLiteral("We couldn't end this hold. Try again in a moment.")));
-            });
-        });
-}
-
-void SeatHubClient::keepHoldAndCancel(QWindow* owner)
-{
-    // Keep hold: the strict Cancel and nothing else. The hold stays exactly as it was.
-    m_endHoldAfterCancel.clear();
-    cancelConnecting(owner);
-}
-
-void SeatHubClient::endHoldAndCancel(QWindow* owner)
-{
-    // End hold: strict Cancel first. The hold end is sent only from `afterCancelConfirmed()`, so a
-    // cancel that cannot be confirmed never releases the hold.
-    m_endHoldAfterCancel = m_returnHoldId;
-    cancelConnecting(owner);
-}
-
-void SeatHubClient::afterCancelConfirmed()
-{
-    const QString holdId = m_endHoldAfterCancel;
-    m_endHoldAfterCancel.clear();
-    if (holdId.isEmpty()) {
-        return;
-    }
-    m_controlPlane->endHold(
-        holdId, [this, holdId](ControlPlaneClient::EndHoldOutcome outcome, const QString& error,
-                               const QString& reference) {
-            onClientThread(this, [this, holdId, outcome, reference]() {
-                if (outcome == ControlPlaneClient::EndHoldOutcome::Ended
-                    || outcome == ControlPlaneClient::EndHoldOutcome::NotFound) {
-                    if (m_returnHoldId == holdId) {
-                        applyReturnHold(ReturnHoldInfo());
-                    }
-                    // ADR-0187 AD-2 / copy.md: a hold the customer ended from Connecting leaves the
-                    // frozen hold-ended sentence on Home; the card disappearing is the state.
-                    SeatHubFailure ended = SeatHubFailure::local(
-                        QStringLiteral("This hold has ended. No new session was started."));
-                    ended.reference = reference;
-                    m_failure = ended.toVariantMap();
-                    emit failureChanged();
-                    setHomeStatus(QString::fromLatin1(kHomeRefused));
-                    fetchAccountStateFallback();
-                    return;
-                }
-                // The Cancel was confirmed but the hold end was not: keep the card and say exactly
-                // that, with the server's reference when it gave one.
-                SeatHubFailure unconfirmed = SeatHubFailure::local(
-                    QStringLiteral("Connection cancelled. We couldn't confirm that the hold ended."));
-                unconfirmed.reference = reference;
-                m_failure = unconfirmed.toVariantMap();
-                emit failureChanged();
-                setHomeStatus(QString::fromLatin1(kHomeRefused));
             });
         });
 }
@@ -3534,6 +3488,12 @@ void SeatHubClient::applyRestoreResult(const ControlPlaneResult& result)
     // C-ENDING: a saved End outranks the offline notice.
     updateHomeStatusForEndOutbox();
     setAppState(QString::fromLatin1(kStateHome));
+    // 04-29 (D8): the credential is kept, so the identity is still worth reading. The failed
+    // restore's own read left `accountStatus` with no identity, and Home would hold Play in its
+    // loading state for ever; one retry and the account channel settle it either way - an answer
+    // unlocks Play, a second failure shows the error (never `loading`).
+    onClientThread(m_sse, [this]() { m_sse->start(); });
+    readAccount();
 }
 
 void SeatHubClient::setAccount(const AccountInfo& account)
@@ -4555,12 +4515,30 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         // locally; teardown follows from `handleReadyForDeletion()`.
         if (session.id.isEmpty() || session.id == m_sessionId) {
             setAttachedSessionEnded(true);
+            // 04-29 (D1): this frame ended the attempt while the customer's Cancel was in flight,
+            // so it is that cancelled attempt ending. A later Play must not re-end it.
+            if (cancelTapped) {
+                m_attemptEndedByCancel = true;
+            }
         }
         m_liveness->stop();
         if (m_session->active() || m_appState == QLatin1String(kStateStreaming)) {
-            finishPlay(QStringLiteral("server_ended"), QStringLiteral("ok"), QStringLiteral("stream"));
-            // The engine is running: it stops it, and its own end path carries the customer home.
-            m_session->interrupt();
+            if (cancelTapped) {
+                // 04-29 (WR-F6-01): the cancelled attempt's own terminal frame, with its engine
+                // running. Stop that engine once and take the same neutral Home route as the
+                // confirmed Cancel, never the `server_ended` failure over the customer's press.
+                interruptCancelledEngine();
+                m_sessionChannel->close();
+                resetConnecting();
+                setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
+                                        : QString::fromLatin1(kStateHome));
+            }
+            else {
+                finishPlay(QStringLiteral("server_ended"), QStringLiteral("ok"),
+                           QStringLiteral("stream"));
+                // The engine is running: it stops it, and its own end path carries the customer home.
+                m_session->interrupt();
+            }
         }
         else if (connectingSession()) {
             // No engine has started, so there is nothing to interrupt and the customer would sit on a

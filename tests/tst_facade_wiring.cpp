@@ -163,9 +163,13 @@ namespace seathub {
 int g_showEndChoiceCalls = 0;
 int g_dismissEndChoiceCalls = 0;
 bool g_showEndChoiceRefuse = false;
-bool showEndChoiceOnQtOwner(QWindow*, const std::function<void(bool)>&)
+/// 04-29 T2: the last answer a route handed the (stubbed) End question, so a test can answer it the
+/// way the dialog does after the customer has chosen.
+std::function<void(bool)> g_endChoiceAnswer;
+bool showEndChoiceOnQtOwner(QWindow*, const std::function<void(bool)>& answer)
 {
     ++g_showEndChoiceCalls;
+    g_endChoiceAnswer = answer;
     return !g_showEndChoiceRefuse;
 }
 void dismissEndChoice()
@@ -476,6 +480,14 @@ public:
         QMutexLocker lock(&m_mutex);
         m_playQueue.append(qMakePair(status, body));
     }
+    /// 04-29 T2 (D8): answers for the next `GET /api/me` reads, one each and in the order queued.
+    /// Used up, `answerMe()`'s answer applies again - the restore that fails and the retry that
+    /// follows it need two different answers.
+    void queueMe(int status, const QByteArray& body)
+    {
+        QMutexLocker lock(&m_mutex);
+        m_meQueue.append(qMakePair(status, body));
+    }
     /// The `Idempotency-Key` of every `POST /api/sessions` so far, in order.
     QList<QByteArray> playIdempotencyKeys() const
     {
@@ -782,6 +794,11 @@ protected:
             }
             meStatus = m_meStatus;
             meBody = m_meBody;
+            if (path == QLatin1String("/api/me") && !m_meQueue.isEmpty()) {
+                const QPair<int, QByteArray> queued = m_meQueue.takeFirst();
+                meStatus = queued.first;
+                meBody = queued.second;
+            }
             walletStatus = m_walletStatus;
             walletBody = m_walletBody;
             logoutStatus = m_logoutStatus;
@@ -1002,6 +1019,7 @@ private:
     int m_playStatus = 201;
     QByteArray m_playBody;
     QList<QPair<int, QByteArray>> m_playQueue;
+    QList<QPair<int, QByteArray>> m_meQueue;
     QList<QByteArray> m_playKeys;
     int m_meStatus = 200;
     QByteArray m_meBody;
@@ -8667,80 +8685,6 @@ private slots:
         QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
     }
 
-    void keepHoldDuringResumeConnectingNeverStartsTheEngine()
-    {
-        SeatHubClient client;
-        client.setReconnectJitterProvider([]() { return 0.0; });
-        isolateStore(client);
-        reachHome(client, 90);
-
-        ReturnHoldInfo hold;
-        hold.holdId = QStringLiteral("h-1111");
-        hold.kind = QStringLiteral("free");
-        client.setReturnHoldForTests(hold);
-
-        m_fake->answerResume(201, QByteArrayLiteral(
-            "{\"id\":\"s-first\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
-            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
-            "\"return_hold_id\":\"h-1111\"}"));
-        client.resumeHold();
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
-
-        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
-        client.keepHoldAndCancel(nullptr);
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
-
-        const int before = g_engineCreateCalls;
-        QVERIFY(QMetaObject::invokeMethod(
-            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-first")),
-            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
-        QVERIFY(QMetaObject::invokeMethod(
-            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("late-uuid"))));
-
-        QCOMPARE(g_engineCreateCalls, before);
-        QCOMPARE(client.appState(), QStringLiteral("home"));
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/end")), 0);
-        QCOMPARE(client.hasReturnHold(), true);
-    }
-
-    void endHoldDuringResumeConnectingSendsOneHoldEndAndNoEngine()
-    {
-        SeatHubClient client;
-        client.setReconnectJitterProvider([]() { return 0.0; });
-        isolateStore(client);
-        reachHome(client, 90);
-
-        ReturnHoldInfo hold;
-        hold.holdId = QStringLiteral("h-1111");
-        hold.kind = QStringLiteral("free");
-        client.setReturnHoldForTests(hold);
-
-        m_fake->answerResume(201, QByteArrayLiteral(
-            "{\"id\":\"s-first\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
-            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
-            "\"return_hold_id\":\"h-1111\"}"));
-        client.resumeHold();
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
-
-        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
-        m_fake->answerEndHold(204);
-        client.endHoldAndCancel(nullptr);
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
-        QTRY_COMPARE_WITH_TIMEOUT(
-            m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/end")), 1, 10000);
-
-        const int before = g_engineCreateCalls;
-        QVERIFY(QMetaObject::invokeMethod(
-            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-first")),
-            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
-        QVERIFY(QMetaObject::invokeMethod(
-            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("late-uuid"))));
-
-        QCOMPARE(g_engineCreateCalls, before);
-        QCOMPARE(client.appState(), QStringLiteral("home"));
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/end")), 1);
-    }
-
     void aNewPlayAfterAConfirmedCancelStillStartsItsEngine()
     {
         SeatHubClient client;
@@ -8838,6 +8782,209 @@ private slots:
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
     }
 
+    // --- 04-29 T2: Play after a Cancel (D1, T-04-84) ------------------------------------------
+
+    void aPlayAfterAConfirmedCancelSendsNoEnd()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerCancel(200);
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+
+        // Play right after: the attempt the customer cancelled is over. Asking for a new session
+        // must not re-end it, which would post a stray `/end` for a live allocation (D1).
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-after-cancel\"}"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-after-cancel"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void aPlayAfterACancelledFrameSendsNoEnd()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        // The Cancel is still in flight when the server's own terminal frame arrives: the frame is
+        // the proof the attempt ended, so a later Play has nothing to end.
+        m_fake->holdNextCancelAnswer();
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleSessionState", Qt::DirectConnection,
+                                          Q_ARG(SessionInfo, sessionIn(QStringLiteral("CANCELLED")))));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        m_fake->releaseHeldCancel(409);
+        QTest::qWait(200);
+
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-after-frame\"}"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-after-frame"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void anUnconfirmedCancelKeepsConnectingAndPlayAsksForNothing()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        // The server never answered the Cancel, so it may still own `s-stages`. Play must not
+        // slip past that: the attempt is unresolved, and the new flag may never open this gate.
+        m_fake->answerCancel(0);
+        client.cancelConnecting(nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 15000);
+
+        m_fake->answerEnd(200);
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-after-unconfirmed\"}"));
+        client.start();
+        QTest::qWait(500);
+        // The unconfirmed Cancel leaves Connecting up with its own line; Play is a no-op there.
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QVERIFY2(m_fake->playIdempotencyKeys().isEmpty(),
+                 "an unresolved Cancel must keep Play from asking for a second session");
+    }
+
+    void aPlayAfterAnUnconfirmedCancelAndAnUnsentEndResendsThatEndFirst()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerCancel(0);
+        client.cancelConnecting(nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 15000);
+
+        // The customer's way off the unconfirmed Cancel: the End question, answered "Stop now".
+        // Its End cannot reach the server, so it is saved for the next Play to re-send first.
+        m_fake->answerEnd(0);
+        QVERIFY(client.requestEndChoice(nullptr));
+        QVERIFY(seathub::g_endChoiceAnswer);
+        seathub::g_endChoiceAnswer(false);
+        QTRY_VERIFY_WITH_TIMEOUT(client.hasSavedEnd(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+
+        // The saved End goes out before this Play's allocation, in the fake's own request order.
+        m_fake->answerEnd(200);
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-after-the-saved-end\"}"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-after-the-saved-end"));
+
+        const QStringList paths = m_fake->requestPaths();
+        const int endIndex = paths.lastIndexOf(QStringLiteral("/api/sessions/s-stages/end"));
+        const int playIndex = paths.lastIndexOf(QStringLiteral("/api/sessions"));
+        QVERIFY2(endIndex >= 0, "the saved End must be re-sent");
+        QVERIFY2(playIndex > endIndex,
+                 "the saved End must be sent before the Play asks for a new session");
+    }
+
+    void aCancelledFrameWhileTheEngineRunsStopsItOnceAndGoesHome()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        auto cleanup = qScopeGuard([&]() {
+            emit engine->readyForDeletion();
+            client.session()->attachSession(nullptr);
+            delete engine;
+        });
+
+        m_fake->holdNextCancelAnswer();
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QVERIFY(client.session()->start(nullptr));
+        QCOMPARE(engine->runs.size(), 1);
+
+        // The server's terminal frame lands before the Cancel's own answer, with the engine
+        // running. That frame is the cancelled attempt ending: stop it once, go Home, and never
+        // raise the `server_ended` failure over the Cancel the customer just pressed.
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleSessionState", Qt::DirectConnection,
+                                          Q_ARG(SessionInfo, sessionIn(QStringLiteral("CANCELLED")))));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(engine->interrupts.load(), 1);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        m_fake->releaseHeldCancel(200);
+    }
+
+    // --- 04-29 T2: a failed restore must not leave Play loading (D8) --------------------------
+
+    void aFailedRestoreRetriesTheAccountSoPlayIsNotStuckLoading()
+    {
+        SeatHubClient client;
+        QString tokenPath;
+        QVERIFY(storeACredential(client, &tokenPath));
+        armControlPlane(client);
+        // The restore's own read fails, the retry answers: Play unlocks with an identity.
+        m_fake->queueMe(0, QByteArray());
+        m_fake->queueMe(200, accountBody());
+        m_fake->answerWallet(200, walletBody(45));
+
+        client.restoreSession();
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("ready"), 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")), 2);
+    }
+
+    void aFailedRestoreWhoseRetryAlsoFailsUnlocksPlayAsError()
+    {
+        SeatHubClient client;
+        QString tokenPath;
+        QVERIFY(storeACredential(client, &tokenPath));
+        armControlPlane(client);
+        m_fake->queueMe(0, QByteArray());
+        m_fake->queueMe(0, QByteArray());
+        m_fake->answerWallet(0, QByteArray());
+
+        client.restoreSession();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        // Error, never loading: a Read that failed both times must not keep the Play control busy.
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("error"), 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("offline"));
+    }
+
+    void aFailedRestoreStartsTheAccountStreamSoAKnownHoldBecomesResume()
+    {
+        SeatHubClient client;
+        QString tokenPath;
+        QVERIFY(storeACredential(client, &tokenPath));
+        armControlPlane(client);
+        m_fake->answerMe(0, QByteArray());
+
+        client.restoreSession();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        // The account channel is opened on the offline branch exactly as on the confirmed one.
+        QTRY_COMPARE_WITH_TIMEOUT(client.sse()->state(), QStringLiteral("connecting"), 15000);
+
+        // And a hold the server already knows about, arriving on that channel, becomes Resume.
+        AccountStateInfo state;
+        state.balanceMinutes = 20;
+        state.returnHold.holdId = QStringLiteral("h-known");
+        state.returnHold.kind = QStringLiteral("free");
+        state.returnHold.expiresAt = QStringLiteral("2026-12-07T23:00:00Z");
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection,
+                                          Q_ARG(AccountStateInfo, state)));
+        QTRY_VERIFY_WITH_TIMEOUT(client.hasReturnHold(), 15000);
+    }
+
     void aPairingDuringCancelIsRefusedBeforeStart()
     {
         SeatHubClient client;
@@ -8866,39 +9013,6 @@ private slots:
         QCOMPARE(engine->runs.size(), 0);
         QCOMPARE(engine->interrupts.load(), 0);
         QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
-
-        emit engine->readyForDeletion();
-        client.session()->attachSession(nullptr);
-        delete engine;
-    }
-
-    void aPairingBeforeTheCancelAnswerIsRefused()
-    {
-        SeatHubClient client;
-        client.setReconnectJitterProvider([]() { return 0.0; });
-        isolateStore(client);
-        reachHome(client, 90);
-        QVERIFY(!QTest::currentTestFailed());
-
-        auto* engine = new FakeEngineSession;
-        client.session()->attachSession(engine);
-        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
-                                                   QStringLiteral("SH-2K2XQ1")));
-        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-after-pairing\"}"));
-        client.beginSession(QStringLiteral("s-after-pairing"));
-        QCOMPARE(client.appState(), QStringLiteral("connecting"));
-
-        m_fake->holdNextCancelAnswer();
-        client.cancelConnecting(nullptr);
-        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
-        QVERIFY(QMetaObject::invokeMethod(
-            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("late-uuid"))));
-        m_fake->releaseHeldCancel(200);
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
-
-        QCOMPARE(engine->runs.size(), 0);
-        QCOMPARE(engine->interrupts.load(), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
 
         emit engine->readyForDeletion();
@@ -9647,33 +9761,6 @@ private slots:
         QVERIFY2(client.hasReturnHold(), "a busy End hold keeps the card");
     }
 
-    void cancelConfirmedButHoldEndFailedShowsItsSentence()
-    {
-        SeatHubClient client;
-        client.setReconnectJitterProvider([]() { return 0.0; });
-        isolateStore(client);
-        beginStagedSession(client);
-        ReturnHoldInfo hold;
-        hold.holdId = QStringLiteral("h-2222");
-        hold.kind = QStringLiteral("free");
-        client.setReturnHoldForTests(hold);
-
-        m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
-        m_fake->answerEndHold(409, QByteArrayLiteral(
-            "{\"status_code\":409,\"status\":false,\"error\":\"Your PC is not ready yet. Try "
-            "again or end the hold.\",\"reference\":\"SH-7Q4M2A\",\"failure\":\"hold_busy\"}"));
-        client.endHoldAndCancel(nullptr);
-
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
-        QTRY_COMPARE_WITH_TIMEOUT(client.failure().value(QStringLiteral("error")).toString(),
-                                  QStringLiteral("Connection cancelled. We couldn't confirm that the "
-                                                 "hold ended."),
-                                  10000);
-        QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
-                 QStringLiteral("SH-7Q4M2A"));
-        QVERIFY2(client.hasReturnHold(), "an unconfirmed hold end keeps the hold card");
-    }
-
     void resumeHoldNotFoundShowsTheHoldEndedSentence()
     {
         SeatHubClient client;
@@ -9741,75 +9828,6 @@ private slots:
                  QStringLiteral("You need at least 1 minute in your wallet to resume this PC."));
         QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
                  QStringLiteral("SH-1A3E7H"));
-    }
-
-    void endHoldFromConnectingShowsTheHoldEndedSentence()
-    {
-        for (const int answer : { 204, 404 }) {
-            SeatHubClient client;
-            client.setReconnectJitterProvider([]() { return 0.0; });
-            isolateStore(client);
-            beginStagedSession(client);
-            ReturnHoldInfo hold;
-            hold.holdId = QStringLiteral("h-6666");
-            hold.kind = QStringLiteral("free");
-            client.setReturnHoldForTests(hold);
-
-            m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
-            m_fake->answerEndHold(answer, QByteArray());
-            client.endHoldAndCancel(nullptr);
-
-            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
-            QTRY_COMPARE_WITH_TIMEOUT(
-                client.failure().value(QStringLiteral("error")).toString(),
-                QStringLiteral("This hold has ended. No new session was started."), 10000);
-            QVERIFY(!client.hasReturnHold());
-        }
-    }
-
-    void aLostOrUnconfirmedCancelForgetsTheHoldToEnd()
-    {
-        for (const int firstAnswer : { 409, 0 }) {
-            SeatHubClient client;
-            client.setReconnectJitterProvider([]() { return 0.0; });
-            isolateStore(client);
-            beginStagedSession(client);
-            ReturnHoldInfo hold;
-            hold.holdId = QStringLiteral("h-7777");
-            hold.kind = QStringLiteral("free");
-            client.setReturnHoldForTests(hold);
-
-            m_fake->answerCancel(firstAnswer,
-                                 firstAnswer == 409
-                                     ? QByteArrayLiteral("{\"status_code\":409,\"status\":false,"
-                                                         "\"error\":\"The session is already ACTIVE.\","
-                                                         "\"reference\":\"SH-3C5D8E\"}")
-                                     : QByteArray());
-            const int dialogCalls = seathub::g_showEndChoiceCalls;
-            client.endHoldAndCancel(nullptr);
-            if (firstAnswer == 409) {
-                QTRY_VERIFY_WITH_TIMEOUT(seathub::g_showEndChoiceCalls > dialogCalls, 10000);
-            } else {
-                QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 10000);
-            }
-
-            // A later, different session is cancelled for real. The lost/unconfirmed press must
-            // not leave its hold end armed (CR-04).
-            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
-                                                       QStringLiteral("SH-2K2XQ1")));
-            client.beginSession(QStringLiteral("s-after-%1").arg(firstAnswer));
-            m_fake->answerCancel(200, QByteArrayLiteral("{\"status\":true}"));
-            client.cancelConnecting(nullptr);
-            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
-
-            int holdEnds = 0;
-            for (const QString& path : m_fake->requestPaths()) {
-                if (path.startsWith(QStringLiteral("/api/holds/")) && path.endsWith(QStringLiteral("/end"))) {
-                    ++holdEnds;
-                }
-            }
-            QCOMPARE(holdEnds, 0);
-        }
     }
 
     void aRestoredEndBlocksPlayAndFollowsTheOutboxAnswers()

@@ -94,6 +94,11 @@ Item {
     // loading or a failed read leaves nothing looking current.
     readonly property bool publicContentReady: client !== undefined && client !== null
                                                 && client.publicContentStatus === "ready"
+    // D3 (0.1.47): support hours are account information, not optional published copy. Returning
+    // Home from Connecting asks for a fresh read, so the first frame carries `loading` while the
+    // facade still holds the answered text; the line stays on screen instead of blinking out.
+    readonly property bool supportKeptWhileLoading: client !== undefined && client !== null
+                                                    && client.publicContentStatus === "loading"
     readonly property string publicGreeting: root.client && root.client.publicGreetingText
                                              ? String(root.client.publicGreetingText) : ""
     readonly property string publicGreetingArabic: root.client && root.client.publicGreetingTextArabic
@@ -287,7 +292,8 @@ Item {
             objectName: "supportHours"
             width: parent.width
             spacing: Metrics.s1
-            visible: root.publicContentReady && supportHours.supportAvailability.length > 0
+            visible: (root.publicContentReady || root.supportKeptWhileLoading)
+                     && supportHours.supportAvailability.length > 0
 
             readonly property string supportAvailability: root.client
                 && root.client.supportAvailabilityText

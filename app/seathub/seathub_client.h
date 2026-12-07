@@ -492,12 +492,6 @@ public:
     Q_INVOKABLE void resumeHold();
     /// End the held PC from Home. Only `POST /api/holds/{id}/end`; never a session `/end`.
     Q_INVOKABLE void endHold();
-    /// Connecting on a Resume session: strict Cancel, then keep the hold. The hold changes hands
-    /// only when the Cancel is confirmed.
-    Q_INVOKABLE void keepHoldAndCancel(QWindow* owner = nullptr);
-    /// Connecting on a Resume session: strict Cancel, then End hold once the Cancel is confirmed.
-    /// An unconfirmed Cancel keeps the journal and never sends the hold end.
-    Q_INVOKABLE void endHoldAndCancel(QWindow* owner = nullptr);
 
     /// V-WAKE (ADR-0083 decision 3): the platform network came back. A wake-up hint only - never a
     /// connectivity gate. Public so a test can drive it without a platform backend.
@@ -856,9 +850,6 @@ private:
     QString resumeIdempotencyKey(const QString& holdId);
     /// The Resume refusal sentence and state. Never touches the Play path.
     void resumeRefused(const QString& sentence);
-    /// Called after a strict Cancel is confirmed: end the hold that was being resumed, if this
-    /// Cancel was the End hold action.
-    void afterCancelConfirmed();
     /// V-OUTBOX (V42): 1 s doubling with jitter to a 10 s cap.
     void scheduleEndOutboxRetry();
 
@@ -1345,10 +1336,16 @@ private:
     /// True once the control plane has reported `m_sessionId` terminal, or this client has started
     /// ending it. A late step for a session that is over (a handshake result, say) is dropped.
     bool m_sessionEnded = false;
-    /// CR-01 (04-28-FIX): set at the tap, before the cancel is posted, and reset only by
-    /// `beginSession()`. A host answer, pairing completion or stream start that arrives between the
-    /// tap and the `/cancel` answer must not begin anything; paths that fail, post an End or run
-    /// teardown must keep running for an attempt that has merely ended.
+    /// 04-29 T2 (D1, T-04-84): this attempt ended because the customer's own Cancel was confirmed
+    /// (the `/cancel` answer, or a terminal frame that arrived while that Cancel was in flight). Set
+    /// by exactly those two setters and cleared by `beginSession()`, or when the attached session is
+    /// cleared. Play's pre-Play End step skips an attempt carrying it: ending a session the server
+    /// already confirmed over would post a stray `/end` (guard: `endAttachedSessionBeforePlay`).
+    bool m_attemptEndedByCancel = false;
+    /// CR-01 (04-28-FIX): set at the tap, before the cancel is posted; `beginSession()` clears it. A
+    /// host answer, pairing completion or stream start that arrives between the tap and the
+    /// `/cancel` answer must not begin anything; paths that fail, post an End or run teardown must
+    /// keep running for an attempt that has merely ended.
     bool m_cancelRequested = false;
     /// CR-01/WR-01: the cancelled attempt's engine has been interrupted once. A stream start after
     /// the tap and the `/cancel` confirmation both reach for the same engine; this keeps the stop
@@ -1506,8 +1503,6 @@ private:
     QString m_returnHoldKind;
     QString m_returnHoldExpiresAt;
     bool m_returnHoldPaused = false;
-    /// Set by endHoldAndCancel: the hold to end once the strict Cancel is confirmed.
-    QString m_endHoldAfterCancel;
     /// The key for the one in-flight Resume press, kept only for a transport retry (CR-01).
     QString m_resumeAttemptKey;
     /// The hold `m_resumeAttemptKey` belongs to; a different hold always starts a new key.
