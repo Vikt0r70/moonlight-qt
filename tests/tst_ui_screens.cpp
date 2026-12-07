@@ -26,6 +26,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFont>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -38,6 +39,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QQuickStyle>
+#include <QScreen>
 #include <QUrl>
 #include <QVariantMap>
 
@@ -4912,10 +4914,23 @@ void TstUiScreens::theWindowComesBackAtTheSizeAndStateTheCustomerLeft()
     QVERIFY2(segue, qPrintable(component.errorString()));
 
     QQuickWindow window;
-    const QRect left(140, 120, 1300, 800);
+    QScreen* screen = QGuiApplication::primaryScreen();
+    QVERIFY2(screen, "the window test needs a screen");
+    const QRect available = screen->availableGeometry();
+    QVERIFY2(available.width() >= 640 && available.height() >= 480,
+             "the screen is too small to prove a windowed restore");
+    QRect left(available.x() + 40, available.y() + 40,
+               available.width() * 7 / 10, available.height() * 7 / 10);
+    const QRect chosenWhileHidden(available.x() + 20, available.y() + 20,
+                                  qMax(320, available.width() * 2 / 5),
+                                  qMax(240, available.height() * 2 / 5));
+    QVERIFY2(left != chosenWhileHidden, "the two saved geometries must differ");
     window.setGeometry(left);
     window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
+    left = window.geometry();
+    QVERIFY2(left != chosenWhileHidden,
+             "the real windowed geometry must differ from the geometry chosen while hidden");
     segue->setProperty("window", QVariant::fromValue<QObject*>(&window));
 
     const QMetaObject* segueMeta = segue->metaObject();
@@ -4930,7 +4945,6 @@ void TstUiScreens::theWindowComesBackAtTheSizeAndStateTheCustomerLeft()
     QCOMPARE(segue->property("savedGeometry").toRectF().toRect(), left);
     QCOMPARE(segue->property("savedVisibility").toInt(), int(QWindow::Windowed));
 
-    const QRect chosenWhileHidden(20, 20, 960, 640);
     window.setGeometry(chosenWhileHidden);
     QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
     QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
