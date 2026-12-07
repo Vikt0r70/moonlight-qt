@@ -28,7 +28,6 @@
 
 #include <atomic>
 #include <QDateTime>
-#include <QSet>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -372,6 +371,14 @@ public:
     /// Exposed like `attachedSessionId()` so a test can prove a refused pairing keeps the UUID its
     /// Sunshine entry was created with. Nothing in the app reads it through here.
     QString attachedClientUuid() const { return m_clientUuid; }
+    /// ADR-0190 AD-3 (T-07-18, finding 4): how long one acted command id is remembered - the
+    /// command's own 10 s life plus one second of margin, so a wake re-delivering a still-live row
+    /// is ignored without a count cap that a busy rental can reach.
+    static constexpr qint64 COMMAND_ID_TTL_MS = 11'000;
+    /// Drops every acted id older than `COMMAND_ID_TTL_MS` from the act-once set. Public only so a
+    /// test can pass a synthetic clock instead of sleeping 11 s; `handleSseSessionCommand()` calls it
+    /// with the steady clock before every lookup.
+    void pruneActedIds(qint64 nowMs);
     /// The production pairing seam, exposed the way `pairing()`/`teardown()` are, so a test can
     /// hand the facade a classification through the real signal without a network handshake.
     ProductionPairingSeam* pairingSeam() const { return m_pairingSeam; }
@@ -725,9 +732,9 @@ private slots:
     /// truth; this frame is never applied to any other state - `handleSessionState()` is.
     void handleSseSessionState(const SessionInfo& session);
     /// ADR-0190 AD-2/AD-3 (HUB-03/HUB-04): one customer control RentaHub sent, re-emitted on this
-    /// customer's own live session topic. Acted on only for the attempt currently being connected,
-    /// and only once per command id; `end_question` opens the existing end question and sends no
-    /// key, the other four push the engine's own shortcut combo.
+    /// customer's own live session topic. Acted on only when the frame's `session_id` is the attempt
+    /// currently attached, and only once per command id (11 s); `end_question` opens the existing end
+    /// question and sends no key, the other four push the engine's own shortcut combo.
     void handleSseSessionCommand(const SessionCommandInfo& command);
     /// `SseClient::pausedChanged` (D-04, D-06, L5): starts or stops the 10 s fallback read.
     void handleSsePaused(bool paused);
@@ -1374,11 +1381,12 @@ private:
     bool m_endChoiceHold = false;
     /// CUST-22 / ADR-0176: one claim and one local stop per answered attempt.
     bool m_endDispatchedForAttempt = false;
-    /// ADR-0190 AD-3: the command ids already acted on for the attempt now running, so a repeat
-    /// delivery within the 10 s command life is not re-acted. Bounded: a handful arrive per rental,
-    /// and a fresh attempt starts a fresh set (`beginSession()`). The cap is a guard against a
-    /// misbehaving server, never a limit a real rental reaches.
-    QSet<QString> m_sessionCommandIds;
+    /// ADR-0190 AD-3: the command ids already acted on for the attempt now running, each mapped to
+    /// the local monotonic millisecond it was acted on, so a repeat delivery within the command's
+    /// 10 s life is not re-acted. Bounded by time (`COMMAND_ID_TTL_MS`), never by a count: a wake
+    /// re-emits every live row, and a count cap would forget an id still inside its life. A fresh
+    /// attempt starts a fresh set (`beginSession()`).
+    QHash<QString, qint64> m_sessionCommandIds;
     /// CUST-22 / ADR-0176: one local stop per answered attempt, requested only after the End POST
     /// has been dispatched by `TeardownController` on its network thread.
     bool m_endStopRequested = false;

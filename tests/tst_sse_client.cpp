@@ -323,8 +323,9 @@ private slots:
 
     void parsesASessionCommandAndIgnoresACommandlessFrame()
     {
-        // ADR-0190 AD-2: the exact wire shape Node Agent's command arrives in - one `command`
-        // object with `id`, `kind` and `issued_at`.
+        // ADR-0190 AD-2/AD-3: the exact wire shape Node Agent's command arrives in - one `command`
+        // object with `id`, `kind` and `issued_at`, and the session it belongs to beside it, so a
+        // re-delivery can be checked against the attempt this client actually has (finding 5).
         SseClient client;
         QSignalSpy spy(&client, &SseClient::sessionCommand);
 
@@ -334,6 +335,7 @@ private slots:
         command.insert(QStringLiteral("issued_at"), QStringLiteral("2026-12-07T10:00:00Z"));
         QJsonObject data;
         data.insert(QStringLiteral("command"), command);
+        data.insert(QStringLiteral("session_id"), QStringLiteral("s-live"));
         client.feed(sseFrame(QStringLiteral("session.command"), data));
 
         QCOMPARE(spy.count(), 1);
@@ -341,6 +343,14 @@ private slots:
         QCOMPARE(parsed.id, QStringLiteral("c-1"));
         QCOMPARE(parsed.kind, QStringLiteral("minimize"));
         QCOMPARE(parsed.issuedAt, QStringLiteral("2026-12-07T10:00:00Z"));
+        QCOMPARE(parsed.sessionId, QStringLiteral("s-live"));
+
+        // A frame with no `session_id` is ignored: a command that names no session cannot be
+        // checked against the attempt this client has, so it is dropped rather than applied.
+        QJsonObject noSession;
+        noSession.insert(QStringLiteral("command"), command);
+        client.feed(sseFrame(QStringLiteral("session.command"), noSession));
+        QCOMPARE(spy.count(), 1);
 
         // A frame whose payload has no `command` object is ignored, never emitted empty: the facade
         // would otherwise act on an empty kind.

@@ -64,6 +64,7 @@
 #include <QSemaphore>
 #include <QSignalSpy>
 #include <QSettings>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimeZone>
@@ -1060,11 +1061,25 @@ public:
         ++stops;
     }
     bool publishOverlaySurface(SDL_Surface*) override { return true; }
+    /// ADR-0190 AD-1/AD-2: records the combo letter the facade asked the engine to press, so a test
+    /// can observe the action the way the real matcher would (finding 10).
+    void sendSpecialCombo(char letter) override
+    {
+        comboLetters.append(QString(QChar::fromLatin1(letter)));
+    }
     /// The facade's one answer connection, counted from inside the subclass: `receivers()` is
     /// protected in Qt, so the test asks through the fake.
     int answerReceiverCount() const { return receivers(SIGNAL(endChoiceAnswered(bool))); }
 
+public slots:
+    /// ADR-0169/ADR-0176: the slot `seathub::queueEndChoice()` invokes by name on the engine's own
+    /// thread. The production adapter opens the one question here; the fake answers it the same way.
+    void openEndChoiceOverStream() { requestEndChoice(nullptr); }
+
+public:
     QList<QWindow*> runs;
+    /// ADR-0190 AD-1/AD-2: every `sendSpecialCombo` letter, in order.
+    QStringList comboLetters;
     std::atomic<int> interrupts{0}; // atomic: read from test threads
     std::atomic<int> endChoiceRequests{0};
     std::atomic<int> stops{0};
@@ -1734,10 +1749,26 @@ private:
     /// A facade streaming under a control-plane session, its HUD begun and its liveness reporter
     /// running on the network thread, with `walletMinutes` as what the wallet answers. The pre-stream
     /// balance (what Home showed) is `homeMinutes`.
+    /// ADR-0190 AD-2: one `session.command` frame exactly as the control plane re-emits it on this
+    /// account's own `session:{id}` topic - the command object, and the session it belongs to
+    /// beside it (finding 5). `issued_at` is evidence only.
+    static QByteArray sessionCommandFrame(const QString& sessionId, const QString& id,
+                                          const QString& kind)
+    {
+        QJsonObject command;
+        command.insert(QStringLiteral("id"), id);
+        command.insert(QStringLiteral("kind"), kind);
+        command.insert(QStringLiteral("issued_at"), QStringLiteral("2026-12-07T10:00:00Z"));
+        QJsonObject data;
+        data.insert(QStringLiteral("command"), command);
+        data.insert(QStringLiteral("session_id"), sessionId);
+        return QByteArrayLiteral("event: session.command\ndata: ")
+               + QJsonDocument(data).toJson(QJsonDocument::Compact) + QByteArrayLiteral("\n\n");
+    }
+
     void beginStreaming(SeatHubClient& client, FakeEngineSession* engine, WalletTicks* ticks,
                         int homeMinutes, int walletMinutes)
-    {
-        reachHome(client, homeMinutes);
+    {        reachHome(client, homeMinutes);
         QVERIFY(!QTest::currentTestFailed());
         client.session()->attachSession(engine);
         m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
@@ -12913,6 +12944,91 @@ private slots:
                  "a malformed support time fails the read rather than showing part of it");
         QVERIFY(client.supportAvailabilityText().isEmpty());
         QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+    }
+
+    // --- ADR-0190 AD-2/AD-3: the customer controls the facade acts on -------------------------------
+
+    void aSessionCommandActsOnceForItsOwnSession()
+    {
+        // T-07-18 (findings 5 and 10): the frame names the session it belongs to, so a command for
+        // another rental does nothing even while this facade has an attempt running; one id is
+        // acted on once however often the wake re-delivers it; `end_question` opens the one
+        // question through the adapter's own queued hop, and an unknown kind is ignored.
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        WalletTicks ticks;
+        beginStreaming(client, engine, &ticks, 10, 10);
+        QVERIFY(!QTest::currentTestFailed());
+
+        // Another session's command does nothing at all: not the combo, not the question.
+        client.sse()->feed(sessionCommandFrame(QStringLiteral("s-other"), QStringLiteral("c-other"),
+                                               QStringLiteral("minimize")));
+        QVERIFY(engine->comboLetters.isEmpty());
+        QCOMPARE(engine->endChoiceRequests.load(), 0);
+
+        // This session's command pushes its combo letter once...
+        client.sse()->feed(sessionCommandFrame(QStringLiteral("s-live"), QStringLiteral("c-1"),
+                                               QStringLiteral("minimize")));
+        QCOMPARE(engine->comboLetters, QStringList{QStringLiteral("D")});
+
+        // ...and the same id delivered again is not re-acted.
+        client.sse()->feed(sessionCommandFrame(QStringLiteral("s-live"), QStringLiteral("c-1"),
+                                               QStringLiteral("minimize")));
+        QCOMPARE(engine->comboLetters, QStringList{QStringLiteral("D")});
+
+        // End opens the existing question through the adapter's queued hop and sends no key.
+        client.sse()->feed(sessionCommandFrame(QStringLiteral("s-live"), QStringLiteral("c-2"),
+                                               QStringLiteral("end_question")));
+        QTRY_COMPARE_WITH_TIMEOUT(engine->endChoiceRequests.load(), 1, 15000);
+        QCOMPARE(engine->comboLetters, QStringList{QStringLiteral("D")});
+        client.sse()->feed(sessionCommandFrame(QStringLiteral("s-live"), QStringLiteral("c-2"),
+                                               QStringLiteral("end_question")));
+        QTest::qWait(100);
+        QCOMPARE(engine->endChoiceRequests.load(), 1);
+
+        // A kind this build does not know is ignored, never guessed at.
+        client.sse()->feed(sessionCommandFrame(QStringLiteral("s-live"), QStringLiteral("c-3"),
+                                               QStringLiteral("reboot")));
+        QTest::qWait(100);
+        QCOMPARE(engine->comboLetters, QStringList{QStringLiteral("D")});
+        QCOMPARE(engine->endChoiceRequests.load(), 1);
+        endStreaming(client, engine);
+    }
+
+    void aRepeatAfterThirtyTwoCommandsIsStillIgnored()
+    {
+        // T-07-18 (finding 4): the act-once set is bounded by time, not by a count, so a wake
+        // re-delivering the first id after many other commands is still ignored.
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        WalletTicks ticks;
+        beginStreaming(client, engine, &ticks, 10, 10);
+        QVERIFY(!QTest::currentTestFailed());
+
+        for (int i = 0; i < 33; ++i) {
+            client.sse()->feed(sessionCommandFrame(
+                QStringLiteral("s-live"), QStringLiteral("c-%1").arg(i),
+                QStringLiteral("minimize")));
+        }
+        QCOMPARE(engine->comboLetters.size(), 33);
+
+        // The server may legitimately re-send every live row on the next wake; the first id is
+        // still inside its 11 s life, so it must be ignored even though 32 ids arrived after it.
+        client.sse()->feed(sessionCommandFrame(QStringLiteral("s-live"), QStringLiteral("c-0"),
+                                               QStringLiteral("minimize")));
+        QCOMPARE(engine->comboLetters.size(), 33);
+
+        // Time, not a count, forgets an id: past the 11 s command life the receipt is pruned, so
+        // the map is bounded however long a rental runs. A synthetic clock keeps this from sleeping.
+        const qint64 pastTheCommandLife = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count()
+                                          + SeatHubClient::COMMAND_ID_TTL_MS + 1000;
+        client.pruneActedIds(pastTheCommandLife);
+        client.sse()->feed(sessionCommandFrame(QStringLiteral("s-live"), QStringLiteral("c-0"),
+                                               QStringLiteral("minimize")));
+        QCOMPARE(engine->comboLetters.size(), 34);
+        endStreaming(client, engine);
     }
 };
 

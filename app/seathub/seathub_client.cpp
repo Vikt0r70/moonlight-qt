@@ -4802,21 +4802,38 @@ void SeatHubClient::handleSseSessionState(const SessionInfo& session)
     onClientThread(m_pairing, [this]() { m_pairing->pollNow(); });
 }
 
+void SeatHubClient::pruneActedIds(qint64 nowMs)
+{
+    // ADR-0190 AD-3 (finding 4): an acted id is remembered only for its own command life, so the
+    // map is bounded by time. A count cap is wrong: the server re-emits every live row on each
+    // wake, so 32 ids can arrive inside one command's life and a clear would forget it.
+    for (auto it = m_sessionCommandIds.begin(); it != m_sessionCommandIds.end();) {
+        if (nowMs - it.value() > COMMAND_ID_TTL_MS) {
+            it = m_sessionCommandIds.erase(it);
+        }
+        else {
+            ++it;
+        }
+    }
+}
+
 void SeatHubClient::handleSseSessionCommand(const SessionCommandInfo& command)
 {
     // ADR-0190 AD-2/AD-3: one customer control, arriving on this account's live session topic.
     // Handled on the facade's own thread, where `m_sessionId` and the attached engine live.
     onClientThread(this, [this, command]() {
-        // No attempt being connected: a command nobody is waiting for is not acted on. The frame
-        // carries no session id of its own (ADR-0190 AD-2 freezes the wire shape at
-        // `{command:{id,kind,issued_at}}`), so the reachable guard is "this client has an attempt";
-        // the server only emits onto `session:{live_session_id}`, which is this attempt's topic.
-        if (m_sessionId.isEmpty()) {
+        // The frame names the session it was issued for, beside `command` (finding 5). A command
+        // for another rental must not act on this one even while an attempt is running: the topic
+        // is the account's, and a superseded attempt can still be delivering.
+        if (m_sessionId.isEmpty() || command.sessionId != m_sessionId) {
             return;
         }
+        // ADR-0190 AD-3: acted on once, for as long as the command's own life (11 s). The server
+        // may re-send the stored row on every session wake while it has not expired.
+        const qint64 nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count();
+        pruneActedIds(nowMs);
         if (m_sessionCommandIds.contains(command.id)) {
-            // ADR-0190 AD-3: acted on once. A repeat delivery within the command's 10 s life is
-            // not re-acted.
             return;
         }
         EngineSession* engine = m_session
@@ -4827,10 +4844,7 @@ void SeatHubClient::handleSseSessionCommand(const SessionCommandInfo& command)
         }
         // Recorded only when there is an engine to act through, so a command that arrived before
         // the handoff is not counted as handled if it can still be acted on later.
-        if (m_sessionCommandIds.size() >= 32) {
-            m_sessionCommandIds.clear();
-        }
-        m_sessionCommandIds.insert(command.id);
+        m_sessionCommandIds.insert(command.id, nowMs);
 
         if (command.kind == QStringLiteral("end_question")) {
             // ADR-0190 AD-1: the same question the Q opens, over the running stream. It ends

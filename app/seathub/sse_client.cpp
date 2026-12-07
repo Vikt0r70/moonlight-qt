@@ -661,7 +661,9 @@ void SseClient::dispatchFrame()
         // topic. A frame with no command - or one with no id or kind - is ignored here; which
         // kinds act, and whether an id was already acted on, belongs to the facade.
         SessionCommandInfo command;
-        if (SessionCommandInfo::parse(data.value(QStringLiteral("command")).toObject(), &command)) {
+        if (SessionCommandInfo::parse(data.value(QStringLiteral("command")).toObject(),
+                                      data.value(QStringLiteral("session_id")).toString(),
+                                      &command)) {
             emit sessionCommand(command);
         }
     }
@@ -669,17 +671,21 @@ void SseClient::dispatchFrame()
     // SeatHub's to act on - ignored, exactly like an unrecognised field name above.
 }
 
-bool SessionCommandInfo::parse(const QJsonObject& command, SessionCommandInfo* out)
+bool SessionCommandInfo::parse(const QJsonObject& command, const QString& sessionId,
+                               SessionCommandInfo* out)
 {
     // Defensive like `SessionInfo::parse`: a malformed or partial object reads as "nothing to act
-    // on". `issued_at` is evidence only and may be absent without making the command unusable.
+    // on". `issued_at` is evidence only and may be absent without making the command unusable; the
+    // session id may not, because a command that names no session cannot be checked against this
+    // client's attempt (finding 5).
     const QString id = command.value(QStringLiteral("id")).toString();
     const QString kind = command.value(QStringLiteral("kind")).toString();
-    if (id.isEmpty() || kind.isEmpty()) {
+    if (id.isEmpty() || kind.isEmpty() || sessionId.isEmpty()) {
         return false;
     }
     out->id = id;
     out->kind = kind;
+    out->sessionId = sessionId;
     out->issuedAt = command.value(QStringLiteral("issued_at")).toString();
     return true;
 }
