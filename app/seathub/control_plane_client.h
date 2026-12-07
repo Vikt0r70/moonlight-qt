@@ -731,8 +731,13 @@ public:
     using ResumeCallback = std::function<void(ResumeOutcome, const QString& sessionId,
                                               const QString& error, const QString& reference,
                                               int statusCode)>;
-    /// `POST /api/holds/{hold_id}/resume` with `key` as `Idempotency-Key`.
-    void resumeHold(const QString& holdId, const QString& key, ResumeCallback callback);
+    /// `POST /api/holds/{hold_id}/resume` with `key` as `Idempotency-Key` and the X02 identity in the
+    /// body: `buildSessionCreate(clientCertSha256)` names the fingerprint of the client certificate
+    /// this app pairs with, the same value Play sends, so the session a Resume starts carries it and
+    /// the next hold's ack can name this app the warm renter (ADR-0187 amendment, 04-30). An empty or
+    /// malformed value is the pre-3.11.0 `{}`, which a server before 3.57.0 ignores.
+    void resumeHold(const QString& holdId, const QString& clientCertSha256, const QString& key,
+                    ResumeCallback callback);
 
     /// `POST /api/sessions/{session_id}/quality` (3.1.0, D-17, Plan 15): the parsed end-of-stream
     /// video-stats block (`stream_stats.h`'s `toQualityReport()`), posted once per session. The

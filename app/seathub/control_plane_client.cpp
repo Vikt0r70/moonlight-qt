@@ -1664,14 +1664,18 @@ void ControlPlaneClient::endHold(const QString& holdId, EndHoldCallback callback
          });
 }
 
-void ControlPlaneClient::resumeHold(const QString& holdId, const QString& key,
-                                    ResumeCallback callback)
+void ControlPlaneClient::resumeHold(const QString& holdId, const QString& clientCertSha256,
+                                    const QString& key, ResumeCallback callback)
 {
+    // ADR-0187 amendment (04-30) / ADR-0074 X02: Resume creates a session, so it names the same
+    // client-certificate fingerprint Play names. Without it `sessions.client_cert_sha256` stayed
+    // NULL, the hold that followed had no warm renter, and the rig refused the next Resume's PIN
+    // with `no_fingerprint`. Empty or malformed sends `{}`, as Play does, never a 422.
     const QString path = QStringLiteral("/api/holds/") + encodedPathSegment(holdId)
                          + QStringLiteral("/resume");
     QHash<QByteArray, QByteArray> headers;
     headers.insert(QByteArrayLiteral("Idempotency-Key"), key.toUtf8());
-    send(QStringLiteral("POST"), path, QByteArray(), true,
+    send(QStringLiteral("POST"), path, buildSessionCreate(clientCertSha256), true,
          [callback](const ControlPlaneResult& result) {
              if (!callback) {
                  return;

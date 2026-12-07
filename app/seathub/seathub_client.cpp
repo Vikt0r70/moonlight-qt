@@ -2942,7 +2942,8 @@ void SeatHubClient::resumeHold()
     const QString key = resumeIdempotencyKey(holdId);
     setHomeStatus(QString::fromLatin1(kHomeChecking));
     m_controlPlane->resumeHold(
-        holdId, key, [this, holdId](ControlPlaneClient::ResumeOutcome outcome,
+        holdId, ownClientCertificateFingerprint(), key,
+        [this, holdId](ControlPlaneClient::ResumeOutcome outcome,
                                     const QString& sessionId, const QString& error,
                                     const QString& reference, int statusCode) {
             onClientThread(this, [this, holdId, outcome, sessionId, error, reference,

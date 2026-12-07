@@ -1246,6 +1246,53 @@ private slots:
         }
     }
 
+    // ADR-0187 amendment (04-30, lesson 572): Resume creates a session, so it names the same
+    // client-certificate fingerprint Play names. The body is `buildSessionCreate()`'s - exactly what
+    // `POST /api/sessions` sends - and an empty or malformed value is the pre-3.11.0 `{}`, never a
+    // 422; the server only reads `client_cert_sha256` from it.
+    void resumeHoldSendsThePlayBody()
+    {
+        const QString good =
+            QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 201;
+        fake->body = QByteArrayLiteral(
+            "{\"id\":\"s-resumed\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}");
+
+        int answers = 0;
+        ControlPlaneClient::ResumeOutcome outcome = ControlPlaneClient::ResumeOutcome::Failed;
+        client.resumeHold(QStringLiteral("h-1111"), good,
+                          QStringLiteral("hold-resume:h-1111:client-1"),
+                          [&](ControlPlaneClient::ResumeOutcome answer, const QString&,
+                              const QString&, const QString&, int) {
+                              outcome = answer;
+                              ++answers;
+                          });
+        QTRY_COMPARE(answers, 1);
+        QVERIFY(outcome == ControlPlaneClient::ResumeOutcome::Resumed);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/holds/h-1111/resume"));
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        const QJsonObject sent = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.value(QStringLiteral("client_cert_sha256")).toString(), good);
+
+        // No certificate (or a malformed one) is the empty body Play also sends, never a 422.
+        const QStringList notSent = {QString(), good.toUpper(), good.left(63)};
+        for (const QString& value : notSent) {
+            answers = 0;
+            client.resumeHold(QStringLiteral("h-1111"), value,
+                              QStringLiteral("hold-resume:h-1111:client-1"),
+                              [&](ControlPlaneClient::ResumeOutcome, const QString&,
+                                  const QString&, const QString&, int) { ++answers; });
+            QTRY_COMPARE(answers, 1);
+            QCOMPARE(fake->lastBody, QByteArrayLiteral("{}"));
+        }
+    }
+
     void resumeHoldMapsTheFrozenAnswerSet_data()
     {
         QTest::addColumn<int>("status");
@@ -1310,6 +1357,8 @@ private slots:
         QString error;
         QString reference;
         client.resumeHold(QStringLiteral("h-1111"),
+                          QStringLiteral(
+                              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
                           QStringLiteral("hold-resume:h-1111:client-1"),
                           [&](ControlPlaneClient::ResumeOutcome answer, const QString& id,
                               const QString& sentence, const QString& ref, int code) {

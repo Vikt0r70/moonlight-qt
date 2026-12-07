@@ -502,6 +502,14 @@ public:
         QMutexLocker lock(&m_mutex);
         return m_resumeKeys;
     }
+
+    /// The body every Resume `POST` carried, in request order - so a test can prove what actually
+    /// left the client, not what a builder returns in isolation.
+    QList<QByteArray> resumeBodies() const
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_resumeBodies;
+    }
     /// What `POST /api/auth/login` answers (status 0 is a transport failure).
     void answerLogin(int status, const QByteArray& body)
     {
@@ -915,6 +923,7 @@ protected:
                 QMutexLocker lock(&m_mutex);
                 if (path.endsWith(QLatin1String("/resume"))) {
                     m_resumeKeys.append(request.rawHeader("Idempotency-Key"));
+                    m_resumeBodies.append(m_bodies.value(path));
                     if (!m_resumeQueue.isEmpty()) {
                         const QPair<int, QByteArray> queued = m_resumeQueue.takeFirst();
                         status = queued.first;
@@ -1012,6 +1021,7 @@ private:
     QByteArray m_resumeBody;
     QList<QPair<int, QByteArray>> m_resumeQueue;
     QList<QByteArray> m_resumeKeys;
+    QList<QByteArray> m_resumeBodies;
     int m_endHoldStatus = 204;
     QByteArray m_endHoldBody;
     int m_loginStatus = 200;
@@ -8611,6 +8621,44 @@ private slots:
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/resume")), 1);
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    // ADR-0187 amendment (04-30, lesson 572): a Resume starts a session, so the request names the
+    // fingerprint Play names - `ownClientCertificateFingerprint()`. Without it the server stored no
+    // `sessions.client_cert_sha256`, the next hold had no warm renter, and the rig refused the
+    // following Resume's PIN with `no_fingerprint`.
+    void aResumeSendsTheFingerprintPlaySends()
+    {
+        g_ownCertFingerprint = QStringLiteral(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        const auto reset = qScopeGuard([]() { g_ownCertFingerprint.clear(); });
+
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-resumed\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 10000);
+
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+        const QList<QByteArray> bodies = m_fake->resumeBodies();
+        QCOMPARE(bodies.size(), 1);
+        const QJsonObject sent = QJsonDocument::fromJson(bodies.at(0)).object();
+        QCOMPARE(sent.size(), 1);  // the fingerprint and nothing else
+        const QString wire = sent.value(QStringLiteral("client_cert_sha256")).toString();
+        QCOMPARE(wire, ownClientCertificateFingerprint());
+        QVERIFY2(QRegularExpression(QStringLiteral("\\A[0-9a-f]{64}\\z")).match(wire).hasMatch(),
+                 "the wire value is the contract's lowercase 64-hex fingerprint");
     }
 
     void aSecondResumeAfterCancelSendsADifferentKey()
