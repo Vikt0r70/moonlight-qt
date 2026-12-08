@@ -1523,7 +1523,8 @@ private:
     QString m_returnHoldKind;
     QString m_returnHoldExpiresAt;
     bool m_returnHoldPaused = false;
-    /// The key for the one in-flight Resume press, kept only for a transport retry (CR-01).
+    /// The key for the one in-flight Resume press, kept for a transport retry or a `hold_busy`
+    /// repeat (CR-01; 04-30 T8).
     QString m_resumeAttemptKey;
     /// The hold `m_resumeAttemptKey` belongs to; a different hold always starts a new key.
     QString m_resumeAttemptHoldId;

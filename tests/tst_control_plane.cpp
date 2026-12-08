@@ -1319,6 +1319,13 @@ private slots:
         QTest::newRow("409 key conflict") << 409 << QStringLiteral("idempotency_key_conflict")
                                           << int(ControlPlaneClient::ResumeOutcome::KeyConflict)
                                           << QString();
+        // A 409 with an unknown or missing `failure` is a refusal, never an endless busy wait.
+        QTest::newRow("409 unknown failure") << 409 << QStringLiteral("something_else")
+                                            << int(ControlPlaneClient::ResumeOutcome::Refused)
+                                            << QString();
+        QTest::newRow("409 missing failure") << 409 << QString()
+                                            << int(ControlPlaneClient::ResumeOutcome::Refused)
+                                            << QString();
         QTest::newRow("422 bad key") << 422 << QString()
                                      << int(ControlPlaneClient::ResumeOutcome::InvalidKey) << QString();
     }

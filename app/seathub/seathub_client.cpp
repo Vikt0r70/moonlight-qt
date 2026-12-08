@@ -1587,6 +1587,13 @@ void SeatHubClient::retryNow()
     }
     deliverEvidence();
     refreshBalance();
+    // 04-30 T8 (review WR-03 = CR-03): when the start's own account read failed, this recovery is
+    // the customer's first successful answer - re-read the account so Play stops showing the error.
+    // `readAccount()` clears `m_accountFailed` before posting, so a second Try now starts no second
+    // read.
+    if (m_account.isEmpty() && m_accountFailed) {
+        readAccount();
+    }
 }
 
 void SeatHubClient::handleTeardownEndAnswered(const QString& sessionId, int statusCode)
@@ -2539,6 +2546,9 @@ void SeatHubClient::beginLocalAttempt()
 void SeatHubClient::beginPlayRequest()
 {
     clearFailure();
+    // A Play is a new intent: a Resume press still in flight (or waiting) is abandoned here, so
+    // its late answer cannot attach over this Play (04-30 T8, review WR-02 = CR-05).
+    endResumeRepeat();
     setEndReasonText(QString());
     setEngineEndMessage(QString());
     // The loading state belongs to the home view, so appState stays `home` until the control
@@ -2929,6 +2939,28 @@ void SeatHubClient::applyReturnHold(const ReturnHoldInfo& hold)
     if (changed) {
         emit returnHoldChanged();
     }
+    // 04-30 T8 (review WR-01 = CR-03): every hold update lands here, so this is also where a
+    // Resume's wait ends when the hold it pressed has gone or been replaced by another. A press is
+    // in flight or waiting exactly while `m_resumeAttemptHoldId` is non-empty (`endResumeRepeat()`
+    // clears it), and moving the token is what makes a late answer not this press's.
+    if (!m_resumeAttemptHoldId.isEmpty()
+        && (m_homeStatus == QLatin1String(kHomeChecking)
+            || m_homeStatus == QLatin1String(kHomePreviousEnding))
+        && id != m_resumeAttemptHoldId) {
+        endResumeRepeat();
+        if (id.isEmpty()) {
+            // The hold ended under the wait: the same frozen refusal `hold_expired` shows.
+            m_failure = SeatHubFailure::local(
+                            QStringLiteral("This hold has ended. No new session was started."))
+                            .toVariantMap();
+            emit failureChanged();
+            setHomeStatus(QString::fromLatin1(kHomeRefused));
+        }
+        else {
+            // Another hold is on Home now (a fresh Play's): no wait, and nothing resumed.
+            setHomeStatus(QString::fromLatin1(kHomeReady));
+        }
+    }
 }
 
 QString SeatHubClient::resumeIdempotencyKey(const QString& holdId)
@@ -2987,8 +3019,8 @@ void SeatHubClient::postResumeRequest(const QString& holdId, const QString& key)
                     && !(outcome == ControlPlaneClient::ResumeOutcome::Failed
                          && (statusCode == 0 || statusCode >= 500));
                 if (finalAnswer) {
-                    m_resumeAttemptKey.clear();
-                    m_resumeAttemptHoldId.clear();
+                    // `endResumeRepeat()` owns both clears; doing them twice here was dead code
+                    // (04-30 T8, review IN-02).
                     endResumeRepeat();
                 }
                 if (outcome == ControlPlaneClient::ResumeOutcome::Resumed && !sessionId.isEmpty()) {
@@ -3019,6 +3051,7 @@ void SeatHubClient::postResumeRequest(const QString& holdId, const QString& key)
                     || outcome == ControlPlaneClient::ResumeOutcome::PreviousEnding
                     || outcome == ControlPlaneClient::ResumeOutcome::KeyConflict
                     || outcome == ControlPlaneClient::ResumeOutcome::RefusedBalance
+                    || outcome == ControlPlaneClient::ResumeOutcome::Refused
                     || outcome == ControlPlaneClient::ResumeOutcome::HoldExpired
                     || outcome == ControlPlaneClient::ResumeOutcome::InvalidKey) {
                     // The server's own sentence, exactly as `POST /api/sessions` refusals show:
@@ -3036,7 +3069,9 @@ void SeatHubClient::postResumeRequest(const QString& holdId, const QString& key)
                     return;
                 }
                 // A transport failure or an answer outside the frozen set: the error view, still
-                // never a Play and never an End.
+                // never a Play and never an End. Home leaves any wait first, or `Try again` would
+                // land on a Home that never accepts a Play (04-30 T8, review CR-04).
+                setHomeStatus(QString::fromLatin1(kHomeReady));
                 raiseFailure(SeatHubFailure::local(
                     QStringLiteral("We couldn't resume this PC. Try again in a moment.")));
             });
@@ -3090,9 +3125,12 @@ void SeatHubClient::endHold()
     }
     const QString holdId = m_returnHoldId;
     // C-SAMEPLAY: End hold is the way out of a busy Resume's wait. The press is abandoned here, and
-    // Home leaves the wait even before the server answers.
+    // Home leaves the wait even before the server answers - including the first request still in
+    // flight, whose answer the token bump then drops (04-30 T8, review BL-01/CR-02).
+    const bool hadResumeAttempt = m_homeStatus == QLatin1String(kHomeChecking)
+                                  || m_homeStatus == QLatin1String(kHomePreviousEnding);
     endResumeRepeat();
-    if (m_homeStatus == QLatin1String(kHomePreviousEnding)) {
+    if (hadResumeAttempt) {
         setHomeStatus(QString::fromLatin1(kHomeReady));
     }
     m_controlPlane->endHold(
@@ -3220,8 +3258,13 @@ bool SeatHubClient::adoptSignIn(const AuthTokenPair& pair, const QString& identi
                 return;
             }
             // A failed read must still settle the store, exactly as `readAccount()` does, so Home
-            // shows the sentence and unlocks Play as "error". The credential stays: only a 401
-            // means the credential itself was refused, and `readAccount()` owns that path.
+            // shows the sentence and unlocks Play as "error". A refused credential is the one
+            // exception: it is `handleCredentialRefused()`'s path, never an account error on a
+            // signed-in screen (04-30 T8, review IN-02 = IN-01).
+            if (!result.ok && result.statusCode == 401) {
+                handleCredentialRefused();
+                return;
+            }
             const SeatHubFailure failure =
                 result.ok ? SeatHubFailure::generic() : result.toFailure();
             m_accountFailed = true;
@@ -4530,6 +4573,10 @@ void SeatHubClient::readAccount()
                 m_accountError.clear();
                 m_accountErrorReference.clear();
                 setAccount(account);
+                // 04-30 T8 (review CR-05 = subq BL-02): a re-read that succeeds is the first
+                // successful control-plane answer, so it ends the offline notice exactly as the
+                // wallet read and a pushed frame do (screens.md 23).
+                clearOfflineHomeStatus();
                 emit accountStatusChanged();
                 return;
             }
@@ -5022,6 +5069,13 @@ void SeatHubClient::fetchAccountStateFallback()
                 // 04-30 T7 (Finding 1): a parsed fallback read is a successful answer, so it ends
                 // the offline notice as a pushed frame does.
                 clearOfflineHomeStatus();
+                // 04-30 T8 (review WR-03 = CR-03): and, after a start whose `/api/me` failed, it is
+                // also the first proof the control plane is back - re-read the account once
+                // (`readAccount()` clears `m_accountFailed` before posting, so later ticks of this
+                // fallback start no second read).
+                if (m_account.isEmpty() && m_accountFailed) {
+                    readAccount();
+                }
             }
         });
     });

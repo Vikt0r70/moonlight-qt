@@ -1719,8 +1719,14 @@ void ControlPlaneClient::resumeHold(const QString& holdId, const QString& client
                  else if (failure == QLatin1String("idempotency_key_conflict")) {
                      callback(ResumeOutcome::KeyConflict, QString(), error, reference, status);
                  }
-                 else {
+                 else if (failure == QLatin1String("hold_busy")) {
                      callback(ResumeOutcome::HoldBusy, QString(), error, reference, status);
+                 }
+                 else {
+                     // An unknown (or missing) `failure` is a refusal showing the server's own
+                     // sentence: only `hold_busy` may wait, or a new server word would strand Home
+                     // in an endless repeat (04-30 T8, review CR-01).
+                     callback(ResumeOutcome::Refused, QString(), error, reference, status);
                  }
                  return;
              }

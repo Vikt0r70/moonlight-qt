@@ -727,6 +727,9 @@ public:
         KeyConflict,
         InvalidKey,
         Failed,
+        /// 04-30 T8 (row 6): a 409 whose `failure` is none of the known values, or missing, is a
+        /// refusal that shows the server's own sentence - never a wait (see ADR-0187 amendment).
+        Refused,
     };
     using ResumeCallback = std::function<void(ResumeOutcome, const QString& sessionId,
                                               const QString& error, const QString& reference,
