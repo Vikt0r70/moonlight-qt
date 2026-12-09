@@ -3025,31 +3025,36 @@ void SeatHubClient::postSeatHold(int minutes)
     const QString sessionId = m_sessionId;
     m_controlPlane->seatHold(
         sessionId, minutes, [this, sessionId](const ControlPlaneResult& result) {
-            // An answer for a session that is no longer the attempt's own says nothing about the
-            // screen in front of the customer.
-            if (m_sessionId != sessionId) {
-                return;
-            }
-            if (result.ok) {
-                SessionInfo session;
-                if (SessionInfo::parse(result.body, &session)) {
-                    if (m_startPath != session.startPath) {
-                        m_startPath = session.startPath;
-                        emit startPathChanged();
-                    }
-                    setSeatHoldState(true, false, session.seatHoldMinutes,
-                                     session.seatHoldNoLimit, QString(), QString(), QString(),
-                                     session.seatHoldBillingFrom);
+            // The answer arrives on the network thread; the state it touches (m_startPath,
+            // m_seatHold, and their signals) belongs to the facade's own thread, so it is marshalled
+            // back before it is applied - the same rule every other control-plane callback follows.
+            onClientThread(this, [this, sessionId, result]() {
+                // An answer for a session that is no longer the attempt's own says nothing about the
+                // screen in front of the customer.
+                if (m_sessionId != sessionId) {
                     return;
                 }
-            }
-            // The server's own sentence and reference, verbatim; the Arabic only where the deck has
-            // one for that cause (a cooldown does, a seat-hold refusal does not).
-            QString arabic;
-            if (result.failure == QLatin1String("PLAY_COOLDOWN")) {
-                arabic = arabicPlayCooldownSentence(result.error, result.retryAfterSeconds);
-            }
-            setSeatHoldState(false, false, 0, false, result.error, arabic, result.reference);
+                if (result.ok) {
+                    SessionInfo session;
+                    if (SessionInfo::parse(result.body, &session)) {
+                        if (m_startPath != session.startPath) {
+                            m_startPath = session.startPath;
+                            emit startPathChanged();
+                        }
+                        setSeatHoldState(true, false, session.seatHoldMinutes,
+                                         session.seatHoldNoLimit, QString(), QString(), QString(),
+                                         session.seatHoldBillingFrom);
+                        return;
+                    }
+                }
+                // The server's own sentence and reference, verbatim; the Arabic only where the deck has
+                // one for that cause (a cooldown does, a seat-hold refusal does not).
+                QString arabic;
+                if (result.failure == QLatin1String("PLAY_COOLDOWN")) {
+                    arabic = arabicPlayCooldownSentence(result.error, result.retryAfterSeconds);
+                }
+                setSeatHoldState(false, false, 0, false, result.error, arabic, result.reference);
+            });
         });
 }
 
@@ -4829,10 +4834,6 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         m_lastFailedStep = QStringLiteral("rig_wait");
     }
 
-    // D-18 (08-04): a window that was still waiting and is ended by the customer's own newer Play
-    // (`REPLACED_BY_PLAY`) or converted into a return hold (`SEAT_HELD`) goes Home quietly - no
-    // failure view and no ended-session sentence. The newest window wins; this one just steps aside.
-    bool quietEnd = false;
     if (session.isTerminal()) {
         const bool wasAlreadyEnded = m_sessionEnded;
         // D-18 (08-04): a window that was still waiting and is ended by the customer's own newer Play

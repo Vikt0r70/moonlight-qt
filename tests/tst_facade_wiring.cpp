@@ -5557,16 +5557,35 @@ private slots:
         stop.hold = false;
         QVERIFY(outbox.put(QStringLiteral("s-choice-stop"), QStringLiteral("acct-choice"), false, stop));
 
+        // A hold with no chosen length (an entry from before lengths existed, or a length the dialog
+        // never read) posts only `hold: true`, so the server keeps its plain 5-minute charged hold.
         EndReport hold;
         hold.hasHold = true;
         hold.hold = true;
+        hold.holdMinutes = -1;
         QVERIFY(outbox.put(QStringLiteral("s-choice-hold"), QStringLiteral("acct-choice"), false, hold));
+
+        // ADR-0203 (08-04): the chosen length round-trips through the outbox, so a retried End (same
+        // run, or after a restart) keeps the length the customer chose instead of degrading to the
+        // plain 5-minute charged hold. Asserted on the rebuilt body, so a `reportToJson` that drops
+        // the key fails here rather than passing on `entry.report` alone.
+        EndReport hour;
+        hour.hasHold = true;
+        hour.hold = true;
+        hour.holdMinutes = 60;
+        QVERIFY(outbox.put(QStringLiteral("s-choice-hour"), QStringLiteral("acct-choice"), false, hour));
+
+        EndReport noLimit;
+        noLimit.hasHold = true;
+        noLimit.hold = true;
+        noLimit.holdMinutes = 0;
+        QVERIFY(outbox.put(QStringLiteral("s-choice-nolimit"), QStringLiteral("acct-choice"), false, noLimit));
 
         EndReport legacy;
         QVERIFY(outbox.put(QStringLiteral("s-choice-legacy"), QStringLiteral("acct-choice"), false, legacy));
 
         const QList<EndOutbox::Entry> entries = outbox.entriesForAccount(QStringLiteral("acct-choice"));
-        QCOMPARE(entries.size(), 3);
+        QCOMPARE(entries.size(), 5);
         for (const EndOutbox::Entry& entry : entries) {
             const QJsonObject body = QJsonDocument::fromJson(
                 ControlPlaneClient::buildEndRequest(entry.failed, entry.report)).object();
@@ -5575,10 +5594,26 @@ private slots:
                          "an explicit Stop must not read back as no answer");
                 QVERIFY2(!entry.report.hold, "an explicit Stop must not read back as Hold");
                 QCOMPARE(body.value(QStringLiteral("hold")), QJsonValue(false));
+                QVERIFY2(!body.contains(QStringLiteral("hold_minutes")),
+                         "a Stop carries no hold length");
             } else if (entry.sessionId == QLatin1String("s-choice-hold")) {
                 QVERIFY(entry.report.hasHold);
                 QVERIFY(entry.report.hold);
+                QCOMPARE(entry.report.holdMinutes, -1);
                 QCOMPARE(body.value(QStringLiteral("hold")), QJsonValue(true));
+                QVERIFY2(!body.contains(QStringLiteral("hold_minutes")),
+                         "a hold with no chosen length must post no hold_minutes");
+            } else if (entry.sessionId == QLatin1String("s-choice-hour")) {
+                QVERIFY(entry.report.hasHold);
+                QVERIFY(entry.report.hold);
+                QCOMPARE(entry.report.holdMinutes, 60);
+                QCOMPARE(body.value(QStringLiteral("hold_minutes")).toInt(), 60);
+            } else if (entry.sessionId == QLatin1String("s-choice-nolimit")) {
+                QVERIFY(entry.report.hasHold);
+                QVERIFY(entry.report.hold);
+                QCOMPARE(entry.report.holdMinutes, 0);
+                QCOMPARE(body.value(QStringLiteral("hold_minutes")).toString(),
+                         QStringLiteral("no_limit"));
             } else {
                 QVERIFY2(!entry.report.hasHold,
                          "an older entry has no answer, and must keep replaying as legacy");
