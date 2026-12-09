@@ -549,6 +549,16 @@ public:
         m_cancelBody = body;
     }
 
+    /// 08-04 T1 / ADR-0203 AD-8: what `POST /api/sessions/{id}/seat-hold` answers. 200 is the
+    /// session read carrying `seat_hold` (idempotent), 404 is a server older than the route, 409 is
+    /// the closed `seat_hold_not_offered` refusal.
+    void answerSeatHold(int status, const QByteArray& body = QByteArray())
+    {
+        QMutexLocker lock(&m_mutex);
+        m_seatHoldStatus = status;
+        m_seatHoldBody = body;
+    }
+
     /// 04-28-FIX F1 (CR-01): keep the next `/cancel` answer pending until `releaseHeldCancel()`,
     /// so a test can deliver a competing callback between the tap and the confirmation.
     void holdNextCancelAnswer()
@@ -681,7 +691,8 @@ public:
     /// `endReason` - a session with no blame at all sends neither.
     void answerSession(const QString& id, const QString& state, const QString& endReason = QString(),
                        int minutesBilled = 0, const QString& endBlame = QString(),
-                       const QString& endReference = QString())
+                       const QString& endReference = QString(),
+                       const QString& startPath = QString())
     {
         QMutexLocker lock(&m_mutex);
         QJsonObject object;
@@ -691,6 +702,9 @@ public:
         object.insert(QStringLiteral("minutes_billed"), minutesBilled);
         object.insert(QStringLiteral("reconnect_count"), 0);
         object.insert(QStringLiteral("requested_at"), QStringLiteral("2026-09-19T00:00:00Z"));
+        if (!startPath.isEmpty()) {
+            object.insert(QStringLiteral("start_path"), startPath);
+        }
         if (!endReason.isEmpty()) {
             object.insert(QStringLiteral("end_reason"), endReason);
         }
@@ -922,6 +936,17 @@ protected:
             return new FakeReply(loginStatus, loginBody, this);
         }
 
+        if (path.endsWith(QLatin1String("/seat-hold"))) {
+            int seatHoldStatus;
+            QByteArray seatHoldBody;
+            {
+                QMutexLocker lock(&m_mutex);
+                seatHoldStatus = m_seatHoldStatus;
+                seatHoldBody = m_seatHoldBody;
+            }
+            return new FakeReply(seatHoldStatus, seatHoldBody, this);
+        }
+
         if (path.endsWith(QLatin1String("/cancel"))) {
             int cancelStatus;
             QByteArray cancelBody;
@@ -1048,6 +1073,12 @@ private:
     QHash<QString, QList<QByteArray>> m_bodyHistory;
     int m_cancelStatus = 200;
     QByteArray m_cancelBody = QByteArrayLiteral("{\"status\":true}");
+
+    // 08-04 T1: `POST /api/sessions/{id}/seat-hold` (ADR-0203 AD-8). A 200 is the session read
+    // carrying `seat_hold`; a 404 is a server older than the route; a 409 `seat_hold_not_offered`
+    // is the refusal envelope.
+    int m_seatHoldStatus = 200;
+    QByteArray m_seatHoldBody;
     bool m_holdCancel = false;
     FakeReply* m_lastCancelReply = nullptr;
     int m_resumeStatus = 201;
@@ -4710,11 +4741,9 @@ private slots:
             << "We lost contact with this rig, so the session ended. You were charged for 3 minutes."
             << QStringLiteral("We lost contact with this rig, so the session ended. You were charged "
                               "for %1 minutes.").arg(mono.arg(3));
-        QTest::newRow("the customer's new Play replaced it, one minute")
-            << "READY" << "COMPLETED" << "REPLACED_BY_PLAY" << 1 << stream
-            << "Ended by your new Play. You were charged for 1 minute."
-            << QStringLiteral("Ended by your new Play. You were charged for %1 minute.")
-                   .arg(mono.arg(1));
+        // D-18 (08-04): a waiting window replaced by the customer's own newer Play no longer shows
+        // the failure view; `aReplacedWaitingWindowGoesHomeQuietly` and
+        // `aSeatHeldSessionLeavesTheWaitingWindowOnHome` below pin that in place of this row.
         QTest::newRow("support ended it")
             << "ALLOCATED" << "CANCELLED" << "OPERATOR_FORCED" << 0 << rig
             << "Support ended this session. You were charged for 0 minutes."
@@ -6211,6 +6240,51 @@ private slots:
             m_fake->bodyFor(QStringLiteral("/api/sessions/s-stages/end"))).object();
         QCOMPARE(sent.value(QStringLiteral("failed")).toBool(), true);
         QCOMPARE(sent.value(QStringLiteral("stage")).toString(), QStringLiteral("connecting"));
+    }
+
+    // --- D-18 (08-04): a window that was still waiting steps aside quietly ----------------------
+
+    void aReplacedWaitingWindowGoesHomeQuietly()
+    {
+        SeatHubClient client;
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        client.teardown()->setVerifyIntervalMs(1);
+
+        // The customer pressed Resume in a second window: the server ended this one's session with
+        // its own reason while this window was still waiting (no engine, no stream).
+        SessionInfo over = sessionIn(QStringLiteral("CANCELLED"));
+        over.endReason = QStringLiteral("REPLACED_BY_PLAY");
+        report(client, over);
+
+        QVERIFY(!client.connectFailed());
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(client.endReasonText(), QString());
+        QVERIFY(client.failure().value(QStringLiteral("error")).toString().isEmpty());
+        // The server already ended it with its own reason, so this window posts no second End: a
+        // replaced session is never relabelled a failed start.
+        QTest::qWait(150);
+        QVERIFY(!m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-stages/end")));
+    }
+
+    void aSeatHeldSessionLeavesTheWaitingWindowOnHome()
+    {
+        SeatHubClient client;
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        client.teardown()->setVerifyIntervalMs(1);
+
+        SessionInfo over = sessionIn(QStringLiteral("CANCELLED"));
+        over.endReason = QStringLiteral("SEAT_HELD");
+        report(client, over);
+
+        QVERIFY(!client.connectFailed());
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        // copy.md § Session end reasons: `SEAT_HELD` carries no bespoke sentence - what the customer
+        // sees is the converted return hold on Home, not an ended-session line.
+        QCOMPARE(client.endReasonText(), QString());
+        QTest::qWait(150);
+        QVERIFY(!m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-stages/end")));
     }
 
     void aStageFailureReportsItsEngineCodeAndPorts()
@@ -7966,6 +8040,7 @@ private slots:
 
         QTest::newRow("CUSTOMER_ENDED") << "CUSTOMER_ENDED" << "You ended it";
         QTest::newRow("REPLACED_BY_PLAY") << "REPLACED_BY_PLAY" << "Ended by your new Play";
+        QTest::newRow("SEAT_HELD") << "SEAT_HELD" << "Seat held";
         QTest::newRow("CONNECT_FAILED") << "CONNECT_FAILED" << "Didn't start, not charged";
         QTest::newRow("BALANCE_EXHAUSTED") << "BALANCE_EXHAUSTED" << "Balance ran out";
         QTest::newRow("HOST_LOST") << "HOST_LOST" << "Lost contact with the rig";
@@ -13853,6 +13928,200 @@ private slots:
                                                QStringLiteral("minimize")));
         QCOMPARE(engine->comboLetters.size(), 34);
         endStreaming(client, engine);
+    }
+
+    // --- 08-04 T1: Hold my seat (ADR-0203 AD-8, 3.59.0) -------------------------------------------
+
+    /// Reaches the connecting screen on a session whose `start_path` is `path`, with pairing polling
+    /// so the session read keeps riding every tick. Returns the session id.
+    void reachConnectingWithStartPath(SeatHubClient& client, const QString& path)
+    {
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-hold"), QStringLiteral("PREPARING"), QString(),
+                              0, QString(), QString(), path);
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-hold\"}"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.startPath(), path, 15000);
+    }
+
+    /// A 200 session read whose `seat_hold` is the one the server keeps: one of 10/30/60 with the
+    /// boot's press as `billing_from`, or `no_limit` with null billing.
+    static QByteArray heldSessionBody(const QString& id, const QJsonObject& seatHold)
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("id"), id);
+        object.insert(QStringLiteral("state"), QStringLiteral("PREPARING"));
+        object.insert(QStringLiteral("start_path"), QStringLiteral("boot"));
+        object.insert(QStringLiteral("seat_hold"), seatHold);
+        return QJsonDocument(object).toJson(QJsonDocument::Compact);
+    }
+
+    /// The chosen length leaves as the contract's `SeatHoldRequest` - one of 10/30/60 - and nothing
+    /// else goes with it: no cost, no cap, no length the customer did not press (T-08-13/14).
+    void aSeatHoldPressSendsTheChosenLengthAndShowsTheHeldSeat()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("boot"));
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 30);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("2026-12-07T10:00:00Z"));
+        m_fake->answerSeatHold(200, heldSessionBody(QStringLiteral("s-hold"), seatHold));
+
+        client.requestSeatHold(30);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-hold/seat-hold")),
+            15000);
+
+        const QJsonObject sent = QJsonDocument::fromJson(
+                                     m_fake->bodyFor(QStringLiteral("/api/sessions/s-hold/seat-hold")))
+                                     .object();
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.value(QStringLiteral("minutes")).toInt(), 30);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.seatHold().value(QStringLiteral("held")).toBool(), true,
+                                  15000);
+        QCOMPARE(client.seatHold().value(QStringLiteral("minutes")).toInt(), 30);
+        QCOMPARE(client.seatHold().value(QStringLiteral("noLimit")).toBool(), false);
+        QCOMPARE(client.seatHold().value(QStringLiteral("text")).toString(),
+                 QStringLiteral("30 minutes"));
+        QCOMPARE(client.seatHold().value(QStringLiteral("textArabic")).toString(),
+                 QString::fromUtf8("30 دقيقة"));
+        QCOMPARE(client.seatHold().value(QStringLiteral("billingFrom")).toString(),
+                 QStringLiteral("2026-12-07T10:00:00Z"));
+        QVERIFY(client.seatHold().value(QStringLiteral("error")).toString().isEmpty());
+
+        // Holding a seat is not ending the session: no `/end`, and the screen stays where it was.
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+    }
+
+    /// `No limit` is the contract's string `no_limit`, never 0 and never a large number.
+    void aNoLimitSeatHoldSendsTheStringAndReadsItBack()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("queue"));
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), QJsonValue::Null);
+        seatHold.insert(QStringLiteral("no_limit"), true);
+        seatHold.insert(QStringLiteral("billing_from"), QJsonValue::Null);
+        m_fake->answerSeatHold(200, heldSessionBody(QStringLiteral("s-hold"), seatHold));
+
+        client.requestSeatHoldNoLimit();
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-hold/seat-hold")),
+            15000);
+
+        const QJsonObject sent = QJsonDocument::fromJson(
+                                     m_fake->bodyFor(QStringLiteral("/api/sessions/s-hold/seat-hold")))
+                                     .object();
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.value(QStringLiteral("minutes")).toString(), QStringLiteral("no_limit"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.seatHold().value(QStringLiteral("held")).toBool(), true,
+                                  15000);
+        QCOMPARE(client.seatHold().value(QStringLiteral("noLimit")).toBool(), true);
+        QCOMPARE(client.seatHold().value(QStringLiteral("text")).toString(),
+                 QStringLiteral("No limit"));
+        QCOMPARE(client.seatHold().value(QStringLiteral("textArabic")).toString(),
+                 QString::fromUtf8("بلا حد"));
+    }
+
+    /// A refusal keeps the customer on the screen with the server's own sentence and reference, and
+    /// nothing changes underneath (the session is not ended, no hold is recorded).
+    void aSeatHoldRefusalShowsTheServersSentenceAndChangesNothing()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("boot"));
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerSeatHold(409, playRefusalBody(QStringLiteral("This seat can't be held."),
+                                                    QStringLiteral("SH-5H0LD1"),
+                                                    QStringLiteral("seat_hold_not_offered")));
+        client.requestSeatHold(10);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-hold/seat-hold")),
+            15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.seatHold().value(QStringLiteral("error")).toString(),
+                                  QStringLiteral("This seat can't be held."), 15000);
+        QCOMPARE(client.seatHold().value(QStringLiteral("reference")).toString(),
+                 QStringLiteral("SH-5H0LD1"));
+        QCOMPARE(client.seatHold().value(QStringLiteral("held")).toBool(), false);
+        QCOMPARE(client.seatHold().value(QStringLiteral("busy")).toBool(), false);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QVERIFY(client.failure().isEmpty());
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    /// D-22: 0.1.49 ships before the server, where the route does not exist yet. A 404 is the
+    /// existing generic failure sentence, never a raw status, and the screen is unchanged.
+    void aSeatHold404OnAnOlderServerShowsTheGenericFailure()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("queue"));
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerSeatHold(404, QByteArray());
+        client.requestSeatHold(60);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-hold/seat-hold")),
+            15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.seatHold().value(QStringLiteral("busy")).toBool(), false,
+                                  15000);
+        const QString shown = client.seatHold().value(QStringLiteral("error")).toString();
+        QVERIFY(!shown.isEmpty());
+        QCOMPARE(client.seatHold().value(QStringLiteral("held")).toBool(), false);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    /// A Play refused for a cooldown shows the server's sentence and, beneath it, the approved
+    /// Arabic for that cause and that length, in both units the server uses (T-08-14). Nothing
+    /// counts down on the client and no rate is rendered.
+    void aPlayRefusedForCooldownShowsHowLongInBothLanguages()
+    {
+        struct Case
+        {
+            const char* sentence;
+            const char* arabic;
+            int retryAfterSeconds;
+        };
+        const Case cases[] = {
+            { "Your PC is still on. Play reopens in 30 seconds.",
+              "جهازك لا يزال قيد التشغيل. يمكنك البدء مرة أخرى خلال 30 ثانية.", 30 },
+            { "Your PC is still on. Play reopens in 5 minutes.",
+              "جهازك لا يزال قيد التشغيل. يمكنك البدء مرة أخرى خلال 5 دقيقة.", 300 },
+            { "Too many stops in a row. Play reopens in 10 minutes.",
+              "أوقفت الطلب مرات كثيرة متتالية. يمكنك البدء مرة أخرى خلال 10 دقيقة.", 600 },
+        };
+        for (const Case& one : cases) {
+            SeatHubClient client;
+            reachHome(client, 90);
+            QVERIFY(!QTest::currentTestFailed());
+            QJsonObject body;
+            body.insert(QStringLiteral("status"), false);
+            body.insert(QStringLiteral("error"), QString::fromUtf8(one.sentence));
+            body.insert(QStringLiteral("reference"), QStringLiteral("SH-C00LQ1"));
+            body.insert(QStringLiteral("failure"), QStringLiteral("PLAY_COOLDOWN"));
+            body.insert(QStringLiteral("retry_after_seconds"), one.retryAfterSeconds);
+            m_fake->answerPlay(409, QJsonDocument(body).toJson(QJsonDocument::Compact));
+
+            client.start();
+            QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 15000);
+            QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
+                     QString::fromUtf8(one.sentence));
+            QCOMPARE(client.endReasonTextArabic(), QString::fromUtf8(one.arabic));
+            QVERIFY(!client.contactSupportVisible());
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        }
     }
 };
 

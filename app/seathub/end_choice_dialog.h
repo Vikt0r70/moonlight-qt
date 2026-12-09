@@ -20,13 +20,14 @@
 //   - capture released BEFORE the dialog window is created -> the cursor is visible and
 //     Tab/Escape/Enter reach the dialog, then the exact saved state is restored after it closes,
 //     by whatever path, unless the stream window is already hidden/destroyed;
-//   - two exclusive options (`Hold for 5 minutes`, ticked; `Stop now`) and two separate actions
+//   - two exclusive options (`Hold my seat`, ticked, with the four lengths `10 minutes`,
+//     `30 minutes`, `1 hour` and `No limit`; or `Cancel my session`) and two separate actions
 //     (`End session`, the default action, and `Keep playing`). Enter on a focused option only
 //     selects it; confirming is its own press, so Enter never commits a paid hold by surprise.
 //
 // SDL's Windows pump never calls `IsDialogMessage` (`SDL_windowsevents.c:1911-1945`), so the small
-// keyboard contract lives here: focus starts on the ticked option, Tab/Shift+Tab move between all
-// four controls, Enter activates the focused control, Escape dismisses. Space is native on a
+// keyboard contract lives here: focus starts on the ticked option, Tab/Shift+Tab move between every
+// control, Enter activates the focused control, Escape dismisses. Space is native on a
 // `BUTTON`. There is deliberately no nested modal loop: the stream keeps pumping frames and
 // liveness while the question is open (D-04: no timeout).
 //
@@ -63,8 +64,9 @@ enum class EndChoice { None, Hold, Stop };
 /// consent-free quit.
 enum class EndRequest { NoStream, Opened, Failed };
 
-/// The approved copy (`docs/spec/copy.md` § In session, landed by 04-03 and amended by 04-12 O1).
-/// Both scripts travel together; nothing is chosen from the machine's UI language.
+/// The approved copy (`docs/spec/copy.md` § In session, landed by 04-03, amended by 04-12 O1 and
+/// relabelled by 08-04). Both scripts travel together; nothing is chosen from the machine's UI
+/// language.
 struct EndChoiceLabels
 {
     std::wstring caption;   // "End session?"
@@ -72,12 +74,20 @@ struct EndChoiceLabels
     std::wstring headingAr; // "إنهاء الجلسة؟", 13 px
     std::wstring bodyEn;    // "Unused minutes stay in your account."
     std::wstring bodyAr;
-    std::wstring costEn;    // Hold cost, O1
+    std::wstring costEn;    // seat-hold and cancel cost, 08-04
     std::wstring costAr;    // flagged for owner review
-    std::wstring holdEn;    // "Hold for 5 minutes"
+    std::wstring holdEn;    // "Hold my seat"
     std::wstring holdAr;
-    std::wstring stopEn;    // "Stop now"
+    std::wstring stopEn;    // "Cancel my session"
     std::wstring stopAr;
+    std::wstring length10En; // "10 minutes" over its Arabic, one button per length (ADR-0203)
+    std::wstring length10Ar;
+    std::wstring length30En;
+    std::wstring length30Ar;
+    std::wstring length60En;
+    std::wstring length60Ar;
+    std::wstring lengthNoLimitEn;
+    std::wstring lengthNoLimitAr;
     std::wstring endEn;     // "End session" - the confirmation action, both scripts
     std::wstring keepEn;    // "Keep playing", both scripts
 
@@ -90,6 +100,12 @@ public:
     using Result = std::function<void(EndChoice)>;
     using AnswerSink = std::function<void(bool hold)>;
     using StopFn = std::function<bool()>;
+
+    /// The length the customer chose for a Hold answer, read after the sink ran: 10, 30 or 60 whole
+    /// minutes, 0 for `No limit`, and -1 when the answer was not a hold or no length was read. The
+    /// sink keeps its one-boolean shape, so every existing recipient keeps working unchanged; the
+    /// facade reads this beside the boolean and puts it in the End body as `hold_minutes`.
+    static int chosenHoldMinutes();
 
     /// Show the one question. `owner` is the Qt window before a stream, or the SDL stream window
     /// during one; `sdlWindow` is null on the Qt path (no stream capture exists yet). Returns false
@@ -149,6 +165,10 @@ public:
         HWND costAr = nullptr;
         HWND hold = nullptr;
         HWND holdAr = nullptr;
+        HWND length10 = nullptr;
+        HWND length30 = nullptr;
+        HWND length60 = nullptr;
+        HWND lengthNoLimit = nullptr;
         HWND stop = nullptr;
         HWND stopAr = nullptr;
         HWND end = nullptr;
@@ -174,6 +194,10 @@ constexpr int kIdHold = 101;
 constexpr int kIdStop = 102;
 constexpr int kIdEnd = 103;
 constexpr int kIdKeep = 104;
+constexpr int kIdLength10 = 105;
+constexpr int kIdLength30 = 106;
+constexpr int kIdLength60 = 107;
+constexpr int kIdLengthNoLimit = 108;
 constexpr wchar_t kClassName[] = L"RentaPCEndChoice";
 
 /// The one scale function: 96 dpi is the unit, any real DPI scales every logical pixel through
@@ -195,6 +219,10 @@ struct State
     HWND costAr = nullptr;
     HWND hold = nullptr;
     HWND holdAr = nullptr;
+    HWND length10 = nullptr;
+    HWND length30 = nullptr;
+    HWND length60 = nullptr;
+    HWND lengthNoLimit = nullptr;
     HWND stop = nullptr;
     HWND stopAr = nullptr;
     HWND end = nullptr;
@@ -229,6 +257,8 @@ inline SDL_Window* g_streamWindow = nullptr;
 inline DWORD g_streamThread = 0;
 inline bool g_streamSubclassed = false;
 inline EndChoiceDialog::AnswerSink g_runAnswer;
+/// The length of the last answered question (10/30/60, 0 = no limit, -1 = no hold length read).
+inline int g_lastHoldMinutes = -1;
 inline EndChoiceDialog::StopFn g_stop;
 inline bool g_stopPending = false;
 inline bool g_stopLogged = false;
@@ -372,6 +402,26 @@ inline void reEnableOwner(State* st)
     }
 }
 
+inline int readHoldMinutes(HWND hwnd)
+{
+    if (!hwnd) {
+        return -1;
+    }
+    if (IsDlgButtonChecked(hwnd, kIdLengthNoLimit) == BST_CHECKED) {
+        return 0;
+    }
+    if (IsDlgButtonChecked(hwnd, kIdLength60) == BST_CHECKED) {
+        return 60;
+    }
+    if (IsDlgButtonChecked(hwnd, kIdLength30) == BST_CHECKED) {
+        return 30;
+    }
+    if (IsDlgButtonChecked(hwnd, kIdLength10) == BST_CHECKED) {
+        return 10;
+    }
+    return -1;
+}
+
 inline void finish(EndChoice choice)
 {
     State* st = g_state;
@@ -380,6 +430,9 @@ inline void finish(EndChoice choice)
     }
     st->closed = true;
     st->answered = choice;
+    // Read the length here, on the answer, so the sink that runs from `WM_DESTROY` and the facade
+    // behind it see the choice the customer actually made.
+    g_lastHoldMinutes = choice == EndChoice::Hold ? readHoldMinutes(st->hwnd) : -1;
     reEnableOwner(st);
     DestroyWindow(st->hwnd);
 }
@@ -411,9 +464,11 @@ inline void cycleFocus(HWND from, bool backward)
     if (!st) {
         return;
     }
-    HWND order[] = { st->hold, st->stop, st->end, st->keep };
+    HWND order[] = { st->hold, st->length10, st->length30, st->length60, st->lengthNoLimit,
+                     st->stop, st->end, st->keep };
+    constexpr int orderCount = 8;
     int index = -1;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < orderCount; ++i) {
         if (order[i] == from) {
             index = i;
         }
@@ -421,10 +476,10 @@ inline void cycleFocus(HWND from, bool backward)
     if (index < 0) {
         // A click on the dialog background leaves the dialog itself focused; the next Tab starts at
         // the first control rather than jumping into the middle of the order.
-        SetFocus(backward ? order[3] : order[0]);
+        SetFocus(backward ? order[orderCount - 1] : order[0]);
         return;
     }
-    const int next = backward ? (index + 3) % 4 : (index + 1) % 4;
+    const int next = backward ? (index + orderCount - 1) % orderCount : (index + 1) % orderCount;
     SetFocus(order[next]);
 }
 
@@ -601,6 +656,24 @@ inline int layoutChildren(State* st)
     placePixels(st->holdAr, arrowIndent, y, arrowWidth, holdArHeight);
     y += holdArHeight + MulDiv(6, scale, 96);
 
+    // The four hold lengths, one row under the Hold option (ADR-0203). Each button draws its English
+    // label over its Arabic, the same way the actions do, because a row of four separate Arabic
+    // statics would not fit one non-mirrored LTR line.
+    const int lengthGap = MulDiv(8, scale, 96);
+    const int lengthWidth = (arrowWidth - 3 * lengthGap) / 4;
+    const int lengthTextWidth = lengthWidth - MulDiv(8, scale, 96);
+    const int lengthHeight =
+        (std::max)(MulDiv(40, scale, 96),
+                   textHeight(st->bodyFont, st->labels.length10En, lengthTextWidth)
+                       + textHeight(st->bodyFont, st->labels.length10Ar, lengthTextWidth)
+                       + MulDiv(8, scale, 96));
+    int lengthX = arrowIndent;
+    for (HWND button : { st->length10, st->length30, st->length60, st->lengthNoLimit }) {
+        placePixels(button, lengthX, y, lengthWidth, lengthHeight);
+        lengthX += lengthWidth + lengthGap;
+    }
+    y += lengthHeight + MulDiv(8, scale, 96);
+
     const int stopHeight = (std::max)(MulDiv(22, scale, 96),
                                       textHeight(st->bodyFont, st->labels.stopEn,
                                                  width - MulDiv(24, scale, 96))
@@ -649,6 +722,25 @@ inline bool createChildren(State* st)
                            st->bodyFont);
     st->stop = makeChild(st->hwnd, L"BUTTON", st->labels.stopEn,
                          BS_AUTORADIOBUTTON | WS_TABSTOP, kIdStop, st->bodyFont);
+    // The four lengths are their own radio group, created after the hold/stop pair so a click on one
+    // never unchecks `Hold my seat`; layout puts them directly under the Hold option.
+    st->length10 = makeChild(st->hwnd, L"BUTTON",
+                            st->labels.length10En + L"\r\n" + st->labels.length10Ar,
+                            BS_AUTORADIOBUTTON | BS_MULTILINE | WS_GROUP | WS_TABSTOP, kIdLength10,
+                            st->bodyFont);
+    st->length30 = makeChild(st->hwnd, L"BUTTON",
+                            st->labels.length30En + L"\r\n" + st->labels.length30Ar,
+                            BS_AUTORADIOBUTTON | BS_MULTILINE | WS_TABSTOP, kIdLength30,
+                            st->bodyFont);
+    st->length60 = makeChild(st->hwnd, L"BUTTON",
+                            st->labels.length60En + L"\r\n" + st->labels.length60Ar,
+                            BS_AUTORADIOBUTTON | BS_MULTILINE | WS_TABSTOP, kIdLength60,
+                            st->bodyFont);
+    st->lengthNoLimit = makeChild(st->hwnd, L"BUTTON",
+                                 st->labels.lengthNoLimitEn + L"\r\n"
+                                     + st->labels.lengthNoLimitAr,
+                                 BS_AUTORADIOBUTTON | BS_MULTILINE | WS_TABSTOP,
+                                 kIdLengthNoLimit, st->bodyFont);
     st->stopAr = makeChild(st->hwnd, L"STATIC", st->labels.stopAr, SS_LEFT | SS_NOPREFIX, -1,
                            st->bodyFont);
     st->end = makeChild(st->hwnd, L"BUTTON", st->labels.endEn,
@@ -657,15 +749,20 @@ inline bool createChildren(State* st)
                          BS_PUSHBUTTON | BS_MULTILINE | WS_TABSTOP, kIdKeep, st->bodyFont);
     if (!st->headingEn || !st->headingAr || !st->bodyEn || !st->bodyAr || !st->costEn
         || !st->costAr || !st->hold
-        || !st->holdAr || !st->stop || !st->stopAr || !st->end || !st->keep) {
+        || !st->holdAr || !st->stop || !st->stopAr || !st->length10 || !st->length30
+        || !st->length60 || !st->lengthNoLimit || !st->end || !st->keep) {
         return false;
     }
-    for (HWND button : { st->hold, st->stop, st->end, st->keep }) {
+    for (HWND button : { st->hold, st->stop, st->length10, st->length30, st->length60,
+                         st->lengthNoLimit, st->end, st->keep }) {
         if (!SetWindowSubclass(button, buttonProc, 1, 0)) {
             return false;
         }
     }
     CheckRadioButton(st->hwnd, kIdHold, kIdStop, kIdHold);
+    // `10 minutes` is ticked with `Hold my seat`, so the End body always carries a length
+    // (`docs/spec/copy.md` § In session).
+    CheckRadioButton(st->hwnd, kIdLength10, kIdLengthNoLimit, kIdLength10);
     st->contentHeight = layoutChildren(st);
     return true;
 }
@@ -712,7 +809,8 @@ inline LRESULT CALLBACK dialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         setControlFont(st, st->headingEn, st->headingFont);
         setControlFont(st, st->headingAr, st->bodyFont);
         for (HWND control : { st->bodyEn, st->bodyAr, st->costEn, st->costAr, st->hold, st->holdAr,
-                              st->stop, st->stopAr, st->end, st->keep }) {
+                              st->stop, st->stopAr, st->length10, st->length30, st->length60,
+                              st->lengthNoLimit, st->end, st->keep }) {
             setControlFont(st, control, st->bodyFont);
         }
         st->contentHeight = layoutChildren(st);
@@ -744,6 +842,14 @@ inline LRESULT CALLBACK dialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         case kIdHold:
         case kIdStop:
             // The radio selects itself; Enter over an option must never confirm the choice.
+            return 0;
+        case kIdLength10:
+        case kIdLength30:
+        case kIdLength60:
+        case kIdLengthNoLimit:
+            // A length only means anything with the hold option, so choosing one selects it. The
+            // length group is independent, so `Hold my seat` is ticked explicitly.
+            CheckRadioButton(st ? st->hwnd : hwnd, kIdHold, kIdStop, kIdHold);
             return 0;
         case kIdEnd: {
             const bool hold = IsDlgButtonChecked(st ? st->hwnd : hwnd, kIdHold) == BST_CHECKED;
@@ -906,15 +1012,32 @@ inline EndChoiceLabels EndChoiceLabels::approved()
     labels.headingAr = L"إنهاء الجلسة؟";
     labels.bodyEn = L"Unused minutes stay in your account.";
     labels.bodyAr = L"الدقائق غير المستخدمة تبقى في حسابك.";
-    labels.costEn = L"Hold uses 1 wallet minute for each full minute you hold the PC, up to 5 minutes.";
-    labels.costAr = L"يُخصم من رصيدك دقيقة واحدة مقابل كل دقيقة كاملة تحتفظ فيها بالجهاز، بحد أقصى 5 دقائق.";
-    labels.holdEn = L"Hold for 5 minutes";
-    labels.holdAr = L"احتفظ بالجهاز 5 دقائق";
-    labels.stopEn = L"Stop now";
-    labels.stopAr = L"أوقف الآن";
+    labels.costEn = L"Hold my seat uses 1 wallet minute for each full minute you hold the PC, up to "
+                    L"the length you choose. Cancel my session costs at least 5 minutes, and a longer "
+                    L"session pays only what it used.";
+    labels.costAr = L"يُخصم من رصيدك دقيقة واحدة مقابل كل دقيقة كاملة تحتفظ فيها بالجهاز، بحسب المدة "
+                     L"التي تختارها. الإلغاء يكلفك 5 دقائق على الأقل، والجلسة الأطول تُحسب حسب "
+                     L"استخدامها.";
+    labels.holdEn = L"Hold my seat";
+    labels.holdAr = L"احتفظ بمقعدي";
+    labels.stopEn = L"Cancel my session";
+    labels.stopAr = L"إلغاء جلستي";
+    labels.length10En = L"10 minutes";
+    labels.length10Ar = L"10 دقائق";
+    labels.length30En = L"30 minutes";
+    labels.length30Ar = L"30 دقيقة";
+    labels.length60En = L"1 hour";
+    labels.length60Ar = L"ساعة واحدة";
+    labels.lengthNoLimitEn = L"No limit";
+    labels.lengthNoLimitAr = L"بلا حد";
     labels.endEn = L"End session\r\nإنهاء الجلسة";
     labels.keepEn = L"Keep playing\r\nمتابعة اللعب";
     return labels;
+}
+
+inline int EndChoiceDialog::chosenHoldMinutes()
+{
+    return end_choice_detail::g_lastHoldMinutes;
 }
 
 inline bool EndChoiceDialog::isOpen()
@@ -1254,6 +1377,10 @@ inline EndChoiceDialog::TestHandles EndChoiceDialog::testHandles()
         handles.costAr = end_choice_detail::g_state->costAr;
         handles.hold = end_choice_detail::g_state->hold;
         handles.holdAr = end_choice_detail::g_state->holdAr;
+        handles.length10 = end_choice_detail::g_state->length10;
+        handles.length30 = end_choice_detail::g_state->length30;
+        handles.length60 = end_choice_detail::g_state->length60;
+        handles.lengthNoLimit = end_choice_detail::g_state->lengthNoLimit;
         handles.stop = end_choice_detail::g_state->stop;
         handles.stopAr = end_choice_detail::g_state->stopAr;
         handles.end = end_choice_detail::g_state->end;
@@ -1283,6 +1410,7 @@ public:
     using Result = std::function<void(EndChoice)>;
     using AnswerSink = std::function<void(bool hold)>;
     using StopFn = std::function<bool()>;
+    static int chosenHoldMinutes() { return -1; }
     static bool show(void*, void*, const EndChoiceLabels&, Result) { return false; }
     static bool isOpen() { return false; }
     static void bringToFront() {}

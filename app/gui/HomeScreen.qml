@@ -505,7 +505,7 @@ Item {
                 variant: "ghost"
                 visible: !root.accountFailed
                 text: qsTr("End hold")
-                onClicked: root.client.endHold()
+                onClicked: endHoldPopup.open()
             }
         }
 
@@ -655,6 +655,75 @@ Item {
 
             onClicked: root.client.openTopUp()
         }
+        }
+    }
+
+    // D-08 (screens.md §23): `End hold` asks first. The hold ends at once and the PC goes to the
+    // next customer; the popup never speaks about Play, and dismissing it leaves Play as it was.
+    Popup {
+        id: endHoldPopup
+        objectName: "endHoldPopup"
+        parent: Overlay.overlay
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        width: Math.min(parent ? parent.width - Metrics.s16 : 420, 420)
+        height: endHoldContent.implicitHeight + Metrics.s8
+        x: parent ? (parent.width - width) / 2 : 0
+        y: parent ? (parent.height - height) / 2 : 0
+
+        background: Rectangle {
+            color: Tokens.surface2Default
+            radius: Metrics.radiusMd
+            border.width: 1
+            border.color: Tokens.borderDefault
+        }
+
+        contentItem: Column {
+            id: endHoldContent
+            spacing: Metrics.s4
+
+            Text {
+                objectName: "endHoldTitle"
+                width: parent.width
+                text: qsTr("End this hold?")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                objectName: "endHoldBody"
+                width: parent.width
+                text: qsTr("The hold ends now and the PC goes to the next customer.")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            SeatHubButton {
+                objectName: "endHoldConfirmButton"
+                width: parent.width
+                text: qsTr("End hold")
+
+                onClicked: {
+                    endHoldPopup.close();
+                    root.client.endHold();
+                }
+            }
+
+            SeatHubButton {
+                objectName: "endHoldKeepButton"
+                width: parent.width
+                variant: "ghost"
+                text: qsTr("Keep it")
+
+                onClicked: endHoldPopup.close()
+            }
         }
     }
 }

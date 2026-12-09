@@ -540,14 +540,29 @@ private slots:
     }
 
     // 3. The keyboard contract, because SDL's pump never calls IsDialogMessage: focus starts on the
-    // ticked Hold, Tab visits all four controls, Enter on an option only selects, Enter on `End
-    // session` confirms, Escape dismisses once with no answer.
+    // ticked Hold, Tab visits all eight controls in their laid-out order - the ticked `Hold my seat`,
+    // its four lengths (`10 minutes`, `30 minutes`, `1 hour`, `No limit`), `Cancel my session`,
+    // `End session` and `Keep playing` - Enter on an option only selects, Enter on `End session`
+    // confirms, Escape dismisses once with no answer.
     void tabAndEnterReachTheFocusedControlAndEscapeDismisses()
     {
         createStreamWindow(QStringLiteral("Windowed"));
         QVERIFY(openQuestion());
         QCOMPARE(focusedId(), detail::kIdHold);
 
+        // Five Tabs from the ticked Hold: the four lengths in their drawn order, then the cancel.
+        pressKey(VK_TAB);
+        pump(40);
+        QCOMPARE(focusedId(), detail::kIdLength10);
+        pressKey(VK_TAB);
+        pump(40);
+        QCOMPARE(focusedId(), detail::kIdLength30);
+        pressKey(VK_TAB);
+        pump(40);
+        QCOMPARE(focusedId(), detail::kIdLength60);
+        pressKey(VK_TAB);
+        pump(40);
+        QCOMPARE(focusedId(), detail::kIdLengthNoLimit);
         pressKey(VK_TAB);
         pump(40);
         QCOMPARE(focusedId(), detail::kIdStop);
@@ -575,10 +590,15 @@ private slots:
         QVERIFY(EndChoiceDialog::isOpen());
         QVERIFY(m_answers.isEmpty());
 
-        // Tab reaches Keep; Enter there dismisses without an answer.
-        pressKey(VK_TAB); // stop
-        pressKey(VK_TAB); // end
-        pressKey(VK_TAB); // keep
+        // Tab reaches Keep: seven Tabs from the ticked Hold (four lengths, stop, end, keep); Enter
+        // there dismisses without an answer.
+        pressKey(VK_TAB); // 10 minutes
+        pressKey(VK_TAB); // 30 minutes
+        pressKey(VK_TAB); // 1 hour
+        pressKey(VK_TAB); // No limit
+        pressKey(VK_TAB); // Cancel my session
+        pressKey(VK_TAB); // End session
+        pressKey(VK_TAB); // Keep playing
         pump(40);
         QCOMPARE(focusedId(), detail::kIdKeep);
         pressKey(VK_RETURN);
@@ -905,8 +925,11 @@ private slots:
     {
         createStreamWindow(QStringLiteral("Windowed"));
         QVERIFY(openQuestion());
-        pressKey(VK_TAB); // stop
-        pressKey(VK_TAB); // end
+        // Six Tabs from the ticked Hold land on `End session`: the four lengths, then `Cancel my
+        // session`; Enter there is the one confirmation.
+        for (int tab = 0; tab < 6; ++tab) {
+            pressKey(VK_TAB);
+        }
         pressKey(VK_RETURN);
         pump(60);
         QCOMPARE(m_answers.size(), 1);
@@ -1020,14 +1043,23 @@ private slots:
         const auto handles = EndChoiceDialog::testHandles();
         QVERIFY(handles.hold && handles.stop && handles.end && handles.keep);
 
-        QVERIFY2(windowText(handles.hold).contains(QStringLiteral("Hold for 5 minutes")),
+        QVERIFY2(windowText(handles.hold).contains(QStringLiteral("Hold my seat")),
                  qPrintable(windowText(handles.hold)));
         QVERIFY2(windowText(handles.holdAr).contains(QString::fromUtf8("احتفظ")),
                  qPrintable(windowText(handles.holdAr)));
-        QVERIFY2(windowText(handles.stop).contains(QStringLiteral("Stop now")),
+        QVERIFY2(windowText(handles.stop).contains(QStringLiteral("Cancel my session")),
                  qPrintable(windowText(handles.stop)));
-        QVERIFY2(windowText(handles.stopAr).contains(QString::fromUtf8("أوقف")),
+        QVERIFY2(windowText(handles.stopAr).contains(QString::fromUtf8("إلغاء")),
                  qPrintable(windowText(handles.stopAr)));
+        QVERIFY(handles.length10 && handles.length30 && handles.length60 && handles.lengthNoLimit);
+        QVERIFY2(windowText(handles.length10).contains(QStringLiteral("10 minutes")),
+                 qPrintable(windowText(handles.length10)));
+        QVERIFY2(windowText(handles.length30).contains(QStringLiteral("30 minutes")),
+                 qPrintable(windowText(handles.length30)));
+        QVERIFY2(windowText(handles.length60).contains(QStringLiteral("1 hour")),
+                 qPrintable(windowText(handles.length60)));
+        QVERIFY2(windowText(handles.lengthNoLimit).contains(QStringLiteral("No limit")),
+                 qPrintable(windowText(handles.lengthNoLimit)));
         QVERIFY2(windowText(handles.end).contains(QStringLiteral("End session")),
                  qPrintable(windowText(handles.end)));
         QVERIFY2(windowText(handles.end).contains(QString::fromUtf8("إنهاء")),
@@ -1124,8 +1156,9 @@ private slots:
     }
 
     // 13. Every approved string is drawn in full, at the approved words and sizes (R4 F5): the
-    // caption and both headings, both bodies and both cost lines. Each text control must be at
-    // least as tall as its own font needs at its own width, so no approved line is clipped.
+    // caption and both headings, both bodies and both cost lines, and the four hold lengths. Each
+    // text control must be at least as tall as its own font needs at its own width, so no approved
+    // line is clipped.
     void everyApprovedStringIsShownInFull()
     {
         createStreamWindow(QStringLiteral("Windowed"));
@@ -1151,11 +1184,13 @@ private slots:
         QCOMPARE(windowText(handles.bodyAr),
                  QString::fromUtf8("الدقائق غير المستخدمة تبقى في حسابك."));
         QCOMPARE(windowText(handles.costEn),
-                 QStringLiteral("Hold uses 1 wallet minute for each full minute you hold the PC, "
-                                "up to 5 minutes."));
+                 QStringLiteral("Hold my seat uses 1 wallet minute for each full minute you hold the "
+                                "PC, up to the length you choose. Cancel my session costs at least 5 "
+                                "minutes, and a longer session pays only what it used."));
         QCOMPARE(windowText(handles.costAr),
                  QString::fromUtf8("يُخصم من رصيدك دقيقة واحدة مقابل كل دقيقة كاملة تحتفظ فيها "
-                                   "بالجهاز، بحد أقصى 5 دقائق."));
+                                   "بالجهاز، بحسب المدة التي تختارها. الإلغاء يكلفك 5 دقائق على "
+                                   "الأقل، والجلسة الأطول تُحسب حسب استخدامها."));
 
         const HWND textControls[] = { handles.headingEn, handles.headingAr, handles.bodyEn,
                                       handles.bodyAr,      handles.costEn,    handles.costAr };
@@ -1185,6 +1220,49 @@ private slots:
 
         EndChoiceDialog::dismissWithoutAnswer();
         pump(20);
+        destroyStreamWindow();
+    }
+
+    // 14. ADR-0203: the hold length the customer picks travels beside the one boolean answer, so the
+    // End body can carry `hold_minutes`. Reviewed statically here - this suite runs visibly only.
+    void theChosenHoldLengthTravelsWithTheAnswer()
+    {
+        struct Case
+        {
+            HWND EndChoiceDialog::TestHandles::*button;
+            int expected;
+        };
+        const Case cases[] = { { &EndChoiceDialog::TestHandles::length10, 10 },
+                               { &EndChoiceDialog::TestHandles::length60, 60 },
+                               { &EndChoiceDialog::TestHandles::lengthNoLimit, 0 } };
+        for (const Case& one : cases) {
+            createStreamWindow(QStringLiteral("Windowed"));
+            QVERIFY(openQuestion());
+            const auto handles = EndChoiceDialog::testHandles();
+            QVERIFY(handles.length10 && handles.length30 && handles.length60 && handles.lengthNoLimit);
+            QVERIFY(handles.end);
+            realClick(handles.*(one.button));
+            pump(20);
+            realClick(handles.end);
+            pump(60);
+            QCOMPARE(m_answers.size(), 1);
+            QCOMPARE(m_answers.first(), true);
+            QCOMPARE(EndChoiceDialog::chosenHoldMinutes(), one.expected);
+            m_answers.clear();
+            destroyStreamWindow();
+        }
+
+        // `Cancel my session` answers `false` and carries no length at all.
+        createStreamWindow(QStringLiteral("Windowed"));
+        QVERIFY(openQuestion());
+        const auto handles = EndChoiceDialog::testHandles();
+        realClick(handles.stop);
+        pump(20);
+        realClick(handles.end);
+        pump(60);
+        QCOMPARE(m_answers.size(), 1);
+        QCOMPARE(m_answers.first(), false);
+        QCOMPARE(EndChoiceDialog::chosenHoldMinutes(), -1);
         destroyStreamWindow();
     }
 

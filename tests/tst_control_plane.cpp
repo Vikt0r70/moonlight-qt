@@ -1817,6 +1817,97 @@ private slots:
                  QStringLiteral("2026-11-29T00:00:00Z"));
         QVERIFY(parsedStarted(QJsonValue(QJsonValue::Null)).isEmpty());
         QVERIFY(parsedStarted(QJsonValue(QJsonValue::Undefined)).isEmpty());
+
+        // ADR-0203 (3.59.0/3.60.0): `start_path` is how this Play reached its PC - `fast` on an
+        // already-on PC, `boot` when the Play woke one, `queue` in line - and null on a historical
+        // row or any session no Play started (`openapi.yaml`, StartPath). A value the closed enum
+        // does not carry is read as none: the client never invents a path and never offers a seat
+        // hold from a guess.
+        auto parsedStartPath = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("start_path"), value);
+            }
+            SessionInfo parsed;
+            if (!SessionInfo::parse(body, &parsed)) {
+                return QStringLiteral("<unparsed>");
+            }
+            return parsed.startPath;
+        };
+        QCOMPARE(parsedStartPath(QJsonValue(QStringLiteral("fast"))), QStringLiteral("fast"));
+        QCOMPARE(parsedStartPath(QJsonValue(QStringLiteral("boot"))), QStringLiteral("boot"));
+        QCOMPARE(parsedStartPath(QJsonValue(QStringLiteral("queue"))), QStringLiteral("queue"));
+        QVERIFY(parsedStartPath(QJsonValue(QJsonValue::Null)).isEmpty());
+        QVERIFY(parsedStartPath(QJsonValue(QJsonValue::Undefined)).isEmpty());
+        QVERIFY(parsedStartPath(QJsonValue(QStringLiteral("reset"))).isEmpty());
+
+        // ADR-0203: `seat_hold` is the seat this session keeps. `minutes` is one of 10/30/60 or null
+        // under `no_limit`; `billing_from` is the press for a boot and null for a queue start, which
+        // bills from READY. Absent, null or a non-object means no hold.
+        auto parsedSeatHold = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("seat_hold"), value);
+            }
+            SessionInfo parsed;
+            if (!SessionInfo::parse(body, &parsed)) {
+                return QStringLiteral("<unparsed>");
+            }
+            if (!parsed.hasSeatHold) {
+                return QStringLiteral("<none>");
+            }
+            return QStringLiteral("%1|%2|%3")
+                .arg(parsed.seatHoldMinutes)
+                .arg(parsed.seatHoldNoLimit ? QStringLiteral("no_limit") : QStringLiteral("minutes"))
+                .arg(parsed.seatHoldBillingFrom);
+        };
+        QJsonObject heldThirty;
+        heldThirty.insert(QStringLiteral("minutes"), 30);
+        heldThirty.insert(QStringLiteral("no_limit"), false);
+        heldThirty.insert(QStringLiteral("billing_from"), QStringLiteral("2026-12-07T10:00:00Z"));
+        QCOMPARE(parsedSeatHold(QJsonValue(heldThirty)),
+                 QStringLiteral("30|minutes|2026-12-07T10:00:00Z"));
+        QJsonObject heldNoLimit;
+        heldNoLimit.insert(QStringLiteral("minutes"), QJsonValue::Null);
+        heldNoLimit.insert(QStringLiteral("no_limit"), true);
+        heldNoLimit.insert(QStringLiteral("billing_from"), QJsonValue::Null);
+        QCOMPARE(parsedSeatHold(QJsonValue(heldNoLimit)), QStringLiteral("0|no_limit|"));
+        QCOMPARE(parsedSeatHold(QJsonValue(QJsonValue::Null)), QStringLiteral("<none>"));
+        QCOMPARE(parsedSeatHold(QJsonValue(QJsonValue::Undefined)), QStringLiteral("<none>"));
+        QCOMPARE(parsedSeatHold(QJsonValue(QStringLiteral("30"))), QStringLiteral("<none>"));
+    }
+
+    // 08-04 T1: a Play refused by the customer's own recent cancels is the ordinary 409 envelope
+    // with the typed `PLAY_COOLDOWN` in `failure`, how long in `retry_after_seconds`, and the
+    // server's own sentence in `error` (`app/errors.py:126-128`, `api/customer.py`, ADR-0203
+    // AD-5/AD-6). The body below is the one `ApiError.response_body()` builds in
+    // `seathub-control/tests/test_play_cooldown.py:681-695`.
+    void classify_parsesThePlayCooldownRefusalAndHowLong()
+    {
+        const QByteArray body = QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,"
+            "\"error\":\"Your PC is still on. Play reopens in 30 seconds.\","
+            "\"reference\":\"SH-9K2XQ1\",\"failure\":\"PLAY_COOLDOWN\","
+            "\"retry_after_seconds\":30}");
+        const ControlPlaneResult refused = ControlPlaneClient::classify(409, body);
+        QVERIFY(!refused.ok);
+        QCOMPARE(refused.statusCode, 409);
+        QCOMPARE(refused.failure, QStringLiteral("PLAY_COOLDOWN"));
+        QCOMPARE(refused.retryAfterSeconds, 30);
+        QCOMPARE(refused.error,
+                 QStringLiteral("Your PC is still on. Play reopens in 30 seconds."));
+        QCOMPARE(refused.reference, QStringLiteral("SH-9K2XQ1"));
+
+        // A cooldown body with no `retry_after_seconds` is still the refusal, with no length; every
+        // other refusal reads 0 too, so nothing renders a count it was never sent.
+        const ControlPlaneResult noLength = ControlPlaneClient::classify(
+            409, QByteArrayLiteral("{\"status_code\":409,\"status\":false,"
+                                   "\"error\":\"No free PC is available right now.\","
+                                   "\"reference\":\"SH-1\",\"failure\":\"NO_CAPACITY\"}"));
+        QCOMPARE(noLength.failure, QStringLiteral("NO_CAPACITY"));
+        QCOMPARE(noLength.retryAfterSeconds, 0);
     }
 
     void sessionInfo_terminalStatesAreTheFourFromTheSpec()

@@ -86,6 +86,9 @@ struct ControlPlaneResult
     /// `Error.refusal_reason` of a 412 `session.no_verified_path` (M002 T011/T012): one of
     /// `no_external_path`, `no_lease`, `host_unknown`, `port_unverified`. Empty when absent.
     QString refusalReason;
+    /// 3.60.0/ADR-0203 AD-5/AD-6: on a `PLAY_COOLDOWN` refusal, the whole seconds until Play
+    /// reopens. 0 when the answer carried none, which is every other refusal.
+    int retryAfterSeconds = 0;
     /// The parsed response object. Empty on failure.
     QJsonObject body;
 
@@ -143,6 +146,11 @@ struct EndReport
     /// unchanged; only a deliberate answer ever sets it.
     bool hasHold = false;
     bool hold = false;
+    /// ADR-0203 (08-04): the hold length the customer chose in the end dialog - 10, 30 or 60 whole
+    /// minutes, or 0 for `no_limit`. -1 means no length was read, and then the body carries only
+    /// `hold: true`, which the server answers with its 5-minute charged hold: that is the shape an
+    /// older server and an End saved before this field existed keep.
+    int holdMinutes = -1;
 };
 
 /// `GET /api/sessions/{session_id}/pairing` (`SessionAuthorization`). Short-lived and scoped
@@ -232,6 +240,19 @@ struct SessionInfo
     /// 3.53.0/ADR-0187: the customer hold this session was resumed from, or empty for a Play. A
     /// non-empty value is what makes Connecting offer Keep hold / End hold instead of Cancel.
     QString returnHoldId;
+    /// 3.59.0/ADR-0203 AD-8: how this Play reached its PC - `fast` (already on), `boot` (the Play
+    /// woke it) or `queue` (in line). Empty on a historical row or a session no Play started, and on
+    /// any value the closed `StartPath` enum does not carry. Connecting decides which controls exist
+    /// from this alone.
+    QString startPath;
+    /// 3.59.0/ADR-0203 AD-8: the seat this session keeps, when the customer held it. `minutes` is one
+    /// of 10/30/60, or 0 under `noLimit`; `billingFrom` is the press for a boot start and empty for a
+    /// queue start, which bills from READY. `hasSeatHold` false means no hold (absent, null or a
+    /// malformed object).
+    bool hasSeatHold = false;
+    int seatHoldMinutes = 0;
+    bool seatHoldNoLimit = false;
+    QString seatHoldBillingFrom;
 
     /// True for COMPLETED, FAILED, EXPIRED, CANCELLED - the four terminal SessionStates
     /// (`docs/spec/state-machines.md`). Teardown waits for one of these (STREAM-10: the
@@ -710,6 +731,20 @@ public:
                                                const QString& reference)>;
     /// `POST /api/holds/{hold_id}/end`, authenticated. Never posts a session `/end`.
     void endHold(const QString& holdId, EndHoldCallback callback);
+
+    /// 3.59.0 / ADR-0203 AD-8: keep this Play's seat. `POST /api/sessions/{session_id}/seat-hold`
+    /// with the closed `SeatHoldRequest`: `{"minutes": 10|30|60}`, or `{"minutes": "no_limit"}`.
+    /// The answer is the session read (idempotent - an already-held seat answers unchanged), a 404
+    /// for a session that is not this customer's or for a server older than the route, and a 409
+    /// `seat_hold_not_offered` for a fast start or a session already past READY. The whole
+    /// `ControlPlaneResult` is handed back so the caller renders the server's own sentence and
+    /// reference and never composes one of its own.
+    using SeatHoldCallback = std::function<void(const ControlPlaneResult&)>;
+    void seatHold(const QString& sessionId, int minutes, SeatHoldCallback callback);
+    /// The request body only: the one closed field the contract accepts. `minutes` of 0 is
+    /// `no_limit`; any other value outside 10/30/60 is not a length the customer can choose and is
+    /// sent as-is never - the caller validates first (the popup offers only the four).
+    static QByteArray buildSeatHoldRequest(int minutes);
 
     /// The Resume answer set (ADR-0187 AD-2): 201 starts a session on the held PC; 402 is the
     /// one-minute balance refusal; 404/409 `hold_expired`; 409 `hold_busy`; 409

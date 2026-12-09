@@ -190,6 +190,12 @@ QObject* findTextItem(QObject* root, const QString& text)
 }
 
 QObject* buttonNamed(QObject* screen, const QString& name);
+QObject* itemNamed(QObject* root, const QString& name);
+// A Popup's own lines live in the window overlay, not under the screen item, so they are read from
+// the popup's contentItem instead (3.59.0/ADR-0203 AD-8).
+QQuickItem* popupContent(QObject* root, const QString& popupName);
+bool pressEndHoldThroughThePopup(QObject* screen, QObject* endHoldButton);
+bool waitForBool(QObject* item, const char* name, bool expected);
 
 QObject* findVisibleTextItem(QObject* root, const QString& text)
 {
@@ -397,6 +403,10 @@ class FakeShellClient : public QObject
     // 04-28 / ADR-0189 AD-3: whether the attempt now on Connecting began as a Resume. Connecting
     // shows Keep/End only when this is true; a hold alone no longer selects them.
     Q_PROPERTY(bool connectingFromHold READ connectingFromHold WRITE setConnectingFromHold NOTIFY connectingFromHoldChanged)
+    // 08-04 T1 / ADR-0203 AD-8: the Play's own route (`fast`, `boot`, `queue`, or empty until the
+    // session read lands) and the seat it keeps. Connecting decides its controls from these two.
+    Q_PROPERTY(QString startPath READ startPath NOTIFY startPathChanged)
+    Q_PROPERTY(QVariantMap seatHold READ seatHold NOTIFY seatHoldChanged)
     Q_PROPERTY(QObject* sessionHistory READ sessionHistory CONSTANT)
     Q_PROPERTY(QObject* creditHistory READ creditHistory CONSTANT)
     Q_PROPERTY(QObject* topupHistory READ topupHistory CONSTANT)
@@ -422,6 +432,45 @@ public:
         m_connectingFromHold = fromHold;
         emit connectingFromHoldChanged();
     }
+    QString startPath() const { return m_startPath; }
+    void setStartPath(const QString& path)
+    {
+        if (m_startPath == path) {
+            return;
+        }
+        m_startPath = path;
+        emit startPathChanged();
+    }
+    QVariantMap seatHold() const { return m_seatHold; }
+    /// The map the real facade publishes: `held`, `busy`, `minutes`, `noLimit`, `text`,
+    /// `textArabic`, `error` and `reference`, always all present so a binding never sees undefined.
+    void setSeatHoldState(bool held, bool busy, int minutes, bool noLimit, const QString& text,
+                          const QString& textArabic, const QString& error = QString(),
+                          const QString& reference = QString())
+    {
+        m_seatHold.clear();
+        m_seatHold.insert(QStringLiteral("held"), held);
+        m_seatHold.insert(QStringLiteral("busy"), busy);
+        m_seatHold.insert(QStringLiteral("minutes"), minutes);
+        m_seatHold.insert(QStringLiteral("noLimit"), noLimit);
+        m_seatHold.insert(QStringLiteral("text"), text);
+        m_seatHold.insert(QStringLiteral("textArabic"), textArabic);
+        m_seatHold.insert(QStringLiteral("error"), error);
+        m_seatHold.insert(QStringLiteral("reference"), reference);
+        // The held sentence's own pair, as the real facade publishes it (copy.md § Play flow).
+        m_seatHold.insert(QStringLiteral("heldText"),
+                          held ? QStringLiteral("Your seat is held.") : QString());
+        m_seatHold.insert(QStringLiteral("heldTextArabic"),
+                          held ? QString::fromUtf8("تم الاحتفاظ بمقعدك.") : QString());
+        emit seatHoldChanged();
+    }
+    // What Connecting's Cancel and the popup's length presses reach. Counting them is the point:
+    // the QML click happened, and what it asked for went through.
+    Q_INVOKABLE void cancelConnecting(QWindow*) { ++m_cancelCalls; }
+    int cancelCalls() const { return m_cancelCalls; }
+    Q_INVOKABLE void requestSeatHold(int minutes) { m_seatHoldRequests.append(minutes); }
+    Q_INVOKABLE void requestSeatHoldNoLimit() { m_seatHoldRequests.append(0); }
+    QList<int> seatHoldRequests() const { return m_seatHoldRequests; }
     bool cancelUnconfirmed() const { return m_cancelUnconfirmed; }
     void setCancelUnconfirmed(bool unconfirmed)
     {
@@ -587,6 +636,8 @@ public:
 signals:
     void outcomeExtrasChanged();
     void queuePlaceTextChanged();
+    void startPathChanged();
+    void seatHoldChanged();
 public:
 
     // Home offline countdown and `Try now`.
@@ -822,6 +873,10 @@ private:
     bool m_returnHoldPaid = false;
     bool m_cancelUnconfirmed = false;
     bool m_connectingFromHold = false;
+    QString m_startPath;
+    QVariantMap m_seatHold;
+    int m_cancelCalls = 0;
+    QList<int> m_seatHoldRequests;
     QString m_accountError;
     QString m_accountErrorReference;
     QString m_totalsStatus = QStringLiteral("loading");
@@ -833,8 +888,7 @@ private:
     FakeList m_credit;
     FakeList m_topups;
     QStringList m_calls;
-    int m_interrupts = 0;
-    int m_topUps = 0;
+    int m_interrupts = 0;    int m_topUps = 0;
     int m_settingsOpens = 0;
     int m_starts = 0;
     int m_resumeHolds = 0;
@@ -845,6 +899,10 @@ private:
     int m_liveRetrySeconds = -1;
     int m_retryNows = 0;
 };
+
+// The Home screen hosted in a shown window (defined with `openConnecting` below), declared here so
+// the End hold tests can use it; `FakeShellClient` is complete at this point.
+QObject* openHome(QQmlEngine& engine, QQuickWindow& window, FakeShellClient& client, QString* error);
 
 class FakeUpdates : public QObject
 {
@@ -986,9 +1044,18 @@ private slots:
     void homeWrapsLongSentencesAndNeverBreaksAReference();
     void homeScreenRendersTheSessionEndReason();
     void homeScreenShowsTheHeldPcWithResumeOnPlayAndEndHold();
+    void homeEndHoldAsksFirstAndNeverSpeaksAboutPlay();
     void cancelUnconfirmedIsVisible();
     void connectingShowsNoControlsForAResume();
     void connectingCancelStaysPutWhenTheQueueLineAppears();
+    // 08-04 T1 / ADR-0203 AD-8: the controls each start path allows, the boot Cancel warning, the
+    // seat-hold popup and its four lengths, the busy and error states, and the held seat.
+    void connectingShowsExactlyTheControlsItsStartPathAllows();
+    void connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed();
+    void connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePressed();
+    void connectingSeatHoldBusyDisablesCancelAndHold();
+    void connectingSeatHeldReadsTheChosenLengthInBothLanguages();
+    void connectingSeatHoldRefusalShowsTheServersSentenceAndStaysPut();
     void homeKeepsTheSupportLineWhenReturningFromConnecting();
     void homePlayUnlocksWhenTheAccountReadFails();
     void homeShowsTheHoldEndedSentence();
@@ -1678,6 +1745,69 @@ void TstUiScreens::homeScreenShowsTheHeldPcWithResumeOnPlayAndEndHold()
                                 QStringLiteral("We couldn't reach RentaPC. Try again in a moment.")));
 }
 
+void TstUiScreens::homeEndHoldAsksFirstAndNeverSpeaksAboutPlay()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+    QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
+    QVERIFY(end);
+    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHoldPopup"));
+    QVERIFY(popup);
+    client.setAccountState(QStringLiteral("ready"));
+    client.setReturnHold(true, false);
+
+    // The press asks first: nothing goes to the server until the popup's own action is pressed.
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    QCOMPARE(client.endHolds(), 0);
+    QCOMPARE(play->property("enabled").toBool(), true);
+
+    // The popup's own words, and never a sentence about Play closing (D-08).
+    QQuickItem* content = popupContent(screen.data(), QStringLiteral("endHoldPopup"));
+    QVERIFY(content);
+    QObject* title = itemNamed(content, QStringLiteral("endHoldTitle"));
+    QVERIFY(title);
+    QCOMPARE(title->property("text").toString(), QStringLiteral("End this hold?"));
+    QObject* body = itemNamed(content, QStringLiteral("endHoldBody"));
+    QVERIFY(body);
+    QCOMPARE(body->property("text").toString(),
+             QStringLiteral("The hold ends now and the PC goes to the next customer."));
+    QStringList lines;
+    for (QObject* child : content->findChildren<QObject*>()) {
+        const QString text = child->property("text").toString();
+        if (!text.isEmpty()) {
+            lines.append(text);
+        }
+    }
+    for (const QString& line : qAsConst(lines)) {
+        QVERIFY2(!line.contains(QStringLiteral("Play")),
+                 qPrintable(QStringLiteral("the End hold popup must never speak about Play: ") + line));
+    }
+
+    // `Keep it` dismisses with nothing sent and Play exactly as it was.
+    QObject* keep = itemNamed(content, QStringLiteral("endHoldKeepButton"));
+    QVERIFY(keep);
+    QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHolds(), 0);
+    QCOMPARE(play->property("enabled").toBool(), true);
+
+    // The popup's own confirm ends the hold, and Play is untouched.
+    QVERIFY(pressEndHoldThroughThePopup(screen.data(), end));
+    QCOMPARE(client.endHolds(), 1);
+    QCOMPARE(play->property("enabled").toBool(), true);
+}
+
 void TstUiScreens::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
 {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -1686,9 +1816,9 @@ void TstUiScreens::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
 
     FakeShellClient client;
     QString error;
-    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
     QVERIFY2(screen, qPrintable(error));
-    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
 
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
     QVERIFY(play);
@@ -1706,7 +1836,7 @@ void TstUiScreens::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
     QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
     QCOMPARE(client.resumeHolds(), 1);
     QCOMPARE(client.starts(), 0);
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(pressEndHoldThroughThePopup(screen.data(), end));
     QCOMPARE(client.endHolds(), 1);
 
     // Ready: the same.
@@ -1717,7 +1847,7 @@ void TstUiScreens::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
     QCOMPARE(end->property("enabled").toBool(), true);
     QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
     QCOMPARE(client.resumeHolds(), 2);
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(pressEndHoldThroughThePopup(screen.data(), end));
     QCOMPARE(client.endHolds(), 2);
 
     // Failed: End hold is hidden and the reach-error line explains the stale card.
@@ -1738,9 +1868,9 @@ void TstUiScreens::homeResumeIsBusyAndEndHoldStaysPressableWhileAResumeWaits()
 
     FakeShellClient client;
     QString error;
-    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
     QVERIFY2(screen, qPrintable(error));
-    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
     screen->setProperty("width", 960);
     screen->setProperty("height", 640);
 
@@ -1766,7 +1896,7 @@ void TstUiScreens::homeResumeIsBusyAndEndHoldStaysPressableWhileAResumeWaits()
     // End hold, the way out of the wait, stays visible and pressable.
     QCOMPARE(end->property("visible").toBool(), true);
     QCOMPARE(end->property("enabled").toBool(), true);
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(pressEndHoldThroughThePopup(screen.data(), end));
     QCOMPARE(client.endHolds(), 1);
 
     // When the wait ends, the same button presses Resume again.
@@ -2048,6 +2178,321 @@ void TstUiScreens::connectingCancelStaysPutWhenTheQueueLineAppears()
                             .arg(after - before)));
     QVERIFY2(cancel->mapToScene(QPointF(0, cancel->height())).y() <= 640.0,
              "Cancel must stay inside the window");
+}
+
+// --- 08-04 T1: which controls each start path allows, and the seat hold (ADR-0203 AD-8) -----------
+
+namespace {
+
+/// The Connecting screen at 960x640 with `client` behind it, exposed and laid out. Null when QML
+/// would not load; `error` then carries why.
+QObject* openConnecting(QQmlEngine& engine, QQuickWindow& window, FakeShellClient& client,
+                        QString* error)
+{
+    QObject* screen = instantiate(&engine, QStringLiteral("ConnectingScreen.qml"), error);
+    if (!screen) {
+        return nullptr;
+    }
+    screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client)));
+    auto* item = qobject_cast<QQuickItem*>(screen);
+    if (!item) {
+        return screen;
+    }
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setSize(QSizeF(960, 640));
+    window.show();
+    window.requestActivate();
+    QTest::qWaitForWindowExposed(&window);
+    QTest::qWait(50);
+    return screen;
+}
+
+}  // namespace
+
+void TstUiScreens::connectingShowsExactlyTheControlsItsStartPathAllows()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // screens.md § 24: a fast start (the PC was already on) offers nothing, a boot start offers
+    // `Cancel` and `Hold my seat`, and a queue start shows the customer's place as well. A path the
+    // client has not read yet offers no seat to hold, and still offers Cancel.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QObject* hold = buttonNamed(screen.data(), QStringLiteral("holdSeatButton"));
+    QVERIFY2(cancel, "Connecting carries Cancel");
+    QVERIFY2(hold, "Connecting carries Hold my seat");
+
+    client.setStartPath(QString());  // the session read has not landed
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    QTRY_COMPARE(hold->property("visible").toBool(), false);
+
+    client.setStartPath(QStringLiteral("fast"));
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+    QTRY_COMPARE(hold->property("visible").toBool(), false);
+
+    client.setStartPath(QStringLiteral("boot"));
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    QTRY_COMPARE(hold->property("visible").toBool(), true);
+
+    client.setStartPath(QStringLiteral("queue"));
+    client.setQueuePlaceText(QStringLiteral("You are number 3 in line."),
+                             QString::fromUtf8("أنت رقم 3 في قائمة الانتظار."));
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    QTRY_COMPARE(hold->property("visible").toBool(), true);
+    QObject* place = itemNamed(screen.data(), QStringLiteral("queuePlaceLine"));
+    QVERIFY(place);
+    QTRY_COMPARE(place->property("visible").toBool(), true);
+
+    // A Resume shows neither, whatever the path says (ADR-0202 AD-1).
+    client.setConnectingFromHold(true);
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+    QTRY_COMPARE(hold->property("visible").toBool(), false);
+}
+
+void TstUiScreens::connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // A Cancel on a boot start is the one whose seat is already spent: the warning comes first and
+    // nothing reaches the server until it is confirmed. A queue start asks nothing (ADR-0187 AD-1).
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QCOMPARE(client.cancelCalls(), 0);
+
+    QObject* warning = screen->findChild<QObject*>(QStringLiteral("bootCancelWarning"));
+    QVERIFY2(warning, "a boot Cancel asks first");
+    QTRY_COMPARE(warning->property("visible").toBool(), true);
+    QQuickItem* warningContent = popupContent(screen.data(), QStringLiteral("bootCancelWarning"));
+    QVERIFY2(warningContent, "the warning carries its own lines");
+    QObject* warningLine = itemNamed(warningContent, QStringLiteral("bootCancelWarningLine"));
+    QVERIFY(warningLine);
+    QTRY_COMPARE(warningLine->property("text").toString(),
+                 QStringLiteral("Your seat will be lost. You won't be charged."));
+
+    // Keep waiting dismisses it and sends nothing.
+    QObject* keep = buttonNamed(warningContent, QStringLiteral("bootCancelKeepButton"));
+    QVERIFY(keep);
+    QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), false);
+    QCOMPARE(client.cancelCalls(), 0);
+
+    // Confirming the warning is what cancels, once.
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), true);
+    QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
+    QVERIFY(confirm);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QCOMPARE(client.cancelCalls(), 1);
+    QTRY_COMPARE(warning->property("visible").toBool(), false);
+
+    // A queue start cancels at once: no warning, nothing asked.
+    client.setStartPath(QStringLiteral("queue"));
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QCOMPARE(client.cancelCalls(), 2);
+    QCOMPARE(warning->property("visible").toBool(), false);
+}
+
+void TstUiScreens::connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePressed()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // copy.md § Play flow: one popup, the four lengths, the note that says where the time comes
+    // from, and nothing else. The length pressed is the length asked for (T-08-13/T-08-14).
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    client.setSeatHoldState(false, false, 0, false, QString(), QString());
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* hold = buttonNamed(screen.data(), QStringLiteral("holdSeatButton"));
+    QVERIFY(hold);
+    QTRY_COMPARE(hold->property("visible").toBool(), true);
+    QCOMPARE(hold->property("text").toString(), QStringLiteral("Hold my seat"));
+
+    QVERIFY(QMetaObject::invokeMethod(hold, "clicked"));
+    QObject* popup = screen->findChild<QObject*>(QStringLiteral("seatHoldPopup"));
+    QVERIFY2(popup, "Hold my seat opens one popup");
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+
+    QObject* body = itemNamed(popupContent(screen.data(), QStringLiteral("seatHoldPopup")),
+                              QStringLiteral("seatHoldBody"));
+    QVERIFY(body);
+    QTRY_COMPARE(body->property("text").toString(),
+                 QStringLiteral("We can hold your seat until you come back. A PC will be switched "
+                                "on and wait for you."));
+    QObject* note = itemNamed(popupContent(screen.data(), QStringLiteral("seatHoldPopup")),
+                              QStringLiteral("seatHoldNote"));
+    QVERIFY(note);
+    QCOMPARE(note->property("text").toString(),
+             QStringLiteral("The wait is drawn from your balance."));
+
+    struct Length
+    {
+        const char* button;
+        const char* label;
+        int minutes;
+    };
+    const Length lengths[] = {
+        { "seatHold10Button", "10 minutes", 10 },
+        { "seatHold30Button", "30 minutes", 30 },
+        { "seatHold60Button", "1 hour", 60 },
+        { "seatHoldNoLimitButton", "No limit", 0 },
+    };
+    QQuickItem* popupLines = popupContent(screen.data(), QStringLiteral("seatHoldPopup"));
+    QVERIFY(popupLines);
+    for (const Length& one : lengths) {
+        QObject* button = buttonNamed(popupLines, QString::fromLatin1(one.button));
+        QVERIFY2(button, one.button);
+        QTRY_COMPARE(button->property("visible").toBool(), true);
+        QCOMPARE(button->property("text").toString(), QString::fromLatin1(one.label));
+    }
+
+    QVERIFY(QMetaObject::invokeMethod(
+        buttonNamed(popupLines, QStringLiteral("seatHold30Button")), "clicked"));
+    QCOMPARE(client.seatHoldRequests(), QList<int>{ 30 });
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+
+    QVERIFY(QMetaObject::invokeMethod(hold, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(
+        buttonNamed(popupLines, QStringLiteral("seatHoldNoLimitButton")), "clicked"));
+    QCOMPARE(client.seatHoldRequests(), (QList<int>{ 30, 0 }));
+}
+
+void TstUiScreens::connectingSeatHoldBusyDisablesCancelAndHold()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // While the request is out, neither control can send a second thing: Cancel is disabled and
+    // Hold my seat shows its busy state (ui.md § 7: a loading button keeps its width).
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("queue"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QObject* hold = buttonNamed(screen.data(), QStringLiteral("holdSeatButton"));
+    QVERIFY(cancel);
+    QVERIFY(hold);
+    QTRY_COMPARE(hold->property("visible").toBool(), true);
+    QTRY_COMPARE(cancel->property("enabled").toBool(), true);
+
+    client.setSeatHoldState(false, true, 0, false, QString(), QString());
+    QTRY_COMPARE(cancel->property("enabled").toBool(), false);
+    QTRY_COMPARE(hold->property("enabled").toBool(), false);
+    QTRY_COMPARE(hold->property("busy").toBool(), true);
+
+    client.setSeatHoldState(false, false, 0, false, QString(), QString());
+    QTRY_COMPARE(cancel->property("enabled").toBool(), true);
+    QTRY_COMPARE(hold->property("enabled").toBool(), true);
+    QTRY_COMPARE(hold->property("busy").toBool(), false);
+}
+
+void TstUiScreens::connectingSeatHeldReadsTheChosenLengthInBothLanguages()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // copy.md § Play flow: once held, the screen says so and names the length in the deck's own
+    // words, English above Arabic in one non-mirrored layout (ADR-0043). The length buttons are gone;
+    // Cancel stays.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    client.setSeatHoldState(true, false, 60, false, QStringLiteral("1 hour"),
+                           QString::fromUtf8("ساعة واحدة"));
+    QObject* heldItem = itemNamed(screen.data(), QStringLiteral("seatHeld"));
+    QVERIFY(heldItem);
+    QTRY_COMPARE(heldItem->property("visible").toBool(), true);
+    QObject* heldLine = itemNamed(screen.data(), QStringLiteral("seatHeldLine"));
+    QVERIFY(heldLine);
+    QCOMPARE(heldLine->property("text").toString(), QStringLiteral("Your seat is held."));
+    QObject* length = itemNamed(screen.data(), QStringLiteral("seatHeldLength"));
+    QVERIFY(length);
+    QCOMPARE(length->property("text").toString(), QStringLiteral("1 hour"));
+    QObject* arabic = itemNamed(screen.data(), QStringLiteral("seatHeldArabic"));
+    QVERIFY(arabic);
+    QCOMPARE(arabic->property("text").toString(), QString::fromUtf8("تم الاحتفاظ بمقعدك."));
+
+    QObject* hold = buttonNamed(screen.data(), QStringLiteral("holdSeatButton"));
+    QVERIFY(hold);
+    QTRY_COMPARE(hold->property("visible").toBool(), false);
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+}
+
+void TstUiScreens::connectingSeatHoldRefusalShowsTheServersSentenceAndStaysPut()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // A refusal is not a failure of the Play: the customer stays on this screen with the server's
+    // own sentence and its reference, and both controls usable again.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    client.setSeatHoldState(false, false, 0, false, QString(), QString(),
+                           QStringLiteral("This seat can't be held."),
+                           QStringLiteral("SH-5H0LD1"));
+    QObject* line = itemNamed(screen.data(), QStringLiteral("seatHoldErrorLine"));
+    QVERIFY(line);
+    QTRY_COMPARE(line->property("visible").toBool(), true);
+    QCOMPARE(line->property("text").toString(), QStringLiteral("This seat can't be held."));
+    QObject* reference = itemNamed(screen.data(), QStringLiteral("seatHoldErrorReference"));
+    QVERIFY(reference);
+    QCOMPARE(reference->property("text").toString(), QStringLiteral("SH-5H0LD1"));
+
+    QObject* stalled = itemNamed(screen.data(), QStringLiteral("stalled"));
+    QVERIFY(stalled);
+    QCOMPARE(stalled->property("visible").toBool(), false);
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("enabled").toBool(), true);
 }
 
 void TstUiScreens::homeKeepsTheSupportLineWhenReturningFromConnecting()
@@ -5180,6 +5625,68 @@ QObject* itemNamed(QObject* root, const QString& name)
 {
     const QList<QObject*> found = itemsNamed(root, name);
     return found.isEmpty() ? nullptr : found.first();
+}
+
+QQuickItem* popupContent(QObject* root, const QString& popupName)
+{
+    QObject* popup = root ? root->findChild<QObject*>(popupName) : nullptr;
+    if (!popup) {
+        return nullptr;
+    }
+    return qobject_cast<QQuickItem*>(popup->property("contentItem").value<QObject*>());
+}
+
+// D-08: `End hold` asks first, so every press goes through the popup - the button opens it, the
+// popup's own confirm is what ends the hold. Returns false when any step did not happen. A Popup
+// becomes visible only after the event loop has run, so each step waits for the change.
+bool waitForBool(QObject* item, const char* name, bool expected)
+{
+    for (int i = 0; i < 200 && item; ++i) {
+        if (item->property(name).toBool() == expected) {
+            return true;
+        }
+        QTest::qWait(5);
+    }
+    return false;
+}
+
+// A Home screen hosted in a shown window, the way `openConnecting` hosts the Connecting screen: the
+// End hold popup needs a window to own its overlay.
+QObject* openHome(QQmlEngine& engine, QQuickWindow& window, FakeShellClient& client, QString* error)
+{
+    QObject* screen = instantiate(&engine, QStringLiteral("HomeScreen.qml"), error);
+    if (!screen) {
+        return nullptr;
+    }
+    screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client)));
+    auto* item = qobject_cast<QQuickItem*>(screen);
+    if (!item) {
+        return screen;
+    }
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setSize(QSizeF(960, 640));
+    window.show();
+    window.requestActivate();
+    QTest::qWaitForWindowExposed(&window);
+    return screen;
+}
+
+bool pressEndHoldThroughThePopup(QObject* screen, QObject* endHoldButton)
+{
+    QObject* popup = screen ? screen->findChild<QObject*>(QStringLiteral("endHoldPopup")) : nullptr;
+    if (!popup || !endHoldButton || popup->property("visible").toBool()) {
+        return false;
+    }
+    if (!QMetaObject::invokeMethod(endHoldButton, "clicked") || !waitForBool(popup, "visible", true)) {
+        return false;
+    }
+    QQuickItem* content = popupContent(screen, QStringLiteral("endHoldPopup"));
+    QObject* confirmButton = itemNamed(content, QStringLiteral("endHoldConfirmButton"));
+    if (!confirmButton || !QMetaObject::invokeMethod(confirmButton, "clicked")) {
+        return false;
+    }
+    return waitForBool(popup, "visible", false);
 }
 
 // What each of the stepper's three stages looks like, in order, read from the stage rows themselves.

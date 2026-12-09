@@ -20,6 +20,7 @@ struct EndReasonForm
 const EndReasonForm kEndReasonForms[] = {
     { "CUSTOMER_ENDED", "You ended it" },
     { "REPLACED_BY_PLAY", "Ended by your new Play" },
+    { "SEAT_HELD", "Seat held" },
     { "CONNECT_FAILED", "Didn't start, not charged" },
     { "BALANCE_EXHAUSTED", "Balance ran out" },
     { "HOST_LOST", "Lost contact with the rig" },

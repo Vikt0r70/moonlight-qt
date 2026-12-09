@@ -209,6 +209,15 @@ class SeatHubClient : public QObject
 
     Q_PROPERTY(int liveRetrySeconds READ liveRetrySeconds NOTIFY liveRetrySecondsChanged)
 
+    /// 3.59.0/ADR-0203 AD-8: which controls the connecting screen may offer. `startPath` is the
+    /// session's own route - `fast` (no control), `boot` (`Cancel` and `Hold my seat`), `queue` (the
+    /// place line and the same two) - and empty until the session read lands. `seatHold` is the seat
+    /// this Play keeps, always all keys so a binding never sees undefined: `held` (bool), `busy`,
+    /// `minutes` (0 under `noLimit`), `noLimit`, `text` and `textArabic` (the chosen length in the
+    /// copy deck's words), `error`, `errorArabic` and `reference` (a refusal, shown on this screen).
+    Q_PROPERTY(QString startPath READ startPath NOTIFY startPathChanged)
+    Q_PROPERTY(QVariantMap seatHold READ seatHold NOTIFY seatHoldChanged)
+
     /// The last session's end reason as the sentence `docs/spec/copy.md` §Session end reasons
     /// gives it, or empty. Styled text: the minute count in it is wrapped in the mono family,
     /// because every number with a unit is mono (copy.md §5). The bare enum never reaches QML.
@@ -485,6 +494,17 @@ public:
     QString returnHoldKind() const { return m_returnHoldKind; }
     bool returnHoldPaid() const { return m_returnHoldKind == QLatin1String("charged"); }
 
+    QString startPath() const { return m_startPath; }
+    QVariantMap seatHold() const { return m_seatHold; }
+
+    /// 3.59.0/ADR-0203 AD-8: keep this Play's seat for the chosen length. `minutes` is one of 10,
+    /// 30 or 60; `requestSeatHoldNoLimit` is the deck's `No limit`. The whole answer is the server's
+    /// own: a 200 turns the screen into the held state, and a refusal shows its sentence and
+    /// reference on this screen without ending the session or changing anything else (D-22: a 404
+    /// from a server older than the route is the existing generic sentence).
+    Q_INVOKABLE void requestSeatHold(int minutes);
+    Q_INVOKABLE void requestSeatHoldNoLimit();
+
     /// ADR-0187 AD-2: Resume the held PC. Starts the normal Connecting flow only when the server
     /// answers 201; a refusal shows its own sentence and never calls Play or End. Every press sends
     /// a new `hold-resume:{hold}:{client-uuid}` key; only a transport retry of that same press
@@ -689,6 +709,9 @@ signals:
     void diagnosticsNoticePendingChanged();
     void retryBusyChanged();
     void liveRetrySecondsChanged();
+    // 3.59.0/ADR-0203 AD-8: the route the Play took and the seat the customer kept.
+    void startPathChanged();
+    void seatHoldChanged();
     void inProfileChanged();
     void totalsChanged();
     void accountStatusChanged();
@@ -881,7 +904,11 @@ private:
     int jitteredReconnectDelay(int baseMs) const;
     double reconnectJitter() const;
     void setEndReasonText(const QString& text, const QString& endReason = QString());
-    void setOutcomeExtras(const QString& endReason);
+    /// The Arabic line and the support control for `endReason`. `arabicOverride`, when given, is
+    /// used instead of the table lookup - the `PLAY_COOLDOWN` sentence needs the server's own
+    /// English and how long, which that reason does not know on its own.
+    void setOutcomeExtras(const QString& endReason,
+                          const QString& arabicOverride = QString());
     void setEngineEndMessage(const QString& text);
     void raiseFailure(const SeatHubFailure& failure);
     void clearFailure();
@@ -1125,6 +1152,13 @@ private:
     /// Turns an allocation result into a home state: a refusal is the empty state, an
     /// unreachable control plane is the offline state, and anything else is a real failure.
     void applyPlayFailure(const ControlPlaneResult& result);
+    /// 3.59.0/ADR-0203 AD-8: post the seat hold (`minutes` 0 = `no_limit`) and fold the answer back
+    /// into `m_seatHold`. One request at a time; a second press while one is out is ignored.
+    void postSeatHold(int minutes);
+    /// Writes the whole `seatHold` map (all keys every time) and emits `seatHoldChanged()`.
+    void setSeatHoldState(bool held, bool busy, int minutes, bool noLimit, const QString& error,
+                          const QString& errorArabic, const QString& reference,
+                          const QString& billingFrom = QString());
     /// Move the network objects onto a thread with a running event loop. Upstream suspends Qt
     /// processing for the whole stream (`session.cpp:1965-1966`), so a timer or socket left on
     /// the main thread would be silent for exactly the interval it exists to cover.
@@ -1134,6 +1168,9 @@ private:
     QString m_stageText;
     QString m_queuePlaceText;
     QString m_queuePlaceTextArabic;
+    /// 3.59.0/ADR-0203 AD-8: the session's own start path and the seat it keeps.
+    QString m_startPath;
+    QVariantMap m_seatHold;
     int m_connectStage = 0;
     bool m_connectFailed = false;
     /// M002 T012: the pairing failure on screen is a refused start (HTTP 412
@@ -1396,6 +1433,8 @@ private:
     /// to exactly one stream, so a dismissal or a later stream can never reuse it.
     bool m_endChoiceHas = false;
     bool m_endChoiceHold = false;
+    /// ADR-0203: the hold length the answer carried (10/30/60, 0 = no limit, -1 = none read).
+    int m_endChoiceHoldMinutes = -1;
     /// CUST-22 / ADR-0176: one claim and one local stop per answered attempt.
     bool m_endDispatchedForAttempt = false;
     /// ADR-0190 AD-3: the command ids already acted on for the attempt now running, each mapped to

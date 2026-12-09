@@ -51,6 +51,21 @@ Item {
     // ADR-0202 AD-1: an attempt that began as a warm Resume shows no control at all while it
     // connects. An ordinary Play (even one with a hold still open) shows Cancel like everyone else.
     readonly property bool resumeFromHold: root.client && root.client.connectingFromHold === true
+    // 3.59.0/ADR-0203 AD-8: the session's own route decides what this screen may offer - a `boot`
+    // start (the Play woke the PC) and a `queue` start (the customer is in line) can keep their seat,
+    // a fast start and a warm Resume cannot - and the seat the facade says is kept is what the screen
+    // reads as held. The map carries every key (seathub_client.h), so no binding here sees undefined.
+    readonly property string startPath: root.client && root.client.startPath
+                                        ? String(root.client.startPath) : ""
+    readonly property var seatHold: root.client && root.client.seatHold
+                                    ? root.client.seatHold : ({})
+    readonly property bool heldSeat: root.seatHold.held === true
+    readonly property bool seatHoldBusy: root.seatHold.busy === true
+    readonly property string seatHoldError: root.seatHold.error ? String(root.seatHold.error) : ""
+    readonly property string seatHoldErrorArabic: root.seatHold.errorArabic
+                                                  ? String(root.seatHold.errorArabic) : ""
+    readonly property string seatHoldReference: root.seatHold.reference
+                                                ? String(root.seatHold.reference) : ""
 
     Column {
         id: column
@@ -134,6 +149,69 @@ Item {
                     font.pixelSize: Metrics.fontBody
                     lineHeight: 1.4
                 }
+            }
+        }
+
+        // 3.59.0/ADR-0203 AD-8 (copy.md § Play flow): once the seat is kept the screen says so and
+        // names the length in the deck's own words - English above Arabic, one non-mirrored layout
+        // (ADR-0043). The length buttons are gone from the popup's place; Cancel stays.
+        Column {
+            id: seatHeld
+            objectName: "seatHeld"
+            width: parent.width
+            spacing: Metrics.s2
+            visible: root.heldSeat && !root.failed
+
+            Text {
+                objectName: "seatHeldLine"
+                width: parent.width
+                text: root.seatHold.heldText ? String(root.seatHold.heldText) : ""
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "seatHeldLength"
+                width: parent.width
+                text: root.seatHold.text ? String(root.seatHold.text) : ""
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "seatHeldArabic"
+                width: parent.width
+                visible: text.length > 0
+                text: root.seatHold.heldTextArabic ? String(root.seatHold.heldTextArabic) : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "seatHeldLengthArabic"
+                width: parent.width
+                visible: text.length > 0
+                text: root.seatHold.textArabic ? String(root.seatHold.textArabic) : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
             }
         }
 
@@ -266,18 +344,99 @@ Item {
             font.pixelSize: Metrics.fontSm
         }
 
-        // While it is still going: the one way out of a wait. A real control (audit F3). A warm
-        // Resume shows no control at all (ADR-0202: the held PC is already on and never queues).
+        // 3.59.0/ADR-0203 AD-8: a seat can be kept only on a start that is not a fast one. Its popup
+        // offers the four lengths; while one press is out both controls wait (screens.md § 24).
+        SeatHubButton {
+            id: holdSeatButton
+            objectName: "holdSeatButton"
+            width: parent.width
+            variant: "ghost"
+            visible: !root.failed && !root.resumeFromHold && !root.heldSeat
+                     && (root.startPath === "boot" || root.startPath === "queue")
+            enabled: !root.seatHoldBusy
+            busy: root.seatHoldBusy
+            text: qsTr("Hold my seat")
+
+            onClicked: seatHoldPopup.open()
+        }
+
         SeatHubButton {
             id: cancelButton
             objectName: "cancelButton"
             width: parent.width
             variant: "ghost"
-            visible: !root.failed && !root.resumeFromHold
+            visible: !root.failed && !root.resumeFromHold && root.startPath !== "fast"
+            enabled: !root.seatHoldBusy
             text: qsTr("Cancel")
 
-            // ADR-0187 AD-1: a strict cancel before the engine, not the End question.
-            onClicked: root.client.cancelConnecting(Window.window)
+            // ADR-0187 AD-1: a strict cancel before the engine, not the End question. A `boot` start
+            // has already spent the wake, so it asks first; a `queue` start and a fast start send at
+            // once (ADR-0203 AD-8, copy.md § Play flow).
+            onClicked: {
+                if (root.startPath === "boot") {
+                    bootCancelWarning.open();
+                } else {
+                    root.client.cancelConnecting(Window.window);
+                }
+            }
+        }
+
+        // A seat-hold refusal keeps the customer here with the server's own sentence and reference;
+        // nothing about the Play changes and both controls are usable again (screens.md § 24).
+        Column {
+            id: seatHoldError
+            objectName: "seatHoldError"
+            width: parent.width
+            spacing: Metrics.s2
+            visible: !root.failed && root.seatHoldError.length > 0
+
+            Text {
+                objectName: "seatHoldErrorLine"
+                width: parent.width
+                text: root.seatHoldError
+                wrapMode: Text.Wrap
+                color: Tokens.destructiveDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontSm
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "seatHoldErrorArabic"
+                width: parent.width
+                visible: text.length > 0
+                text: root.seatHoldErrorArabic
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.destructiveDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontSm
+                lineHeight: 1.4
+            }
+
+            Row {
+                objectName: "seatHoldErrorReferenceRow"
+                spacing: Metrics.s2
+                visible: root.seatHoldReference.length > 0
+
+                Text {
+                    text: qsTr("Reference")
+                    color: Tokens.foregroundMutedDefault
+                    font.family: Tokens.fontSansDefault
+                    font.pixelSize: Metrics.fontSm
+                }
+
+                Text {
+                    objectName: "seatHoldErrorReference"
+                    text: root.seatHoldReference
+                    wrapMode: Text.NoWrap
+                    color: Tokens.foregroundDefault
+                    font.family: Tokens.fontMonoDefault
+                    font.pixelSize: Metrics.fontSm
+                }
+            }
         }
 
         // v2.0 03-06 (REQ-CUST01, DD-6): only the combined PC-problem outcome (copy.md row 652) offers
@@ -292,6 +451,184 @@ Item {
             text: qsTr("Contact support")
 
             onClicked: root.client.openSupport()
+        }
+    }
+
+    // 3.59.0/ADR-0203 AD-8: the boot Cancel warning. A `boot` start has already spent the wake, so
+    // the question comes first and nothing reaches the server until `Cancel the Play` (copy.md).
+    Popup {
+        id: bootCancelWarning
+        objectName: "bootCancelWarning"
+        parent: Overlay.overlay
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        width: Math.min(parent ? parent.width - Metrics.s16 : 420, 420)
+        height: warningContent.implicitHeight + Metrics.s8
+        x: parent ? (parent.width - width) / 2 : 0
+        y: parent ? (parent.height - height) / 2 : 0
+
+        background: Rectangle {
+            color: Tokens.surface2Default
+            radius: Metrics.radiusMd
+            border.width: 1
+            border.color: Tokens.borderDefault
+        }
+
+        contentItem: Column {
+            id: warningContent
+            spacing: Metrics.s4
+
+            Text {
+                objectName: "bootCancelTitle"
+                width: parent.width
+                text: qsTr("Cancel this Play?")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                objectName: "bootCancelWarningLine"
+                width: parent.width
+                text: qsTr("Your seat will be lost. You won't be charged.")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            SeatHubButton {
+                objectName: "bootCancelConfirmButton"
+                width: parent.width
+                variant: "destructive"
+                text: qsTr("Cancel the Play")
+
+                onClicked: {
+                    bootCancelWarning.close();
+                    root.client.cancelConnecting(Window.window);
+                }
+            }
+
+            SeatHubButton {
+                objectName: "bootCancelKeepButton"
+                width: parent.width
+                variant: "ghost"
+                text: qsTr("Keep waiting")
+
+                onClicked: bootCancelWarning.close()
+            }
+        }
+    }
+
+    // 3.59.0/ADR-0203 AD-8: one popup with the four lengths and the note that says where the time
+    // comes from. Pressing a length sends the customer's own choice; no length is preselected.
+    Popup {
+        id: seatHoldPopup
+        objectName: "seatHoldPopup"
+        parent: Overlay.overlay
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        width: Math.min(parent ? parent.width - Metrics.s16 : 420, 420)
+        height: seatHoldContent.implicitHeight + Metrics.s8
+        x: parent ? (parent.width - width) / 2 : 0
+        y: parent ? (parent.height - height) / 2 : 0
+
+        background: Rectangle {
+            color: Tokens.surface2Default
+            radius: Metrics.radiusMd
+            border.width: 1
+            border.color: Tokens.borderDefault
+        }
+
+        contentItem: Column {
+            id: seatHoldContent
+            spacing: Metrics.s4
+
+            Text {
+                objectName: "seatHoldTitle"
+                width: parent.width
+                text: qsTr("Hold my seat")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                objectName: "seatHoldBody"
+                width: parent.width
+                text: qsTr("We can hold your seat until you come back. A PC will be switched on and wait for you.")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "seatHoldNote"
+                width: parent.width
+                text: qsTr("The wait is drawn from your balance.")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundMutedDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontSm
+                lineHeight: 1.4
+            }
+
+            SeatHubButton {
+                objectName: "seatHold10Button"
+                width: parent.width
+                variant: "ghost"
+                text: qsTr("10 minutes")
+
+                onClicked: {
+                    seatHoldPopup.close();
+                    root.client.requestSeatHold(10);
+                }
+            }
+
+            SeatHubButton {
+                objectName: "seatHold30Button"
+                width: parent.width
+                variant: "ghost"
+                text: qsTr("30 minutes")
+
+                onClicked: {
+                    seatHoldPopup.close();
+                    root.client.requestSeatHold(30);
+                }
+            }
+
+            SeatHubButton {
+                objectName: "seatHold60Button"
+                width: parent.width
+                variant: "ghost"
+                text: qsTr("1 hour")
+
+                onClicked: {
+                    seatHoldPopup.close();
+                    root.client.requestSeatHold(60);
+                }
+            }
+
+            SeatHubButton {
+                objectName: "seatHoldNoLimitButton"
+                width: parent.width
+                variant: "ghost"
+                text: qsTr("No limit")
+
+                onClicked: {
+                    seatHoldPopup.close();
+                    root.client.requestSeatHoldNoLimit();
+                }
+            }
         }
     }
 }

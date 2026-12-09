@@ -285,6 +285,23 @@ bool SessionInfo::parse(const QJsonObject& body, SessionInfo* out)
     info.queuePlace = queuePlace.isDouble() && queuePlace.toInt() > 0 ? queuePlace.toInt() : 0;
     // ADR-0187: absent, null and empty all mean "this session was not resumed from a hold".
     info.returnHoldId = body.value(QStringLiteral("return_hold_id")).toString();
+    // ADR-0203 AD-8: `start_path` is the closed enum fast|boot|queue, null on a historical row. A
+    // value outside it reads empty, so the screen never offers a control on a guess.
+    const QString startPath = body.value(QStringLiteral("start_path")).toString();
+    info.startPath = startPath == QLatin1String("fast") || startPath == QLatin1String("boot")
+                             || startPath == QLatin1String("queue")
+                         ? startPath
+                         : QString();
+    // ADR-0203 AD-8: `seat_hold` is the seat this session keeps - an object with `minutes` (one of
+    // 10/30/60, or null under `no_limit`) and `billing_from` (the press, or null for a queue start
+    // that bills from READY). Absent, null or a non-object means no hold.
+    const QJsonObject seatHold = body.value(QStringLiteral("seat_hold")).toObject();
+    info.hasSeatHold = !seatHold.isEmpty();
+    if (info.hasSeatHold) {
+        info.seatHoldMinutes = seatHold.value(QStringLiteral("minutes")).toInt();
+        info.seatHoldNoLimit = seatHold.value(QStringLiteral("no_limit")).toBool();
+        info.seatHoldBillingFrom = seatHold.value(QStringLiteral("billing_from")).toString();
+    }
 
     *out = info;
     return true;
@@ -760,6 +777,9 @@ ControlPlaneResult ControlPlaneClient::classify(int httpStatus, const QByteArray
             result.reference = object.value(QStringLiteral("reference")).toString();
             result.failure = object.value(QStringLiteral("failure")).toString();
             result.kind = object.value(QStringLiteral("kind")).toString();
+            // 3.60.0/ADR-0203 AD-5/AD-6: same field on the same envelope, whichever shape carries
+            // it. `toInt()` on an absent key is 0, which reads "no length given".
+            result.retryAfterSeconds = object.value(QStringLiteral("retry_after_seconds")).toInt();
             if (result.error.isEmpty()) {
                 result.error = SeatHubFailure::generic().error;
             }
@@ -779,6 +799,7 @@ ControlPlaneResult ControlPlaneClient::classify(int httpStatus, const QByteArray
     result.failure = object.value(QStringLiteral("failure")).toString();
     result.kind = object.value(QStringLiteral("kind")).toString();
     result.refusalReason = object.value(QStringLiteral("refusal_reason")).toString();
+    result.retryAfterSeconds = object.value(QStringLiteral("retry_after_seconds")).toInt();
     if (result.error.isEmpty()) {
         result.error = SeatHubFailure::generic().error;
     }
@@ -858,8 +879,16 @@ QByteArray ControlPlaneClient::buildEndRequest(bool failed, const EndReport& rep
         }
         // CUST-22 (contract 3.47.3): the customer's own answer is not a failure, so it goes alone -
         // a deliberate end that also recorded a failure step still reports no `failed`.
-        return QJsonDocument(QJsonObject { { QStringLiteral("hold"), report.hold } })
-            .toJson(QJsonDocument::Compact);
+        QJsonObject object { { QStringLiteral("hold"), report.hold } };
+        // ADR-0203 (contract 3.59.0): the length the customer chose rides beside `hold` as one of
+        // the whole numbers 10/30/60 or the string `no_limit`. The key is absent when no length was
+        // read, so the server keeps its 5-minute charged hold and an older server is unaffected.
+        if (report.hasHold && report.hold && report.holdMinutes >= 0) {
+            object.insert(QStringLiteral("hold_minutes"),
+                          report.holdMinutes > 0 ? QJsonValue(report.holdMinutes)
+                                                 : QJsonValue(QStringLiteral("no_limit")));
+        }
+        return QJsonDocument(object).toJson(QJsonDocument::Compact);
     }
     QJsonObject object;
     object.insert(QStringLiteral("failed"), true);
@@ -1662,6 +1691,36 @@ void ControlPlaneClient::endHold(const QString& holdId, EndHoldCallback callback
                  callback(EndHoldOutcome::Failed, error, reference);
              }
          });
+}
+
+void ControlPlaneClient::seatHold(const QString& sessionId, int minutes, SeatHoldCallback callback)
+{
+    // 3.59.0/ADR-0203 AD-8: the seat-hold route takes the customer's own length in the closed
+    // `SeatHoldRequest` and answers with the session read. The callback reads the body itself, so the
+    // facade can apply the seat the server kept rather than the one it asked for.
+    const QString path = QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+                         + QStringLiteral("/seat-hold");
+    send(QStringLiteral("POST"), path, buildSeatHoldRequest(minutes), true,
+         [callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             callback(result);
+         });
+}
+
+QByteArray ControlPlaneClient::buildSeatHoldRequest(int minutes)
+{
+    // Only the four lengths the contract names: 10, 30 and 60 the numbers, everything else the
+    // string `no_limit` (which is the only other closed member).
+    QJsonObject body;
+    if (minutes == 10 || minutes == 30 || minutes == 60) {
+        body.insert(QStringLiteral("minutes"), minutes);
+    }
+    else {
+        body.insert(QStringLiteral("minutes"), QStringLiteral("no_limit"));
+    }
+    return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 
 void ControlPlaneClient::resumeHold(const QString& holdId, const QString& clientCertSha256,

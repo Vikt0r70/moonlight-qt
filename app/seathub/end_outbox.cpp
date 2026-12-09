@@ -61,6 +61,14 @@ QJsonObject reportToJson(const EndReport& report)
     if (report.hasHold) {
         object.insert(QStringLiteral("hold"), report.hold);
     }
+    // ADR-0203 (08-04): the chosen length so a retried End (same run, or after a restart) posts the
+    // same `hold_minutes`. Absent when none was read, so an entry from before this key replays as
+    // the plain 5-minute charged hold.
+    if (report.hasHold && report.hold && report.holdMinutes >= 0) {
+        object.insert(QStringLiteral("hold_minutes"),
+                      report.holdMinutes > 0 ? QJsonValue(report.holdMinutes)
+                                             : QJsonValue(QStringLiteral("no_limit")));
+    }
     return object;
 }
 
@@ -82,6 +90,14 @@ EndReport reportFromJson(const QJsonObject& object)
     if (hold.isBool()) {
         report.hasHold = true;
         report.hold = hold.toBool();
+    }
+    // ADR-0203: `no_limit` reads back as 0, a whole number as itself, and an absent or unusable key
+    // as -1 (no length), which posts only `hold: true`.
+    const QJsonValue holdMinutes = object.value(QStringLiteral("hold_minutes"));
+    if (holdMinutes.isDouble()) {
+        report.holdMinutes = holdMinutes.toInt(-1);
+    } else if (holdMinutes.isString() && holdMinutes.toString() == QLatin1String("no_limit")) {
+        report.holdMinutes = 0;
     }
     return report;
 }

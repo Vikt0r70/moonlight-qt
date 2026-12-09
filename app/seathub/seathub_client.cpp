@@ -30,6 +30,7 @@
 #include "reporting_consent.h"
 #include "session_lifecycle.h"
 #include "engine_session.h"
+#include "end_choice_dialog.h"
 #include "end_choice_trigger.h"
 #include "settings_bridge.h"
 #include "stream_record.h"
@@ -224,6 +225,46 @@ QString arabicEndReasonSentence(const QString& endReason)
             "لم يتم خصم أي مبلغ منك.");
     }
     return QString();
+}
+
+// 3.60.0/ADR-0203 AD-5/AD-6: the Arabic line of a `PLAY_COOLDOWN` refusal. The body carries one
+// English sentence, the how-long, and no cause key, so the cause is read from that sentence - the
+// queue block is the only row that starts `Too many stops` (`copy.md` § Play flow, the three
+// `PLAY_COOLDOWN` rows) - and `{n}` from `retry_after_seconds`, in the same unit the server's own
+// sentence used. This fills the deck's sentence and nothing else: no countdown, no rate, no cap
+// computed here (T-08-14).
+QString arabicPlayCooldownSentence(const QString& english, int retryAfterSeconds)
+{
+    const bool queueBlock = english.startsWith(QLatin1String("Too many stops"));
+    const bool inMinutes = retryAfterSeconds >= 60;
+    const int count = inMinutes ? (retryAfterSeconds + 59) / 60 : retryAfterSeconds;
+    const QString unit = inMinutes ? QStringLiteral("دقيقة") : QStringLiteral("ثانية");
+    if (queueBlock) {
+        return QStringLiteral("أوقفت الطلب مرات كثيرة متتالية. يمكنك البدء مرة أخرى خلال %1 %2.")
+            .arg(count)
+            .arg(unit);
+    }
+    return QStringLiteral("جهازك لا يزال قيد التشغيل. يمكنك البدء مرة أخرى خلال %1 %2.")
+        .arg(count)
+        .arg(unit);
+}
+
+// The four lengths the seat-hold popup offers, in the copy deck's own words (`copy.md` § Play
+// flow). `minutes` 0 is the deck's `No limit`. Arabic plural: 3-10 takes the plural, 11 and above
+// the singular, so 10 reads «دقائق» and 30 «دقيقة»; an hour is its own word.
+QString seatHoldLengthText(int minutes, bool noLimit, bool arabic)
+{
+    if (noLimit) {
+        return arabic ? QStringLiteral("بلا حد") : QStringLiteral("No limit");
+    }
+    if (minutes == 60) {
+        return arabic ? QStringLiteral("ساعة واحدة") : QStringLiteral("1 hour");
+    }
+    if (arabic) {
+        return minutes == 10 ? QStringLiteral("10 دقائق")
+                             : QStringLiteral("%1 دقيقة").arg(minutes);
+    }
+    return QStringLiteral("%1 minutes").arg(minutes);
 }
 
 // Every number with a unit is mono (copy.md §5), and the end-reason sentences are rendered as
@@ -504,6 +545,10 @@ SeatHubClient::SeatHubClient(QObject* parent)
     // rasteriser. Idempotent (`registerOsdFonts()`'s own header comment); a failure only degrades
     // to Qt's own fallback face, logged there, not fatal here.
     registerOsdFonts();
+
+    // 3.59.0/ADR-0203 AD-8: the seat-hold map carries every key from the first read, so a QML
+    // binding never sees `undefined` for a surface the screen asks about before any press.
+    setSeatHoldState(false, false, 0, false, QString(), QString(), QString());
 
     // A-51: the engine's own termination code, read from `Session::clConnectionTerminated`'s log
     // line (`engine_termination.h`'s own header comment says why this is the one route to it)
@@ -1091,6 +1136,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // nothing, so an unanswered attempt ends up with no `hold` on the wire.
     m_endChoiceHas = false;
     m_endChoiceHold = false;
+    m_endChoiceHoldMinutes = -1;
     m_endDispatchedForAttempt = false;
     m_endStopRequested = false;
     m_engineFailed = false;
@@ -1305,6 +1351,10 @@ EndReport SeatHubClient::newEndReport() const
     if (m_endChoiceHas) {
         report.hasHold = true;
         report.hold = m_endChoiceHold;
+        // ADR-0203: the length the customer chose, from the dialog that answered. -1 when the answer
+        // did not come from the real dialog (a test double, an engine answer with no length), and
+        // then the body carries only `hold`.
+        report.holdMinutes = m_endChoiceHold ? m_endChoiceHoldMinutes : -1;
     }
     return report;
 }
@@ -1318,6 +1368,7 @@ void SeatHubClient::adoptEndChoice(bool hold)
     }
     m_endChoiceHas = true;
     m_endChoiceHold = hold;
+    m_endChoiceHoldMinutes = hold ? seathub::EndChoiceDialog::chosenHoldMinutes() : -1;
 }
 
 void SeatHubClient::onUpstreamSessionChanged()
@@ -2290,6 +2341,12 @@ void SeatHubClient::resetConnecting()
     // showing while no stage is set.
     m_waitEnded = false;
     setQueuePlace(0);
+    // 3.59.0/ADR-0203 AD-8: a new attempt starts with no seat held and no path yet.
+    if (m_startPath != QString()) {
+        m_startPath = QString();
+        emit startPathChanged();
+    }
+    setSeatHoldState(false, false, 0, false, QString(), QString(), QString());
     if (m_connectStage == 0 && m_stageText.isEmpty()) {
         return;
     }
@@ -2331,9 +2388,10 @@ void SeatHubClient::setEndReasonText(const QString& text, const QString& endReas
     emit endReasonTextChanged();
 }
 
-void SeatHubClient::setOutcomeExtras(const QString& endReason)
+void SeatHubClient::setOutcomeExtras(const QString& endReason, const QString& arabicOverride)
 {
-    const QString arabic = arabicEndReasonSentence(endReason);
+    const QString arabic =
+        arabicOverride.isEmpty() ? arabicEndReasonSentence(endReason) : arabicOverride;
     // Only a PC that failed with no other PC to give is the customer's cue to write to support.
     const bool contact = endReason == QLatin1String("RIG_RESET_FAILED");
     if (m_endReasonTextArabic == arabic && m_contactSupportVisible == contact) {
@@ -2745,6 +2803,13 @@ void SeatHubClient::applyPlayFailure(const ControlPlaneResult& result)
         // v2.0 03-06 (REQ-CUST01): the shared outage refusal reads in Arabic too, under the
         // server's own English sentence. Only that failure; every other refusal keeps one line,
         // and a refused Play never offers `Contact support` (no session was created, no rig failed).
+        // 3.60.0/ADR-0203 AD-5/AD-6: a cooldown is the same shape - the server's sentence and,
+        // under it, the deck's Arabic for that cause with the how-long the server sent.
+        if (result.failure == QLatin1String("PLAY_COOLDOWN")) {
+            setOutcomeExtras(QString(),
+                             arabicPlayCooldownSentence(result.error, result.retryAfterSeconds));
+            return;
+        }
         setOutcomeExtras(result.failure == QLatin1String("STARTUP_UNAVAILABLE")
                              ? QStringLiteral("STARTUP_UNAVAILABLE")
                              : QString());
@@ -2924,6 +2989,96 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                                         : QString::fromLatin1(kStateHome));
             });
         });
+}
+
+// 3.59.0/ADR-0203 AD-8: `Hold my seat`. The three lengths the contract carries, plus the deck's
+// `No limit` (`minutes` 0). Nothing else is a length the customer can press.
+void SeatHubClient::requestSeatHold(int minutes)
+{
+    if (minutes != 10 && minutes != 30 && minutes != 60) {
+        return;
+    }
+    postSeatHold(minutes);
+}
+
+void SeatHubClient::requestSeatHoldNoLimit()
+{
+    postSeatHold(0);
+}
+
+void SeatHubClient::postSeatHold(int minutes)
+{
+    // Keeping a seat needs a session to keep it on, and never runs while another request is out: one
+    // press, one `POST`. A server older than the route answers 404, which is shown as the existing
+    // generic sentence and changes nothing (D-22).
+    if (m_sessionId.isEmpty() || !m_controlPlane) {
+        return;
+    }
+    if (m_seatHold.value(QStringLiteral("busy")).toBool()) {
+        return;
+    }
+    setSeatHoldState(false, true, 0, false,
+                     m_seatHold.value(QStringLiteral("error")).toString(),
+                     m_seatHold.value(QStringLiteral("errorArabic")).toString(),
+                     m_seatHold.value(QStringLiteral("reference")).toString());
+
+    const QString sessionId = m_sessionId;
+    m_controlPlane->seatHold(
+        sessionId, minutes, [this, sessionId](const ControlPlaneResult& result) {
+            // An answer for a session that is no longer the attempt's own says nothing about the
+            // screen in front of the customer.
+            if (m_sessionId != sessionId) {
+                return;
+            }
+            if (result.ok) {
+                SessionInfo session;
+                if (SessionInfo::parse(result.body, &session)) {
+                    if (m_startPath != session.startPath) {
+                        m_startPath = session.startPath;
+                        emit startPathChanged();
+                    }
+                    setSeatHoldState(true, false, session.seatHoldMinutes,
+                                     session.seatHoldNoLimit, QString(), QString(), QString(),
+                                     session.seatHoldBillingFrom);
+                    return;
+                }
+            }
+            // The server's own sentence and reference, verbatim; the Arabic only where the deck has
+            // one for that cause (a cooldown does, a seat-hold refusal does not).
+            QString arabic;
+            if (result.failure == QLatin1String("PLAY_COOLDOWN")) {
+                arabic = arabicPlayCooldownSentence(result.error, result.retryAfterSeconds);
+            }
+            setSeatHoldState(false, false, 0, false, result.error, arabic, result.reference);
+        });
+}
+
+void SeatHubClient::setSeatHoldState(bool held, bool busy, int minutes, bool noLimit,
+                                     const QString& error, const QString& errorArabic,
+                                     const QString& reference, const QString& billingFrom)
+{
+    QVariantMap next;
+    next.insert(QStringLiteral("held"), held);
+    next.insert(QStringLiteral("busy"), busy);
+    next.insert(QStringLiteral("minutes"), minutes);
+    next.insert(QStringLiteral("noLimit"), noLimit);
+    next.insert(QStringLiteral("billingFrom"), billingFrom);
+    next.insert(QStringLiteral("text"), seatHoldLengthText(minutes, noLimit, false));
+    next.insert(QStringLiteral("textArabic"), seatHoldLengthText(minutes, noLimit, true));
+    next.insert(QStringLiteral("error"), error);
+    next.insert(QStringLiteral("errorArabic"), errorArabic);
+    next.insert(QStringLiteral("reference"), reference);
+    // The held sentence itself, in both languages (copy.md § Play flow: `Your seat is held.` /
+    // «تم الاحتفاظ بمقعدك.»), so the screen draws no wording of its own.
+    next.insert(QStringLiteral("heldText"),
+                held ? QStringLiteral("Your seat is held.") : QString());
+    next.insert(QStringLiteral("heldTextArabic"),
+                held ? QStringLiteral("تم الاحتفاظ بمقعدك.") : QString());
+    if (m_seatHold == next) {
+        return;
+    }
+    m_seatHold = next;
+    emit seatHoldChanged();
 }
 
 void SeatHubClient::applyReturnHold(const ReturnHoldInfo& hold)
@@ -4639,6 +4794,24 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     }
     setQueuePlace(session.queuePlace);
 
+    // 3.59.0/ADR-0203 AD-8: the Play's own route decides which controls Connecting may show, and the
+    // seat the server says is kept is what the screen reads as held. Both are the latest answer's
+    // own - the client keeps no copy across answers, exactly as the place line above.
+    if (m_startPath != session.startPath) {
+        m_startPath = session.startPath;
+        emit startPathChanged();
+    }
+    if (session.hasSeatHold) {
+        setSeatHoldState(true, false, session.seatHoldMinutes, session.seatHoldNoLimit, QString(),
+                         QString(), QString(), session.seatHoldBillingFrom);
+    }
+    else if (!m_seatHold.value(QStringLiteral("held")).toBool()) {
+        setSeatHoldState(false, m_seatHold.value(QStringLiteral("busy")).toBool(), 0, false,
+                         m_seatHold.value(QStringLiteral("error")).toString(),
+                         m_seatHold.value(QStringLiteral("errorArabic")).toString(),
+                         m_seatHold.value(QStringLiteral("reference")).toString());
+    }
+
     // The connecting stages are the session's own state, as the control plane reports it.
     if (m_appState == QLatin1String(kStateConnecting)) {
         advanceConnectStage(connectStageForState(session.state));
@@ -4656,8 +4829,17 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         m_lastFailedStep = QStringLiteral("rig_wait");
     }
 
+    // D-18 (08-04): a window that was still waiting and is ended by the customer's own newer Play
+    // (`REPLACED_BY_PLAY`) or converted into a return hold (`SEAT_HELD`) goes Home quietly - no
+    // failure view and no ended-session sentence. The newest window wins; this one just steps aside.
+    bool quietEnd = false;
     if (session.isTerminal()) {
         const bool wasAlreadyEnded = m_sessionEnded;
+        // D-18 (08-04): a window that was still waiting and is ended by the customer's own newer Play
+        // (`REPLACED_BY_PLAY`) or converted into a return hold (`SEAT_HELD`) goes Home quietly - no
+        // failure view and no ended-session sentence. The newest window wins; this one just steps
+        // aside. Set in the connecting branch below and read once, after it.
+        bool quietEnd = false;
         // CR-01: a terminal frame that arrives while the customer's Cancel is in flight is still
         // that cancelled attempt. It may set the ended guard, but it posts no End of its own and
         // never raises a failure over the Cancel the customer just pressed.
@@ -4702,24 +4884,41 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
             // outside cancel, a neutral outcome rather than a failed start (E16).
             const bool outsideCancel = session.endReason == QLatin1String("CUSTOMER_ENDED")
                 && !m_engineFailed;
+            // D-18 / ADR-0203: this window was waiting when the customer's own newer Play replaced
+            // its session, or when the seat hold it chose converted the session at READY. Both are
+            // the customer's own doing and both end with the account carrying what they now have
+            // (the new session, or the return hold), so this window steps aside without a failure.
+            quietEnd = session.endReason == QLatin1String("REPLACED_BY_PLAY")
+                || session.endReason == QLatin1String("SEAT_HELD");
             if (!wasAlreadyEnded && !cancelTapped && inControlPlaneSession()) {
                 m_lastFailedStep = QStringLiteral("rig_wait");
-                const QString outcome = outsideCancel ? QStringLiteral("cancelled")
-                                                      : QStringLiteral("failed");
-                const QString failureClass = outsideCancel ? QString()
-                                                           : QStringLiteral("server_ended");
+                const QString outcome = (outsideCancel || cancelTapped) ? QStringLiteral("cancelled")
+                    : quietEnd                                       ? QStringLiteral("ok")
+                                                                     : QStringLiteral("failed");
+                const QString failureClass = (outsideCancel || quietEnd) ? QString()
+                                                                         : QStringLiteral(
+                                                                               "server_ended");
                 noteStepOutcome(m_lastFailedStep, outcome, failureClass,
                                 m_playElapsed.elapsed(), 0, session.endReason);
                 finishPlay(QStringLiteral("server_ended_pre"), outcome,
                            m_lastFailedStep, failureClass);
-                EndReport report;
-                report.stage = QStringLiteral("connecting");
-                report.attemptStep = m_lastFailedStep;
-                endPreStreamSessionWithReport(report);
+                // A replaced or seat-held session was ended by the server with its own reason; a
+                // `{"failed": true}` End from here would relabel the customer's own action a failed
+                // start, so this window posts none (the neutral Cancel path still does).
+                if (!quietEnd) {
+                    EndReport report;
+                    report.stage = QStringLiteral("connecting");
+                    report.attemptStep = m_lastFailedStep;
+                    endPreStreamSessionWithReport(report);
+                }
             }
-            if (outsideCancel || cancelTapped) {
-                // Neutral, like the customer's own Cancel: no failure view, straight Home with the
-                // session's own words on it (set below).
+            if (outsideCancel || cancelTapped || quietEnd) {
+                // Neutral, like the customer's own Cancel: no failure view, straight Home. A replaced
+                // or seat-held session carries no ended-session line either (copy.md § Session end
+                // reasons, `SEAT_HELD`), including one set by an earlier non-terminal frame.
+                if (quietEnd) {
+                    setEndReasonText(QString(), QString());
+                }
                 m_sessionChannel->close();
                 resetConnecting();
                 setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
@@ -4733,10 +4932,20 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     }
 
     if (!session.endReason.isEmpty()) {
-        // The session's own outcome, in the deck's words, ready for the home screen the customer
-        // lands on once teardown finishes (audit E10). The minute count is the server's own
-        // `minutes_billed`, never arithmetic done here.
-        setEndReasonText(endSentence(session.endReason, session.minutesBilled), session.endReason);
+        // D-18 / copy.md § Session end reasons (08-04): a session the customer's own newer Play
+        // replaced, or one a seat hold converted at READY, is CANCELLED with nothing charged, so
+        // there is nothing for the long sentence to state; SEAT_HELD has no sentence of its own at
+        // all. Decided from the reason and the charge, so every frame in the sequence agrees.
+        const bool quietReason =
+            (session.endReason == QLatin1String("REPLACED_BY_PLAY")
+             || session.endReason == QLatin1String("SEAT_HELD"))
+            && session.minutesBilled == 0;
+        if (quietReason) {
+            setEndReasonText(QString(), QString());
+        } else {
+            setEndReasonText(endSentence(session.endReason, session.minutesBilled),
+                             session.endReason);
+        }
     }
 }
 
@@ -5764,8 +5973,20 @@ void SeatHubClient::handleTeardownCompleted(const SessionInfo& finalSession,
     // server gave no reason for leaves the line empty: showing nothing is honest, inventing a sentence
     // is not.
     if (!finalSession.endReason.isEmpty()) {
-        setEndReasonText(endSentence(finalSession.endReason, finalSession.minutesBilled),
-                         finalSession.endReason);
+        // D-18 / copy.md § Session end reasons (08-04): a session the customer's own newer Play
+        // replaced, or one a seat hold converted at READY, carries no charge, so there is nothing for
+        // the long sentence to state - the window steps aside quietly, and `SEAT_HELD` has no
+        // sentence of its own at all. A charged replaced session keeps its approved line.
+        const bool quietReason =
+            (finalSession.endReason == QLatin1String("REPLACED_BY_PLAY")
+             || finalSession.endReason == QLatin1String("SEAT_HELD"))
+            && finalSession.minutesBilled == 0;
+        if (quietReason) {
+            setEndReasonText(QString(), QString());
+        } else {
+            setEndReasonText(endSentence(finalSession.endReason, finalSession.minutesBilled),
+                             finalSession.endReason);
+        }
     }
 
     // 06.1's ADR item 4 / J-22: the connecting view already showed the client's own best guess the
