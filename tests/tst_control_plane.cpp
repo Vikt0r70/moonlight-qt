@@ -545,6 +545,7 @@ private slots:
         FakeNetworkAccessManager network;
         std::function<void(const QHostInfo&)> late;
         int cancellations = 0, completions = 0;
+        qint64 completedAtMs = -1;
         auto resolver = [&](const QString&, QObject*, auto callback) {
             late = callback;
             return [&]() { ++cancellations; };
@@ -558,10 +559,17 @@ private slots:
             QElapsedTimer clock;
             clock.start();
             client.fetchSessionAuthorization(QStringLiteral("timeout"), [&](const auto& result) {
-                QVERIFY(!result.ok); ++completions;
+                QVERIFY(!result.ok);
+                completedAtMs = clock.elapsed();
+                ++completions;
             });
-            QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 1950);
-            QVERIFY(clock.elapsed() < 2000);
+            // The callback's own reading is the product's completion time; the QTRY below is only a
+            // hang guard, because a loaded runner observes the tick late. Asserting on
+            // `clock.elapsed()` after the QTRY made the measurement the poll's latency instead: the
+            // 0.1.49 tag build on 2026-12-09 failed here with the 1800 ms budget honoured.
+            QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 3000);
+            QVERIFY2(completedAtMs >= 1700 && completedAtMs < 2000,
+                     qPrintable(QStringLiteral("pairing timeout completed at %1 ms").arg(completedAtMs)));
             QCOMPARE(cancellations, 1);
             late(info);
             QVERIFY(network.paths.isEmpty());
