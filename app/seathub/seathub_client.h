@@ -218,6 +218,16 @@ class SeatHubClient : public QObject
     Q_PROPERTY(QString startPath READ startPath NOTIFY startPathChanged)
     Q_PROPERTY(QVariantMap seatHold READ seatHold NOTIFY seatHoldChanged)
 
+    /// H12 / ADR-0203 AM-4: the waiting seat the server still keeps for this account - a seat hold
+    /// chosen while the PC was booting or while the customer was in line, read from
+    /// `account.live_session_id` and that session's own `seat_hold` on sign-in or on any account
+    /// frame. It is the passive view a reopened RentaPC shows instead of starting anything, and it
+    /// is never this app's own attempt: `sessionId` names the server's session, and the map carries
+    /// `active`, `sessionId`, `minutes`, `noLimit`, `billingFrom`, `startPath`, `text`,
+    /// `textArabic` (the chosen length in the deck's words), `heldText`, `heldTextArabic`, `busy`,
+    /// `error` and `reference`. Empty (`active` false) means no waiting seat is shown.
+    Q_PROPERTY(QVariantMap heldWait READ heldWait NOTIFY heldWaitChanged)
+
     /// The last session's end reason as the sentence `docs/spec/copy.md` §Session end reasons
     /// gives it, or empty. Styled text: the minute count in it is wrapped in the mono family,
     /// because every number with a unit is mono (copy.md §5). The bare enum never reaches QML.
@@ -475,6 +485,12 @@ public:
     /// (ADR-0187 AD-1, `cancelConnecting()` below).
     Q_INVOKABLE bool requestEndChoice(QWindow* owner = nullptr);
 
+    /// H12 / ADR-0203 AM-4: what closing the RentaPC window does. A seat the customer already held
+    /// while waiting is a settled choice, so the close is accepted with nothing asked, nothing sent
+    /// and nothing journalled; every other case is `requestEndChoice()` unchanged. Returns true only
+    /// when the one question opened (the close is then refused until it is answered or dismissed).
+    Q_INVOKABLE bool requestShellClose(QWindow* owner = nullptr);
+
     /// 3.53.0 / ADR-0187 AD-1: Connecting's Cancel. Before the engine exists it is a strict cancel:
     /// journal the record, `POST /api/sessions/{id}/cancel` once, and return Home without asking the
     /// Hold/Stop question, never posting `/end`, never creating or releasing a hold and never
@@ -496,6 +512,7 @@ public:
 
     QString startPath() const { return m_startPath; }
     QVariantMap seatHold() const { return m_seatHold; }
+    QVariantMap heldWait() const { return m_heldWait; }
 
     /// 3.59.0/ADR-0203 AD-8: keep this Play's seat for the chosen length. `minutes` is one of 10,
     /// 30 or 60; `requestSeatHoldNoLimit` is the deck's `No limit`. The whole answer is the server's
@@ -512,6 +529,13 @@ public:
     Q_INVOKABLE void resumeHold();
     /// End the held PC from Home. Only `POST /api/holds/{id}/end`; never a session `/end`.
     Q_INVOKABLE void endHold();
+
+    /// H12 / ADR-0203 AM-4 / B3: release a waiting seat this device only recovered - the customer's
+    /// own explicit `End hold` before READY. One owned-session End carrying `hold: true` for the
+    /// exact recovered session, never a strict Cancel, never a duration and never the H11
+    /// disclosure (this ending is the release of a held seat, not a stream's Hold answer). One
+    /// request at a time; an unconfirmed answer never looks successful.
+    Q_INVOKABLE void releaseHeldWait();
 
     /// V-WAKE (ADR-0083 decision 3): the platform network came back. A wake-up hint only - never a
     /// connectivity gate. Public so a test can drive it without a platform backend.
@@ -712,6 +736,7 @@ signals:
     // 3.59.0/ADR-0203 AD-8: the route the Play took and the seat the customer kept.
     void startPathChanged();
     void seatHoldChanged();
+    void heldWaitChanged();
     void inProfileChanged();
     void totalsChanged();
     void accountStatusChanged();
@@ -1159,6 +1184,23 @@ private:
     void setSeatHoldState(bool held, bool busy, int minutes, bool noLimit, const QString& error,
                           const QString& errorArabic, const QString& reference,
                           const QString& billingFrom = QString());
+    /// H12 / ADR-0203 AM-4: true only when this client holds a seat it must not ask about again - a
+    /// confirmed seat hold on the attached pre-stream attempt, or a recovered waiting seat. A
+    /// running stream is never one, so its one End question is untouched.
+    bool hasConfirmedWaitingHold() const;
+    /// H12: a live session id arrived from an account frame (push or fallback read). With no
+    /// attached attempt it is the server's own record of a seat this customer still keeps, so it is
+    /// read once and shown passively. A different or empty id clears the view; a read that a newer
+    /// frame has overtaken is dropped rather than restoring an old seat.
+    void noteLiveSession(const QString& liveSessionId);
+    /// H12: one owned Session read answers the passive view. Only a non-terminal session that still
+    /// carries `seat_hold` becomes one; everything else clears it.
+    void applyHeldWaitRead(const QString& liveSessionId, const ControlPlaneResult& result);
+    /// H12: writes the whole `heldWait` map (all keys every time) and emits `heldWaitChanged()`.
+    void setHeldWait(bool active, const QString& sessionId, int minutes, bool noLimit,
+                     const QString& billingFrom, const QString& startPath, const QString& error,
+                     const QString& reference, bool busy = false);
+    void clearHeldWait();
     /// Move the network objects onto a thread with a running event loop. Upstream suspends Qt
     /// processing for the whole stream (`session.cpp:1965-1966`), so a timer or socket left on
     /// the main thread would be silent for exactly the interval it exists to cover.
@@ -1171,6 +1213,16 @@ private:
     /// 3.59.0/ADR-0203 AD-8: the session's own start path and the seat it keeps.
     QString m_startPath;
     QVariantMap m_seatHold;
+    /// The session `m_seatHold.held` was confirmed for, so a seat left over from another attempt is
+    /// never read as this one's (H12/T-08-22).
+    QString m_seatHoldSessionId;
+    /// H12: the waiting seat this device recovered from the server (never this app's own attempt).
+    QVariantMap m_heldWait;
+    QString m_heldWaitSessionId;
+    /// The newest live-session id the account last named, and a counter that marks each passive
+    /// read so an older answer cannot put a seat back after the account moved on.
+    QString m_liveSessionSeen;
+    quint64 m_heldWaitRead = 0;
     int m_connectStage = 0;
     bool m_connectFailed = false;
     /// M002 T012: the pairing failure on screen is a refused start (HTTP 412

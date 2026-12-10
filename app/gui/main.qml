@@ -34,16 +34,15 @@ ApplicationWindow {
     }
 
     // CUST-22 / ADR-0176: closing the RentaPC window is one of the three deliberate exits, and no
-    // exit skips the question. While the stream runs the window's X is handled on the stream's own
-    // window (the native question is over it); this handler covers the Qt shell - it asks the same
-    // question and refuses the close, so the only way out is an answer to the dialog.
+    // exit skips the question. H12 / ADR-0203 AM-4: a seat the customer already kept while waiting
+    // is a settled answer, so that close asks nothing and sends nothing - the hold and its billing
+    // continue and the next launch reads it from the server. `requestShellClose()` owns that rule;
+    // while the stream runs the window's X is handled on the stream's own window (the native
+    // question is over it), and every other close asks the one question as before.
     onClosing: function(close) {
-        // CUST-22 / ADR-0176 (R4 F2): the guard is the whole control-plane session, not
-        // `session.active` (false while connecting). The close is refused only while the question
-        // actually opened; once it is dismissed (escape, X, or an answered close) the window closes.
-        if (seatHub.inControlPlaneSession()) {
-            close.accepted = !seatHub.requestEndChoice(window)
-        }
+        // The close is refused only while the question actually opened; once it is dismissed
+        // (escape, X, or an answered close) the window closes.
+        close.accepted = !seatHub.requestShellClose(window)
     }
 
     Component.onCompleted: {

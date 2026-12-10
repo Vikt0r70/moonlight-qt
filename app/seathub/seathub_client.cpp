@@ -1115,6 +1115,10 @@ void SeatHubClient::beginSession(const QString& sessionId)
         emit cancelUnconfirmedChanged();
     }
     setAttachedSession(sessionId);
+    // H12 / ADR-0203 AM-4: this attempt owns the screen, so a waiting seat recovered for another
+    // device's wait is no longer shown, and nothing of it may be reused for this Play.
+    m_seatHoldSessionId.clear();
+    clearHeldWait();
     // CUST-22 / ADR-0176 (R4 F13, R6 F2): a question left open by the attempt before this one is
     // dismissed before any per-attempt flag is cleared. Nothing from it may bleed into this Play.
     seathub::dismissEndChoice();
@@ -2905,6 +2909,196 @@ bool SeatHubClient::requestEndChoice(QWindow* owner)
     });
 }
 
+bool SeatHubClient::requestShellClose(QWindow* owner)
+{
+    // H12 / ADR-0203 AM-4: the customer already answered this attempt's question when they kept a
+    // seat while waiting. Closing is not a second choice: nothing is asked, nothing is sent and
+    // nothing is journalled - not even when a conversion lands while this runs. The hold, its
+    // length and its billing continue, and the next launch reads it from the server again.
+    if (hasConfirmedWaitingHold()) {
+        return false;
+    }
+    return requestEndChoice(owner);
+}
+
+bool SeatHubClient::hasConfirmedWaitingHold() const
+{
+    // A running stream's close is still the one End question, whatever else is true.
+    if (m_session && m_session->active()) {
+        return false;
+    }
+    if (!m_heldWaitSessionId.isEmpty()) {
+        // A waiting seat this device recovered is the server's, not this app's attempt.
+        return true;
+    }
+    // Only a hold the server confirmed for this very session counts; a leftover from another
+    // attempt (or a `busy` press that never answered) is not a settled choice.
+    return !m_sessionId.isEmpty() && m_seatHoldSessionId == m_sessionId
+           && m_seatHold.value(QStringLiteral("held")).toBool();
+}
+
+void SeatHubClient::setHeldWait(bool active, const QString& sessionId, int minutes, bool noLimit,
+                                const QString& billingFrom, const QString& startPath,
+                                const QString& error, const QString& reference, bool busy)
+{
+    QVariantMap next;
+    next.insert(QStringLiteral("active"), active);
+    next.insert(QStringLiteral("sessionId"), sessionId);
+    next.insert(QStringLiteral("minutes"), minutes);
+    next.insert(QStringLiteral("noLimit"), noLimit);
+    next.insert(QStringLiteral("billingFrom"), billingFrom);
+    next.insert(QStringLiteral("startPath"), startPath);
+    next.insert(QStringLiteral("text"), seatHoldLengthText(minutes, noLimit, false));
+    next.insert(QStringLiteral("textArabic"), seatHoldLengthText(minutes, noLimit, true));
+    next.insert(QStringLiteral("heldText"),
+                active ? QStringLiteral("Your seat is held.") : QString());
+    next.insert(QStringLiteral("heldTextArabic"),
+                active ? QString::fromUtf8("تم الاحتفاظ بمقعدك.") : QString());
+    next.insert(QStringLiteral("busy"), busy);
+    next.insert(QStringLiteral("error"), error);
+    next.insert(QStringLiteral("reference"), reference);
+    m_heldWaitSessionId = active ? sessionId : QString();
+    if (m_heldWait == next) {
+        return;
+    }
+    m_heldWait = next;
+    emit heldWaitChanged();
+}
+
+void SeatHubClient::clearHeldWait()
+{
+    // An answer already in flight for the seat that just went away is not this view's to restore.
+    ++m_heldWaitRead;
+    if (m_heldWaitSessionId.isEmpty()
+        && !m_heldWait.value(QStringLiteral("active")).toBool()
+        && !m_heldWait.value(QStringLiteral("busy")).toBool()) {
+        return;
+    }
+    const bool wasPassiveView = m_appState == QLatin1String(kStateConnecting) && m_sessionId.isEmpty();
+    setHeldWait(false, QString(), 0, false, QString(), QString(), QString(), QString());
+    if (wasPassiveView) {
+        setAppState(QString::fromLatin1(kStateHome));
+    }
+}
+
+void SeatHubClient::noteLiveSession(const QString& liveSessionId)
+{
+    // H12 / ADR-0203 AM-4: the account frame names the session the server still keeps for this
+    // customer. On this device with no attempt of its own, that is the waiting seat a reopened
+    // RentaPC shows - and showing it sends nothing: no Play, no pairing, no presence, no Resume.
+    if (!m_signedIn) {
+        clearHeldWait();
+        return;
+    }
+    if (!m_returnHoldId.isEmpty()) {
+        // The wait converted: Home shows it, and the pre-READY view must not shadow it.
+        clearHeldWait();
+        return;
+    }
+    m_liveSessionSeen = liveSessionId;
+    if (liveSessionId.isEmpty()) {
+        // The server keeps nothing for this account any more, or the wait converted (which arrives
+        // as `return_hold`): the passive view is over either way.
+        clearHeldWait();
+        return;
+    }
+    if (!m_sessionId.isEmpty() || liveSessionId == m_heldWaitSessionId || !m_controlPlane) {
+        // This app's own attempt owns its seat; a passive view never shadows it.
+        return;
+    }
+    const quint64 read = ++m_heldWaitRead;
+    const quint64 epoch = m_authEpoch;
+    m_controlPlane->fetchSession(
+        liveSessionId, [this, read, epoch, liveSessionId](const ControlPlaneResult& result) {
+            onClientThread(this, [this, read, epoch, liveSessionId, result]() {
+                if (read != m_heldWaitRead || epoch != m_authEpoch || !m_signedIn
+                    || m_liveSessionSeen != liveSessionId) {
+                    // A newer frame or account moved on: this answer is about a seat nobody shows.
+                    return;
+                }
+                applyHeldWaitRead(liveSessionId, result);
+            });
+        });
+}
+
+void SeatHubClient::applyHeldWaitRead(const QString& liveSessionId,
+                                      const ControlPlaneResult& result)
+{
+    SessionInfo session;
+    if (!result.ok || !SessionInfo::parse(result.body, &session) || session.isTerminal()
+        || !session.hasSeatHold) {
+        // Nothing to show: a terminal row, an attempt that is not a waiting seat, or no hold at all.
+        clearHeldWait();
+        return;
+    }
+    const QString sessionId = session.id.isEmpty() ? liveSessionId : session.id;
+    if (sessionId != liveSessionId) {
+        // The answer is about a different session than the one the account named: a stale read, not
+        // this customer's waiting seat (T-08-22).
+        clearHeldWait();
+        return;
+    }
+    setHeldWait(true, sessionId, session.seatHoldMinutes,
+                session.seatHoldNoLimit, session.seatHoldBillingFrom, session.startPath,
+                QString(), QString());
+    // The recovered seat is drawn on Connecting, where the attached attempt's own held state lives.
+    // Nothing was posted, paired or resumed to get here.
+    if (m_sessionId.isEmpty()
+        && (m_appState == QLatin1String(kStateHome) || m_appState.isEmpty())) {
+        setAppState(QString::fromLatin1(kStateConnecting));
+    }
+}
+
+void SeatHubClient::releaseHeldWait()
+{
+    // H12 / ADR-0203 AM-4 / B3: the one pre-READY release. A boot seat bills from the press and a
+    // queue place is free, so leaving a recovered wait with no way to end it would let a boot hold
+    // accrue with no customer stop.
+    if (m_heldWaitSessionId.isEmpty() || !m_controlPlane) {
+        return;
+    }
+    if (m_heldWait.value(QStringLiteral("busy")).toBool()) {
+        return;
+    }
+    setHeldWait(true, m_heldWaitSessionId, m_heldWait.value(QStringLiteral("minutes")).toInt(),
+                m_heldWait.value(QStringLiteral("noLimit")).toBool(),
+                m_heldWait.value(QStringLiteral("billingFrom")).toString(),
+                m_heldWait.value(QStringLiteral("startPath")).toString(), QString(), QString(),
+                true);
+    const QString sessionId = m_heldWaitSessionId;
+    // The customer's own release of a held seat is `/end` with `hold: true` and no length: the
+    // server settles the elapsed whole minutes of a boot hold, or gives up a free queue place, and
+    // ends the session in that one transaction (`customer.py:1019-1027`). A strict Cancel would
+    // settle nothing, and a length would be the H11 disclosure this ending never carries.
+    EndReport report;
+    report.customerQuit = true;
+    report.hasHold = true;
+    report.hold = true;
+    report.holdMinutes = -1;
+    m_controlPlane->endSession(
+        sessionId, false, report, [this, sessionId](const ControlPlaneResult& result) {
+            onClientThread(this, [this, sessionId, result]() {
+                if (m_heldWaitSessionId != sessionId) {
+                    // The seat converted or another account frame replaced it: this answer is not
+                    // this view's, and a converted hold is never touched by a waiting release.
+                    return;
+                }
+                if (result.ok) {
+                    clearHeldWait();
+                    return;
+                }
+                // Unconfirmed or refused: the seat stays shown, with the server's own sentence and
+                // reference. Nothing may look like a released seat.
+                setHeldWait(true, sessionId,
+                            m_heldWait.value(QStringLiteral("minutes")).toInt(),
+                            m_heldWait.value(QStringLiteral("noLimit")).toBool(),
+                            m_heldWait.value(QStringLiteral("billingFrom")).toString(),
+                            m_heldWait.value(QStringLiteral("startPath")).toString(),
+                            result.error, result.reference, false);
+            });
+        });
+}
+
 void SeatHubClient::cancelConnecting(QWindow* owner)
 {
     // ADR-0187 AD-1: Connecting's Cancel is not the End question. Before the engine exists it is a
@@ -3044,6 +3238,10 @@ void SeatHubClient::postSeatHold(int minutes)
                         setSeatHoldState(true, false, session.seatHoldMinutes,
                                          session.seatHoldNoLimit, QString(), QString(), QString(),
                                          session.seatHoldBillingFrom);
+                        // The confirmed seat belongs to this attempt, so a passive view recovered
+                        // for another device's wait has nothing to add now (H12).
+                        m_seatHoldSessionId = session.id.isEmpty() ? m_sessionId : session.id;
+                        clearHeldWait();
                         return;
                     }
                 }
@@ -3054,6 +3252,8 @@ void SeatHubClient::postSeatHold(int minutes)
                     arabic = arabicPlayCooldownSentence(result.error, result.retryAfterSeconds);
                 }
                 setSeatHoldState(false, false, 0, false, result.error, arabic, result.reference);
+                // No seat was confirmed, so this attempt holds nothing to close quietly on.
+                m_seatHoldSessionId.clear();
             });
         });
 }
@@ -3096,6 +3296,11 @@ void SeatHubClient::applyReturnHold(const ReturnHoldInfo& hold)
     m_returnHoldKind = hold.kind;
     m_returnHoldExpiresAt = hold.expiresAt;
     m_returnHoldPaused = hold.paused;
+    if (!id.isEmpty()) {
+        // The wait has converted: Home's hold card owns it now, with its own Resume and End hold,
+        // so the pre-READY waiting view is over and a release there can never touch this hold.
+        clearHeldWait();
+    }
     if (changed) {
         emit returnHoldChanged();
     }
@@ -5118,6 +5323,9 @@ void SeatHubClient::handleAccountState(const AccountStateInfo& account)
     if (m_signedIn) {
         setBalance(account.balanceMinutes);
         applyReturnHold(account.returnHold);
+        // H12 / ADR-0203 AM-4: the account's own live session is how a reopened RentaPC finds a
+        // seat the customer already kept while waiting. It is read passively and starts nothing.
+        noteLiveSession(account.liveSessionId);
         // 04-30 T7 (Finding 1): a frame on a reconnected channel is a successful answer, so it
         // ends the offline notice instead of leaving Home saying it cannot reach RentaPC.
         clearOfflineHomeStatus();
@@ -5276,6 +5484,9 @@ void SeatHubClient::fetchAccountStateFallback()
                                            &account)) {
                 setBalance(account.balanceMinutes);
                 applyReturnHold(account.returnHold);
+                // H12: the fallback read answers the same account fact the pushed frame carries, so
+                // a wait that survives with push down is still found and shown.
+                noteLiveSession(account.liveSessionId);
                 // 04-30 T7 (Finding 1): a parsed fallback read is a successful answer, so it ends
                 // the offline notice as a pushed frame does.
                 clearOfflineHomeStatus();

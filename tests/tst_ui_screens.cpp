@@ -1087,6 +1087,7 @@ private slots:
     void theSignedOutNoticeShowsOverWhicheverScreenIsCurrent();
     void theMainWindowHostsTheSignedOutNotice();
     void everyDeliberateExitAsksTheOneEndQuestion();
+    void aRecoveredWaitingSeatOffersTheOneEndHold();
     void theNoticeShowsItsTextAndOneOK();
     void theNoticeIsHiddenWhileStreamingConnectingOrAnUpdateOfferIsUp();
     void okAcknowledgesAndEnterActivates();
@@ -3364,18 +3365,19 @@ void TstUiScreens::everyDeliberateExitAsksTheOneEndQuestion()
     QVERIFY2(closing >= 0,
              "closing the RentaPC window must be handled, or the customer's X ends a stream without "
              "answering");
-    const QString closingBlock = source.mid(closing, 700);
-    QVERIFY2(closingBlock.contains(QStringLiteral("seatHub.inControlPlaneSession()")),
-             "the close must ask whenever a control-plane session is running, connecting included");
-    QVERIFY2(closingBlock.contains(QStringLiteral("close.accepted = !seatHub.requestEndChoice(window)")),
+    // H12 / ADR-0203 AM-4: the close now goes through one entry point in the facade, so the rule a
+    // settled seat needs (keep the hold, ask nothing) sits beside the old guard instead of in QML.
+    const QString closingBlock = source.mid(closing, 900);
+    QVERIFY2(closingBlock.contains(QStringLiteral("close.accepted = !seatHub.requestShellClose(window)")),
              "the close is refused only while the question opened; it accepts once the question is "
              "dismissed (escape, X or an answered close)");
     QVERIFY2(!closingBlock.contains(QStringLiteral("seatHub.session.active")),
              "`session.active` is false while connecting, so it cannot be the guard");
     QVERIFY2(!closingBlock.contains(QStringLiteral("close.accepted = false")),
              "an unconditional refusal leaves no way to close the window without answering");
-    QVERIFY2(closingBlock.contains(QStringLiteral("seatHub.requestEndChoice(window)")),
-             "the close must ask the same question");
+    QVERIFY2(!closingBlock.contains(QStringLiteral("seatHub.requestEndChoice(window)")),
+             "the close asks through requestShellClose(), which applies the one question to every "
+             "close except a seat the customer already kept");
 
     // Connecting's Cancel is not the End question any more: before the engine exists it is the
     // strict cancel (ADR-0187 AD-1), which asks nothing, never holds and never posts `/end`. The
@@ -3391,6 +3393,45 @@ void TstUiScreens::everyDeliberateExitAsksTheOneEndQuestion()
              "the old in-window QML confirm is replaced by the native question, not kept alongside it");
     QVERIFY2(!source.contains(QStringLiteral("seatHub.interrupt()")),
              "no screen route may end the stream without asking first");
+}
+
+void TstUiScreens::aRecoveredWaitingSeatOffersTheOneEndHold()
+{
+    // H12 / ADR-0203 AM-4 / B3: a seat recovered on a fresh launch (this device has no attempt of
+    // its own) draws the held lines from the passive read and exactly one `End hold`. The action
+    // asks first with the deck's pre-READY body for the start path (copy.md:721-727), then sends the
+    // customer's own release. Closing the app sends nothing and keeps the hold, so this is the only
+    // way out of the view. The screen is read as source, as above, because the real client and
+    // window only exist in the application.
+    const QString connecting = readSource(guiDir() + QStringLiteral("/ConnectingScreen.qml"));
+    QVERIFY2(!connecting.isEmpty(), "ConnectingScreen.qml must be readable");
+
+    QVERIFY2(connecting.contains(QStringLiteral("readonly property bool passiveWait")),
+             "the screen must know when it shows a seat it only recovered");
+    QVERIFY2(connecting.contains(QStringLiteral("objectName: \"releaseHeldWaitButton\"")),
+             "the recovered wait needs its one action");
+    QVERIFY2(connecting.contains(QStringLiteral("root.client.releaseHeldWait()")),
+             "the action must be the facade's own release, not Cancel or the End question");
+    QVERIFY2(connecting.contains(QStringLiteral("objectName: \"endHeldWaitPopup\"")),
+             "the release asks first (copy.md § End hold before READY)");
+    QVERIFY2(connecting.contains(
+                 QStringLiteral("Ending it gives up your place in line. You were not charged.")),
+             "a queue wait says what ending it costs");
+    QVERIFY2(connecting.contains(QStringLiteral(
+                 "Ending it stops the hold now. You pay only for the whole minutes held since you "
+                 "asked, as far as your balance covers them.")),
+             "a boot hold says what ending it costs");
+    QVERIFY2(connecting.contains(QStringLiteral("text: qsTr(\"Keep it\")")),
+             "the popup can be left alone, keeping the hold");
+
+    // The recovered view is not an attempt of its own: no second Hold and no strict Cancel, and
+    // nothing on this screen asks the server for a seat or opens the End question.
+    QVERIFY2(connecting.contains(QStringLiteral("!root.passiveWait && !root.heldSeat")),
+             "Hold my seat is hidden once the seat is kept, wherever it was kept");
+    QVERIFY2(connecting.contains(QStringLiteral("!root.resumeFromHold && !root.passiveWait")),
+             "Cancel is hidden on a recovered wait, which has no attempt to cancel");
+    QVERIFY2(!connecting.contains(QStringLiteral("requestEndChoice")),
+             "Connecting never opens the End question (ADR-0187 AD-1)");
 }
 
 void TstUiScreens::theShellRoutesTheRestoreStateToTheSplashNotToSignIn()

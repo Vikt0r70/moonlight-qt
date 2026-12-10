@@ -55,6 +55,8 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QGuiApplication>
+#include <QJSEngine>
+#include <QJSValue>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -715,6 +717,14 @@ public:
             object.insert(QStringLiteral("end_reference"), endReference);
         }
         m_sessionBody = QJsonDocument(object).toJson(QJsonDocument::Compact);
+    }
+
+    /// What `GET /api/sessions/{id}` answers, verbatim. H12 needs the answer to carry the session's
+    /// own `seat_hold`, which `answerSession` above does not build (`heldSessionBody` does).
+    void answerSessionBody(const QByteArray& body)
+    {
+        QMutexLocker lock(&m_mutex);
+        m_sessionBody = body;
     }
 
     /// What a profile list route answers for the page at `cursor` (empty for the first page). `path` is
@@ -5886,19 +5896,25 @@ private slots:
         QCOMPARE(m_fake->bodiesFor(endPath).size(), bodiesBefore);
     }
 
-    void theCloseGuardCoversTheWholeControlPlaneSession()
+    void theShellCloseCoversTheWholeControlPlaneSession()
     {
-        // CUST-22 / ADR-0176 (R4 F2): `main.qml` must refuse the window close for the whole
-        // control-plane session, not only while `session.active` is true (which it is not while
-        // connecting).
+        // CUST-22 / ADR-0176 (R4 F2): the close is decided for the whole control-plane session, not
+        // only while `session.active` is true (which it is not while connecting). H12 / ADR-0203
+        // AM-4 adds the one settled case - a seat already kept - and keeps every other close on the
+        // one question. `requestShellClose()` is the single entry point the shell calls; the tests
+        // that evaluate `main.qml`'s handler with the real facade prove the handler reaches it.
         SeatHubClient client;
         beginStagedSession(client);
         QVERIFY(!QTest::currentTestFailed());
-        bool inSession = false;
-        QVERIFY(QMetaObject::invokeMethod(&client, "inControlPlaneSession", Qt::DirectConnection,
-                                          Q_RETURN_ARG(bool, inSession)));
-        QVERIFY(inSession);
         QVERIFY(!client.session()->property("active").toBool());
+        const int questions = seathub::g_showEndChoiceCalls;
+        bool questionOpened = false;
+        QWindow* owner = nullptr;
+        QVERIFY(QMetaObject::invokeMethod(&client, "requestShellClose", Qt::DirectConnection,
+                                          Q_RETURN_ARG(bool, questionOpened),
+                                          Q_ARG(QWindow*, owner)));
+        QCOMPARE(questionOpened, true);
+        QCOMPARE(seathub::g_showEndChoiceCalls, questions + 1);
     }
 
     void everyMethodQmlCallsOnSeatHubIsPubliclyInvokable()
@@ -5938,9 +5954,10 @@ private slots:
             }
         }
 
-        // Guard against a silently empty scan: main.qml has called this since CUST-22.
-        QVERIFY2(called.contains(QStringLiteral("inControlPlaneSession")),
-                 "the QML scan found no seatHub.inControlPlaneSession() call");
+        // Guard against a silently empty scan: main.qml's close handler calls this (CUST-22, then
+        // H12 / ADR-0203 AM-4 moved the whole decision behind it).
+        QVERIFY2(called.contains(QStringLiteral("requestShellClose")),
+                 "the QML scan found no seatHub.requestShellClose() call");
 
         QSet<QString> publicMethods;
         const QMetaObject* meta = &SeatHubClient::staticMetaObject;
@@ -14116,6 +14133,315 @@ private slots:
         QCOMPARE(client.seatHold().value(QStringLiteral("held")).toBool(), false);
         QCOMPARE(client.appState(), QStringLiteral("connecting"));
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    // --- H12 / ADR-0203 AM-4: closing with a confirmed waiting seat, and reopening the wait ------
+
+    /// The real close handler from `app/gui/main.qml`, evaluated on a QML/JS engine against the real
+    /// facade, so a private or missing invokable, a wrong branch or an access failure fails here.
+    /// `accepted` receives the close's `accepted` flag; false is returned when the handler could not
+    /// run at all (an error result), which is never a pass.
+    static bool evaluateShellClose(SeatHubClient& client, bool* accepted)
+    {
+        const QString source = guiSource(QStringLiteral("main.qml"));
+        if (source.isEmpty()) {
+            return false;
+        }
+        const int marker = source.indexOf(QStringLiteral("onClosing:"));
+        if (marker < 0) {
+            return false;
+        }
+        const int functionAt = source.indexOf(QStringLiteral("function(close)"), marker);
+        if (functionAt < 0) {
+            return false;
+        }
+        const int open = source.indexOf(QLatin1Char('{'), functionAt);
+        if (open < 0) {
+            return false;
+        }
+        int depth = 0;
+        int close = -1;
+        for (int i = open; i < source.size(); ++i) {
+            if (source.at(i) == QLatin1Char('{')) {
+                ++depth;
+            } else if (source.at(i) == QLatin1Char('}')) {
+                --depth;
+                if (depth == 0) {
+                    close = i;
+                    break;
+                }
+            }
+        }
+        if (close < 0) {
+            return false;
+        }
+        const QString handler = source.mid(functionAt, close - functionAt + 1);
+
+        QJSEngine engine;
+        QJSValue closeObject = engine.newObject();
+        closeObject.setProperty(QStringLiteral("accepted"), true);
+        // `window` is the ApplicationWindow in the real shell; the facade only hands it to the
+        // native question and falls back to its own host window, so null is the same path here.
+        engine.globalObject().setProperty(QStringLiteral("window"), QJSValue::NullValue);
+        // The facade is a stack object: its lifetime stays with C++, never with the JS engine.
+        QJSEngine::setObjectOwnership(&client, QJSEngine::CppOwnership);
+        engine.globalObject().setProperty(QStringLiteral("seatHub"), engine.newQObject(&client));
+        engine.globalObject().setProperty(QStringLiteral("close"), closeObject);
+        const QJSValue result = engine.evaluate(QStringLiteral("(") + handler + QStringLiteral(")(close)"));
+        if (result.isError()) {
+            qWarning("main.qml close handler failed: %s", qPrintable(result.toString()));
+            return false;
+        }
+        *accepted = closeObject.property(QStringLiteral("accepted")).toBool();
+        return true;
+    }
+
+    /// `app/gui/<name>`, found the way the public-invokable scan finds it: walk up from the test
+    /// binary until the QML source tree is in reach.
+    static QString guiSource(const QString& name)
+    {
+        QDir dir(QCoreApplication::applicationDirPath());
+        for (int i = 0; i < 8; ++i) {
+            const QString candidate = dir.filePath(QStringLiteral("app/gui/") + name);
+            if (QFile::exists(candidate)) {
+                return QString::fromUtf8(readAll(candidate));
+            }
+            if (!dir.cdUp()) {
+                break;
+            }
+        }
+        return QString();
+    }
+
+    static QByteArray readAll(const QString& path)
+    {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            return QByteArray();
+        }
+        return file.readAll();
+    }
+
+    /// H12 / ADR-0203 AM-4: the customer already answered this attempt's question when they kept a
+    /// seat while waiting. Closing is not a second choice - accepted, no question, and no End or
+    /// Cancel posted or journalled, so the hold and its billing continue.
+    void closingWithAConfirmedWaitingHoldAsksNothingAndSendsNothing()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("boot"));
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 60);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSeatHold(200, heldSessionBody(QStringLiteral("s-hold"), seatHold));
+        client.requestSeatHold(60);
+        QTRY_COMPARE_WITH_TIMEOUT(client.seatHold().value(QStringLiteral("held")).toBool(), true,
+                                  15000);
+
+        const int questions = seathub::g_showEndChoiceCalls;
+        bool accepted = false;
+        QVERIFY(evaluateShellClose(client, &accepted));
+        QCOMPARE(accepted, true);
+        QCOMPARE(seathub::g_showEndChoiceCalls, questions);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        // The screen is untouched: the stream was never started and nothing was torn down.
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(client.seatHold().value(QStringLiteral("held")).toBool(), true);
+    }
+
+    /// The same close without a confirmed hold still asks the one question and refuses the close,
+    /// which is the behaviour every other exit keeps (CUST-22/ADR-0176).
+    void closingWithoutAConfirmedWaitingHoldStillAsksTheOneQuestion()
+    {
+        SeatHubClient client;
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const int questions = seathub::g_showEndChoiceCalls;
+        bool accepted = true;
+        QVERIFY(evaluateShellClose(client, &accepted));
+        QCOMPARE(accepted, false);
+        QCOMPARE(seathub::g_showEndChoiceCalls, questions + 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    /// H12: a fresh launch has no memory of the Play that kept this seat. The account's own live
+    /// session and that session's `seat_hold` are the whole source, and reading them starts nothing:
+    /// no Play, no pairing, no presence and no ending.
+    void aFreshLaunchReadsTheWaitingHoldAndStartsNothing()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 30);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("ready"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+        QCOMPARE(client.heldWait().value(QStringLiteral("sessionId")).toString(),
+                 QStringLiteral("s-waiting"));
+        QCOMPARE(client.heldWait().value(QStringLiteral("minutes")).toInt(), 30);
+        QCOMPARE(client.heldWait().value(QStringLiteral("startPath")).toString(),
+                 QStringLiteral("boot"));
+        QCOMPARE(client.heldWait().value(QStringLiteral("text")).toString(),
+                 QStringLiteral("30 minutes"));
+        QCOMPARE(client.heldWait().value(QStringLiteral("heldText")).toString(),
+                 QStringLiteral("Your seat is held."));
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        // Nothing was started or ended to get here.
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting/pairing")), 0);
+        QVERIFY(m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-waiting")));
+    }
+
+    /// H12/T-08-22: the account no longer names that session (it converted, ended, or another
+    /// device's attempt took over), and the read that still carries the old seat must not restore a
+    /// waiting view the account has moved past.
+    void aWaitingSeatTheAccountNoLongerNamesIsNotRestored()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("ready"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-old"), seatHold));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-old");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+        QCOMPARE(client.heldWait().value(QStringLiteral("sessionId")).toString(),
+                 QStringLiteral("s-old"));
+
+        // The same answer body, but the account now names another session.
+        account.liveSessionId = QStringLiteral("s-new");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    /// H12: a wait that converted arrives as a return hold. Home shows it, and the pre-READY view is
+    /// gone - the same live session id in the frame never re-opens the waiting view over it.
+    void aConvertedWaitLeavesTheSeatToHome()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 30);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("ready"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+
+        account.returnHold.holdId = QStringLiteral("h-converted");
+        account.returnHold.kind = QStringLiteral("charged");
+        account.returnHold.expiresAt = QStringLiteral("2026-12-10T19:00:00Z");
+        emit client.sse()->accountState(account);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.hasReturnHold(), true, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    /// H12/B3: the recovered wait is releasable, and only on the customer's own press. One owned
+    /// session End carrying `hold: true` with no length and no H11 disclosure; never a strict
+    /// Cancel. The server settles a boot hold's whole minutes or gives up the free queue place.
+    void theRecoveredWaitingHoldIsReleasedByOneHoldEnd()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 60);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+
+        m_fake->answerEnd(200);
+        client.releaseHeldWait();
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-waiting/end")), 15000);
+
+        const QJsonObject body =
+            QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-waiting/end")))
+                .object();
+        QCOMPARE(body.value(QStringLiteral("hold")).toBool(), true);
+        QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
+        QVERIFY(!body.contains(QStringLiteral("length")));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1);
+
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+    }
+
+    /// A release the server never confirmed keeps the seat on screen with its own sentence and
+    /// reference; the same press may be made again.
+    void anUnconfirmedWaitingReleaseKeepsTheSeat()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+
+        m_fake->answerEnd(0);
+        client.releaseHeldWait();
+        QTRY_COMPARE_WITH_TIMEOUT(client.heldWait().value(QStringLiteral("busy")).toBool(), false,
+                                  15000);
+        QCOMPARE(client.heldWait().value(QStringLiteral("active")).toBool(), true);
+        QVERIFY(!client.heldWait().value(QStringLiteral("error")).toString().isEmpty());
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
     }
 
     /// A Play refused for a cooldown shows the server's sentence and, beneath it, the approved
