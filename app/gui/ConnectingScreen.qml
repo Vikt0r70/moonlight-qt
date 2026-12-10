@@ -67,6 +67,18 @@ Item {
     readonly property string seatHoldReference: root.seatHold.reference
                                                 ? String(root.seatHold.reference) : ""
 
+    // H12 / ADR-0203 AM-4: a waiting seat this device only recovered from the server, with no
+    // attempt of its own. Nothing here is posted to reach it; it is shown where an attached
+    // attempt's own held seat would be, and the only action is the customer's own `End hold`.
+    readonly property bool passiveWait: root.client && root.client.heldWait
+                                        && root.client.heldWait.active === true
+    readonly property var waitingSeat: root.passiveWait ? root.client.heldWait : root.seatHold
+    readonly property bool waitingSeatBusy: root.waitingSeat.busy === true
+    readonly property string waitingSeatError: root.waitingSeat.error
+                                               ? String(root.waitingSeat.error) : ""
+    readonly property string waitingSeatReference: root.waitingSeat.reference
+                                                   ? String(root.waitingSeat.reference) : ""
+
     Column {
         id: column
         // D3 (0.1.47): the column is placed from its top against the height it has when no place
@@ -155,17 +167,19 @@ Item {
         // 3.59.0/ADR-0203 AD-8 (copy.md § Play flow): once the seat is kept the screen says so and
         // names the length in the deck's own words - English above Arabic, one non-mirrored layout
         // (ADR-0043). The length buttons are gone from the popup's place; Cancel stays.
+        // H12 / ADR-0203 AM-4: a seat recovered from the server on a fresh launch (this device has no
+        // attempt of its own) draws the same two lines from `heldWait`, with its own End hold below.
         Column {
             id: seatHeld
             objectName: "seatHeld"
             width: parent.width
             spacing: Metrics.s2
-            visible: root.heldSeat && !root.failed
+            visible: (root.heldSeat || root.passiveWait) && !root.failed
 
             Text {
                 objectName: "seatHeldLine"
                 width: parent.width
-                text: root.seatHold.heldText ? String(root.seatHold.heldText) : ""
+                text: root.waitingSeat.heldText ? String(root.waitingSeat.heldText) : ""
                 wrapMode: Text.Wrap
                 color: Tokens.foregroundDefault
                 font.family: Tokens.fontSansDefault
@@ -176,7 +190,7 @@ Item {
             Text {
                 objectName: "seatHeldLength"
                 width: parent.width
-                text: root.seatHold.text ? String(root.seatHold.text) : ""
+                text: root.waitingSeat.text ? String(root.waitingSeat.text) : ""
                 wrapMode: Text.Wrap
                 color: Tokens.foregroundDefault
                 font.family: Tokens.fontSansDefault
@@ -188,7 +202,7 @@ Item {
                 objectName: "seatHeldArabic"
                 width: parent.width
                 visible: text.length > 0
-                text: root.seatHold.heldTextArabic ? String(root.seatHold.heldTextArabic) : ""
+                text: root.waitingSeat.heldTextArabic ? String(root.waitingSeat.heldTextArabic) : ""
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignLeft
@@ -203,7 +217,7 @@ Item {
                 objectName: "seatHeldLengthArabic"
                 width: parent.width
                 visible: text.length > 0
-                text: root.seatHold.textArabic ? String(root.seatHold.textArabic) : ""
+                text: root.waitingSeat.textArabic ? String(root.waitingSeat.textArabic) : ""
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignLeft
@@ -346,12 +360,14 @@ Item {
 
         // 3.59.0/ADR-0203 AD-8: a seat can be kept only on a start that is not a fast one. Its popup
         // offers the four lengths; while one press is out both controls wait (screens.md § 24).
+        // H12: a seat this device only recovered was already kept elsewhere, so it offers no second
+        // Hold and no Cancel - neither control has an attempt of its own to act on.
         SeatHubButton {
             id: holdSeatButton
             objectName: "holdSeatButton"
             width: parent.width
             variant: "ghost"
-            visible: !root.failed && !root.resumeFromHold && !root.heldSeat
+            visible: !root.failed && !root.resumeFromHold && !root.passiveWait && !root.heldSeat
                      && (root.startPath === "boot" || root.startPath === "queue")
             enabled: !root.seatHoldBusy
             busy: root.seatHoldBusy
@@ -365,7 +381,8 @@ Item {
             objectName: "cancelButton"
             width: parent.width
             variant: "ghost"
-            visible: !root.failed && !root.resumeFromHold && root.startPath !== "fast"
+            visible: !root.failed && !root.resumeFromHold && !root.passiveWait
+                     && root.startPath !== "fast"
             enabled: !root.seatHoldBusy
             text: qsTr("Cancel")
 
@@ -377,6 +394,66 @@ Item {
                     bootCancelWarning.open();
                 } else {
                     root.client.cancelConnecting(Window.window);
+                }
+            }
+        }
+
+        // H12 / ADR-0203 AM-4 / B3: the one action a recovered waiting seat carries. A boot seat
+        // bills from the press and a queue place is free, so leaving the wait un-releasable would
+        // let a hold accrue with no customer stop. The confirmation keeps the copy deck's pre-READY
+        // body for the start path (copy.md:721-727); closing the app still sends nothing.
+        SeatHubButton {
+            id: releaseHeldWaitButton
+            objectName: "releaseHeldWaitButton"
+            width: parent.width
+            variant: "ghost"
+            visible: !root.failed && root.passiveWait
+            enabled: !root.waitingSeatBusy
+            busy: root.waitingSeatBusy
+            text: qsTr("End hold")
+
+            onClicked: endHeldWaitPopup.open()
+        }
+
+        // A release the server has not confirmed keeps the seat on screen with its own sentence and
+        // reference, so an unanswered press never looks like a released seat.
+        Column {
+            id: heldWaitError
+            objectName: "heldWaitError"
+            width: parent.width
+            spacing: Metrics.s2
+            visible: !root.failed && root.passiveWait && root.waitingSeatError.length > 0
+
+            Text {
+                objectName: "heldWaitErrorLine"
+                width: parent.width
+                text: root.waitingSeatError
+                wrapMode: Text.WordWrap
+                color: Tokens.destructiveDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontSm
+                lineHeight: 1.4
+            }
+
+            Row {
+                objectName: "heldWaitErrorReferenceRow"
+                spacing: Metrics.s2
+                visible: root.waitingSeatReference.length > 0
+
+                Text {
+                    text: qsTr("Reference")
+                    color: Tokens.foregroundMutedDefault
+                    font.family: Tokens.fontSansDefault
+                    font.pixelSize: Metrics.fontSm
+                }
+
+                Text {
+                    objectName: "heldWaitErrorReference"
+                    text: root.waitingSeatReference
+                    wrapMode: Text.NoWrap
+                    color: Tokens.foregroundDefault
+                    font.family: Tokens.fontMonoDefault
+                    font.pixelSize: Metrics.fontSm
                 }
             }
         }
@@ -520,6 +597,95 @@ Item {
                 text: qsTr("Keep waiting")
 
                 onClicked: bootCancelWarning.close()
+            }
+        }
+    }
+
+    // H12 / ADR-0203 AM-4: the pre-READY `End this hold?` popup for a seat this device recovered.
+    // The title and the two actions are the Home popup's (copy.md:721-727); the body is the deck's
+    // per start path, so a free queue place and a boot hold each say what ending it costs.
+    Popup {
+        id: endHeldWaitPopup
+        objectName: "endHeldWaitPopup"
+        parent: Overlay.overlay
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        width: Math.min(parent ? parent.width - Metrics.s16 : 420, 420)
+        height: endHeldWaitContent.implicitHeight + Metrics.s8
+        x: parent ? (parent.width - width) / 2 : 0
+        y: parent ? (parent.height - height) / 2 : 0
+
+        background: Rectangle {
+            color: Tokens.surface2Default
+            radius: Metrics.radiusMd
+            border.width: 1
+            border.color: Tokens.borderDefault
+        }
+
+        contentItem: Column {
+            id: endHeldWaitContent
+            spacing: Metrics.s4
+
+            Text {
+                objectName: "endHeldWaitTitle"
+                width: parent.width
+                text: qsTr("End this hold?")
+                wrapMode: Text.WordWrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontH3
+                lineHeight: 1.3
+            }
+
+            Text {
+                objectName: "endHeldWaitBody"
+                width: parent.width
+                text: root.waitingSeat.startPath === "queue"
+                      ? qsTr("Ending it gives up your place in line. You were not charged.")
+                      : qsTr("Ending it stops the hold now. You pay only for the whole minutes held since you asked, as far as your balance covers them.")
+                wrapMode: Text.WordWrap
+                color: Tokens.foregroundMutedDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "endHeldWaitBodyArabic"
+                width: parent.width
+                text: root.waitingSeat.startPath === "queue"
+                      ? qsTr("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار. لم يتم خصم أي مبلغ منك.")
+                      : qsTr("إنهاء الحجز يوقفه الآن. ولا تُحسب عليك إلا الدقائق الكاملة التي مضت منذ طلبك في حدود ما يغطيه رصيدك.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundMutedDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            SeatHubButton {
+                objectName: "endHeldWaitConfirmButton"
+                width: parent.width
+                variant: "destructive"
+                text: qsTr("End hold")
+
+                onClicked: {
+                    endHeldWaitPopup.close();
+                    root.client.releaseHeldWait();
+                }
+            }
+
+            SeatHubButton {
+                objectName: "endHeldWaitKeepButton"
+                width: parent.width
+                variant: "ghost"
+                text: qsTr("Keep it")
+
+                onClicked: endHeldWaitPopup.close()
             }
         }
     }
