@@ -69,6 +69,12 @@ QJsonObject reportToJson(const EndReport& report)
                       report.holdMinutes > 0 ? QJsonValue(report.holdMinutes)
                                              : QJsonValue(QStringLiteral("no_limit")));
     }
+    // 08-09 (H11, ADR-0203 AM-3): the disclosure, stored only on a true Hold that carried it, so a
+    // replay after a restart sends the same chargeable intent. An entry written before this key has
+    // none, and a generic answer never gains it.
+    if (report.hasHold && report.hold && report.holdMinimumDisclosed) {
+        object.insert(QStringLiteral("hold_minimum_disclosed"), true);
+    }
     return object;
 }
 
@@ -99,6 +105,12 @@ EndReport reportFromJson(const QJsonObject& object)
     } else if (holdMinutes.isString() && holdMinutes.toString() == QLatin1String("no_limit")) {
         report.holdMinutes = 0;
     }
+    // 08-09 (H11): only a JSON boolean `true` on a true Hold promotes a legacy entry into a disclosed
+    // one. A string, a number, a missing key or any entry that is not a Hold reads back as not
+    // disclosed, so an upgrade can never turn an old intent into a chargeable one.
+    const QJsonValue disclosed = object.value(QStringLiteral("hold_minimum_disclosed"));
+    report.holdMinimumDisclosed =
+        report.hold && disclosed.isBool() && disclosed.toBool(false);
     return report;
 }
 
@@ -180,6 +192,13 @@ QString EndOutbox::defaultDirectory()
 QString EndOutbox::pathFor(const QString& sessionId) const
 {
     return QDir(m_directory).filePath(sanitiseForFile(sessionId) + QStringLiteral(".json"));
+}
+
+QString EndOutbox::protectedPathFor(const QString& sessionId) const
+{
+    // Contract 3.60.2: a new guarded record is its own file, so an old client's root `*.json`
+    // scan enumerates zero of them. New clients read both forms and prefer the guarded one.
+    return QDir(m_directory).filePath(sanitiseForFile(sessionId) + QStringLiteral(".protected"));
 }
 
 QString EndOutbox::cancelDirectory(const QString& accountId) const
@@ -283,13 +302,14 @@ QList<EndOutbox::CancelEntry> EndOutbox::cancelEntriesForAccount(const QString& 
 }
 
 bool EndOutbox::put(const QString& sessionId, const QString& accountId, bool failed,
-                    const EndReport& report)
+                    const EndReport& report, EndDelivery delivery, Entry* written)
 {
     if (sessionId.isEmpty()) {
         return false;
     }
 
-    bool written = false;
+    bool ok = false;
+    Entry captured;
     {
         QMutexLocker locker(&m_mutex);
         QDir().mkpath(m_directory);
@@ -299,18 +319,114 @@ bool EndOutbox::put(const QString& sessionId, const QString& accountId, bool fai
         object.insert(QStringLiteral("session_id"), sessionId);
         object.insert(QStringLiteral("failed"), failed);
         object.insert(QStringLiteral("report"), reportToJson(report));
+        // Contract 3.60.2: the delivery mode is immutable and travels with the intent. Only the
+        // guarded forms add keys; a Legacy record keeps the exact old shape an older client reads.
+        if (delivery != EndDelivery::Legacy) {
+            object.insert(QStringLiteral("delivery"),
+                          delivery == EndDelivery::Active ? QStringLiteral("active")
+                                                          : QStringLiteral("protected"));
+        }
+        if (delivery == EndDelivery::Active) {
+            object.insert(QStringLiteral("active_end_confirmed"), true);
+        }
 
         // QSaveFile: a crash mid-write leaves the previous copy (or nothing) rather than a
         // truncated record, so a restart never reads a half-written End.
-        QSaveFile file(pathFor(sessionId));
+        const QByteArray bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
+        const QString path =
+            delivery == EndDelivery::Legacy ? pathFor(sessionId) : protectedPathFor(sessionId);
+        QSaveFile file(path);
         if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
-            written = file.commit();
+            file.write(bytes);
+            ok = file.commit();
+        }
+        if (ok && written) {
+            // Capture the exact record just written (its bytes and path), plus the root `.json`
+            // sibling the reader would merge with it, so an acceptance retires exactly this intent
+            // and never rescans by mode.
+            captured.sessionId = sessionId;
+            captured.failed = failed;
+            captured.report = report;
+            captured.delivery = delivery;
+            captured.path = path;
+            captured.fingerprint = bytes;
+            if (delivery != EndDelivery::Legacy) {
+                QFile sibling(pathFor(sessionId));
+                if (sibling.open(QIODevice::ReadOnly)) {
+                    captured.supersededPaths.append(pathFor(sessionId));
+                    captured.supersededFingerprints.append(sibling.readAll());
+                    sibling.close();
+                }
+            }
         }
     }
-    noteEvent(written ? QStringLiteral("put") : QStringLiteral("dropped"), sessionId,
+    noteEvent(ok ? QStringLiteral("put") : QStringLiteral("dropped"), sessionId,
               QStringLiteral("none"), 1);
-    return written;
+    if (ok && written) {
+        *written = captured;
+    }
+    return ok;
+}
+
+void EndOutbox::removeEntry(const Entry& entry)
+{
+    (void)removeIfMatches(entry);
+}
+
+bool EndOutbox::removeIfMatches(const Entry& entry)
+{
+    if (entry.sessionId.isEmpty() && entry.path.isEmpty()) {
+        return false;
+    }
+    QMutexLocker locker(&m_mutex);
+    // A stale answer must not touch either file if its winner was replaced or cannot be read.
+    bool winnerPresent = false;
+    if (!entry.path.isEmpty()) {
+        QFile file(entry.path);
+        if (file.open(QIODevice::ReadOnly)) {
+            winnerPresent = true;
+            if (file.readAll() != entry.fingerprint || file.error() != QFileDevice::NoError) {
+                return false;
+            }
+        } else if (QFile::exists(entry.path)) {
+            return false;
+        }
+    }
+
+    // WR-01: retire matched superseded siblings BEFORE the winner. A crash between the two removals
+    // must never leave only the obsolete sibling on disk. A present sibling whose removal fails (or
+    // cannot be verified) is reported by returning false, and the winner is retained.
+    bool siblingFailure = false;
+    for (int i = 0; i < entry.supersededPaths.size(); ++i) {
+        const QString path = entry.supersededPaths.at(i);
+        if (path.isEmpty() || path == entry.path || i >= entry.supersededFingerprints.size()) {
+            continue;
+        }
+        QFile sibling(path);
+        if (!sibling.open(QIODevice::ReadOnly)) {
+            // Absent is already retired; a present but unreadable sibling is a failed cleanup.
+            if (QFile::exists(path)) {
+                siblingFailure = true;
+            }
+            continue;
+        }
+        const QByteArray current = sibling.readAll();
+        sibling.close();
+        if (current != entry.supersededFingerprints.at(i)) {
+            // Replaced: never delete a newer sibling.
+            continue;
+        }
+        if (!QFile::remove(path) && QFile::exists(path)) {
+            siblingFailure = true;
+        }
+    }
+    if (siblingFailure) {
+        return false;
+    }
+    if (winnerPresent && !QFile::remove(entry.path) && QFile::exists(entry.path)) {
+        return false;
+    }
+    return true;
 }
 
 void EndOutbox::remove(const QString& sessionId)
@@ -320,6 +436,7 @@ void EndOutbox::remove(const QString& sessionId)
     }
     QMutexLocker locker(&m_mutex);
     QFile::remove(pathFor(sessionId));
+    QFile::remove(protectedPathFor(sessionId));
 }
 
 bool EndOutbox::hasQueued(const QString& sessionId) const
@@ -328,7 +445,7 @@ bool EndOutbox::hasQueued(const QString& sessionId) const
         return false;
     }
     QMutexLocker locker(&m_mutex);
-    return QFile::exists(pathFor(sessionId));
+    return QFile::exists(pathFor(sessionId)) || QFile::exists(protectedPathFor(sessionId));
 }
 
 bool EndOutbox::hasQueuedForAccount(const QString& accountId) const
@@ -346,15 +463,20 @@ QList<EndOutbox::Entry> EndOutbox::entriesForAccount(const QString& accountId) c
     int unreadable = 0;
     QMutexLocker locker(&m_mutex);
     QDir dir(m_directory);
+    // Both forms. The old client lists only `*.json`; this client reads the guarded sibling too
+    // and resolves the pair to one intent before it is sent (contract 3.60.2).
     const QStringList names =
-        dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+        dir.entryList({QStringLiteral("*.json"), QStringLiteral("*.protected")}, QDir::Files,
+                      QDir::Name);
     for (const QString& name : names) {
-        QFile file(dir.filePath(name));
+        const QString path = dir.filePath(name);
+        QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) {
             ++unreadable;
             continue;
         }
-        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+        const QByteArray raw = file.readAll();
+        const QJsonDocument doc = QJsonDocument::fromJson(raw);
         if (!doc.isObject()) {
             ++unreadable;
             continue;
@@ -371,9 +493,70 @@ QList<EndOutbox::Entry> EndOutbox::entriesForAccount(const QString& accountId) c
         }
         Entry entry;
         entry.sessionId = sessionId;
+        entry.path = path;
+        entry.fingerprint = raw;
         entry.failed = object.value(QStringLiteral("failed")).toBool(false);
         entry.report = reportFromJson(object.value(QStringLiteral("report")).toObject());
-        entries.append(entry);
+        const bool guarded = path.endsWith(QLatin1String(".protected"));
+        const bool active = guarded && entry.report.hasHold
+                            && object.value(QStringLiteral("delivery")).toString() == QLatin1String("active")
+                            && object.value(QStringLiteral("active_end_confirmed")).toBool(false);
+        if (active) {
+            entry.delivery = EndDelivery::Active;
+            entry.report.activeTerms = true;
+        } else if (guarded) {
+            // Missing or malformed mode is never Active; it stays a guarded, non-chargeable End.
+            entry.delivery = EndDelivery::Protected;
+        } else {
+            // ADR-0203 / Slice 3: an unmarked historical root `.json` is classified by its Hold
+            // answer, never by `failed`. A no-choice End (failure report or not) stays Legacy; an
+            // explicit Stop or Hold (`hasHold`, including a real `hold:false`) stays guarded.
+            entry.delivery = entry.report.hasHold ? EndDelivery::Protected : EndDelivery::Legacy;
+        }
+
+        int existingIndex = -1;
+        for (int i = 0; i < entries.size(); ++i) {
+            if (entries.at(i).sessionId == sessionId) {
+                existingIndex = i;
+                break;
+            }
+        }
+        if (existingIndex < 0) {
+            entries.append(entry);
+            continue;
+        }
+
+        Entry& existing = entries[existingIndex];
+        const bool incomingGuarded = path.endsWith(QLatin1String(".protected"));
+        if (entry.delivery == EndDelivery::Active && existing.delivery != EndDelivery::Active) {
+            Entry replacement = entry;
+            replacement.supersededPaths = existing.supersededPaths;
+            replacement.supersededFingerprints = existing.supersededFingerprints;
+            if (!existing.path.isEmpty() && existing.path != replacement.path) {
+                replacement.supersededPaths.append(existing.path);
+                replacement.supersededFingerprints.append(existing.fingerprint);
+            }
+            existing = replacement;
+        } else if (existing.delivery == EndDelivery::Active) {
+            if (existing.path != path && !existing.supersededPaths.contains(path)) {
+                existing.supersededPaths.append(path);
+                existing.supersededFingerprints.append(entry.fingerprint);
+            }
+        } else if (incomingGuarded) {
+            // A guarded record wins over the ambiguous old `.json`; the old file is retired with
+            // it on acceptance, but is not a second intent this drain may send.
+            Entry replacement = entry;
+            replacement.supersededPaths = existing.supersededPaths;
+            replacement.supersededFingerprints = existing.supersededFingerprints;
+            if (!existing.path.isEmpty() && existing.path != replacement.path) {
+                replacement.supersededPaths.append(existing.path);
+                replacement.supersededFingerprints.append(existing.fingerprint);
+            }
+            existing = replacement;
+        } else if (existing.path != path && !existing.supersededPaths.contains(path)) {
+            existing.supersededPaths.append(path);
+            existing.supersededFingerprints.append(entry.fingerprint);
+        }
     }
     locker.unlock();
     // An unreadable file stays on disk (it is not this drain's to delete); it is counted and logged

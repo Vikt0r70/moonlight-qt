@@ -43,6 +43,10 @@
 #include <string>
 #include <utility>
 
+// H13: `EndChoiceAnswer` is the dialog's own answer contract; the declaration lives with the engine
+// seam it feeds, and this header carries no dependency in the other direction.
+#include "engine_session.h"
+
 #include <SDL.h>
 
 #ifdef _WIN32
@@ -91,21 +95,46 @@ struct EndChoiceLabels
     std::wstring endEn;     // "End session" - the confirmation action, both scripts
     std::wstring keepEn;    // "Keep playing", both scripts
 
-    static EndChoiceLabels approved();
+    /// 08-09 (H11, ADR-0203 AM-5): which cost line these labels carry. True means the question is
+    /// asked over a run that has really started streaming, so `costEn`/`costAr` are the frozen
+    /// active-stream line; false means the pre-stream free line. The flag travels beside the two
+    /// scripts it was chosen with, so the dialog records the deck it drew instead of matching text.
+    bool activeStream = false;
+
+    /// The one label set. `activeStream` selects only the two cost lines; every other approved
+    /// string is the same in both contexts.
+    static EndChoiceLabels approved(bool activeStream);
 };
 
 class EndChoiceDialog
 {
 public:
     using Result = std::function<void(EndChoice)>;
-    using AnswerSink = std::function<void(bool hold)>;
+    using AnswerSink = std::function<void(const EndChoiceAnswer& answer)>;
     using StopFn = std::function<bool()>;
+    /// Read at request time, never copied: the adapter's own "this run's stream started" member.
+    using StreamConfirmedFn = std::function<bool()>;
 
     /// The length the customer chose for a Hold answer, read after the sink ran: 10, 30 or 60 whole
     /// minutes, 0 for `No limit`, and -1 when the answer was not a hold or no length was read. The
     /// sink keeps its one-boolean shape, so every existing recipient keeps working unchanged; the
     /// facade reads this beside the boolean and puts it in the End body as `hold_minutes`.
     static int chosenHoldMinutes();
+
+    /// 08-09 (H11): true only when the answer that just arrived was a Hold given on the question
+    /// that drew the active-stream cost line. Read beside `chosenHoldMinutes()`, inside the same
+    /// result callback: it is the fact the facade turns into `hold_minimum_disclosed`, so a generic
+    /// answer, a dismissal or an involuntary end can never claim the customer was told the cost.
+    static bool chosenHoldDisclosed();
+
+    /// H13: the deck the last answer was taken on, for any answer (Hold or Stop). Used only to build
+    /// the immutable `EndChoiceAnswer` in the adapter's direct Qt-owner path.
+    static bool chosenAnswerActiveStream();
+
+    /// 08-09: forget the previous answer's length and context, so the next attempt cannot inherit
+    /// them. Called when a new attempt begins; a generic answer that never came from this dialog
+    /// then reads -1/false instead of the last dialog's values.
+    static void forgetLastAnswer();
 
     /// Show the one question. `owner` is the Qt window before a stream, or the SDL stream window
     /// during one; `sdlWindow` is null on the Qt path (no stream capture exists yet). Returns false
@@ -132,12 +161,26 @@ public:
     /// Ask over the running stream, on the stream's own thread - the in-stream Q (D-03) and the
     /// stream window's X both land here. `Opened` tells the window procedure the X was consumed;
     /// `NoStream` and `Failed` fall through to SDL's own handling. Never opens a second question.
+    ///
+    /// CR-01 (08-09 repair): the no-argument form is the native entry and resolves the CURRENT run's
+    /// confirmed stream-start fact through the provider `beginRun` was given, so the X can never draw
+    /// the free pre-stream line during an active stream. The context is not defaulted: a caller that
+    /// holds the fact itself states it with the `bool` overload.
     static EndRequest requestOverStream();
+    static EndRequest requestOverStream(bool activeStream);
 
-    /// One engine run: binds the answer recipient the whole run shares and clears the previous
-    /// run's state. `endRun` closes a question the stream outlived without an answer, then detaches.
-    static void beginRun(AnswerSink sink);
+    /// One engine run: binds the answer recipient the whole run shares, binds the fact that says
+    /// whether this run's stream has started (`Session::connectionStarted`), and clears the previous
+    /// run's state. Both are required: a missing provider would silently be read as "no stream".
+    /// `endRun` closes a question the stream outlived without an answer, then detaches.
+    static void beginRun(AnswerSink sink, StreamConfirmedFn streamConfirmed);
     static void endRun();
+
+    /// CR-02 (08-09 repair): this run's stream is now confirmed. If the one question is open and
+    /// still draws the free pre-stream deck, upgrade it in place to the active-stream deck and
+    /// re-lay-out the frame. Monotone: it never writes the free deck, never opens, dismisses or
+    /// answers anything, and never downgrades a question the server already had drawn as active.
+    static void noteStreamConfirmed();
 
     /// Ask the engine adapter to stop the stream after the choice has been saved and dispatched.
     /// The dialog never pushes `SDL_QUIT` itself. A refused push is retried on every subsequent SDL
@@ -233,6 +276,21 @@ struct State
     LOGFONTW baseFont = {};
     UINT dpi = 96;
     int contentHeight = 0;
+    /// H13 (Slice 2, "reject stale activation when the question changes"). A key posted before the
+    /// terms changed is refused; a mouse press already held is discarded with its release. Nothing
+    /// here is a clock protocol: `termsChangedAt` only compares against the posted message's own time.
+    DWORD termsChangedAt = 0;
+    bool enterArmed = true;
+    /// CR-01 (r3 B1): each cost control's own first paint after the active deck was applied. AM-7
+    /// requires the cost lines to be drawn before any gesture is accepted; a relabelled control has
+    /// not drawn until it handles its own `WM_PAINT`.
+    bool costEnDrawn = false;
+    bool costArDrawn = false;
+    /// CR-01 (H13): the Space keydown this question saw. A keyup only answers when its own keydown
+    /// armed it; the switch clears it so a key held across the change answers nothing.
+    bool spaceDownArmed = false;
+    HWND pressWindow = nullptr;
+    bool discardPress = false;
     EndChoiceLabels labels;
     EndChoiceDialog::Result result;
     EndChoice answered = EndChoice::None;
@@ -257,8 +315,17 @@ inline SDL_Window* g_streamWindow = nullptr;
 inline DWORD g_streamThread = 0;
 inline bool g_streamSubclassed = false;
 inline EndChoiceDialog::AnswerSink g_runAnswer;
+/// CR-01 (08-09 repair): the current run's confirmed stream-start fact, as `beginRun` was handed it.
+/// Empty when no run is bound; `requestOverStream()` then treats the question as pre-stream.
+inline EndChoiceDialog::StreamConfirmedFn g_runStreamConfirmed;
 /// The length of the last answered question (10/30/60, 0 = no limit, -1 = no hold length read).
 inline int g_lastHoldMinutes = -1;
+/// 08-09 (H11): the last answer was a Hold given on the question that drew the active-stream cost
+/// line. -1/false is every other answer: a Stop, a dismissal, a generic engine answer.
+inline bool g_lastHoldDisclosed = false;
+/// H13: the deck the last answer was taken on, for every answer (a Stop too), so the immutable
+/// `EndChoiceAnswer` can carry the drawn terms rather than re-reading the labels later.
+inline bool g_lastAnswerActive = false;
 inline EndChoiceDialog::StopFn g_stop;
 inline bool g_stopPending = false;
 inline bool g_stopLogged = false;
@@ -433,6 +500,10 @@ inline void finish(EndChoice choice)
     // Read the length here, on the answer, so the sink that runs from `WM_DESTROY` and the facade
     // behind it see the choice the customer actually made.
     g_lastHoldMinutes = choice == EndChoice::Hold ? readHoldMinutes(st->hwnd) : -1;
+    // 08-09 (H11): the same read carries which cost line this question drew, so only a Hold given
+    // on the disclosed deck is recorded as disclosed. Nothing is stored beyond this answer.
+    g_lastHoldDisclosed = choice == EndChoice::Hold && st->labels.activeStream;
+    g_lastAnswerActive = st->labels.activeStream;
     reEnableOwner(st);
     DestroyWindow(st->hwnd);
 }
@@ -483,6 +554,33 @@ inline void cycleFocus(HWND from, bool backward)
     SetFocus(order[next]);
 }
 
+/// CR-01 (r3 B1): the active deck's cost lines are drawn only when each cost control handles its
+/// own first `WM_PAINT` after the labels changed (`upgradeOpenQuestionToActiveStream`), or, for a
+/// question opened on the active deck, its first paint after creation. AM-7: no gesture is accepted
+/// before that. The free deck has nothing to wait for.
+inline bool costLinesDrawn(const State* st)
+{
+    return st && (!st->labels.activeStream || (st->costEnDrawn && st->costArDrawn));
+}
+
+inline LRESULT CALLBACK costProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                 UINT_PTR, DWORD_PTR)
+{
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, costProc, 1);
+        return DefSubclassProc(window, message, wParam, lParam);
+    }
+    const LRESULT result = DefSubclassProc(window, message, wParam, lParam);
+    if (message == WM_PAINT && g_state && g_state->labels.activeStream) {
+        if (window == g_state->costEn) {
+            g_state->costEnDrawn = true;
+        } else if (window == g_state->costAr) {
+            g_state->costArDrawn = true;
+        }
+    }
+    return result;
+}
+
 inline LRESULT CALLBACK buttonProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
                                    UINT_PTR, DWORD_PTR)
 {
@@ -492,9 +590,48 @@ inline LRESULT CALLBACK buttonProc(HWND window, UINT message, WPARAM wParam, LPA
             cycleFocus(window, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
             return 0;
         }
+        if (wParam == VK_SPACE) {
+            // CR-01 (H13): Space is the button's own activation key, so it gets the same fence as
+            // Enter. A repeat or a key queued before the switch is refused; only a fresh keydown
+            // after it arms the release. The paint gate holds the arm until the active cost lines
+            // are drawn. The free deck is never gated.
+            if (g_state && !g_state->enterArmed) {
+                if (!costLinesDrawn(g_state)) {
+                    return 0;
+                }
+                const bool autoRepeat = (lParam & (1u << 30)) != 0;
+                if (autoRepeat || GetMessageTime() <= g_state->termsChangedAt) {
+                    return 0;
+                }
+                g_state->enterArmed = true;
+            }
+            if (g_state) {
+                g_state->spaceDownArmed = true;
+            }
+            break;
+        }
         if (wParam == VK_RETURN) {
             // On a radio this selects only; on an action button it commits/dismisses. This is why
             // focus starts on the ticked option and confirmation is a separate press.
+            //
+            // H13 / Slice 2: a key that was posted before the terms changed must not answer. The
+            // posted message carries the time it was queued; anything older than the switch is
+            // refused, and only a later press arms the button again.
+            if (g_state && !g_state->enterArmed) {
+                // A key physically held when the terms changed keeps producing auto-repeats whose
+                // previous-key-down bit (bit 30) is set. Such a repeat has a new queue time but is
+                // not a fresh press: refuse it. Only a genuine release-then-press (bit 30 clear),
+                // delivered after the switch, arms confirmation. AM-7 also holds it until the
+                // active cost lines have drawn.
+                if (!costLinesDrawn(g_state)) {
+                    return 0;
+                }
+                const bool autoRepeat = (lParam & (1u << 30)) != 0;
+                if (autoRepeat || GetMessageTime() <= g_state->termsChangedAt) {
+                    return 0;
+                }
+                g_state->enterArmed = true;
+            }
             SendMessageW(window, BM_CLICK, 0, 0);
             return 0;
         }
@@ -502,6 +639,53 @@ inline LRESULT CALLBACK buttonProc(HWND window, UINT message, WPARAM wParam, LPA
             if (g_state) {
                 PostMessageW(g_state->hwnd, WM_CLOSE, 0, 0);
             }
+            return 0;
+        }
+        break;
+    case WM_KEYUP:
+        if (wParam == VK_SPACE && g_state) {
+            // CR-01 (H13): a Space keyup answers only the keydown this question armed after the
+            // terms changed. A key held across the switch (or a repeat refused on keydown) releases
+            // into nothing.
+            const bool armed = g_state->enterArmed && g_state->spaceDownArmed;
+            g_state->spaceDownArmed = false;
+            if (!armed) {
+                return 0;
+            }
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        if (g_state) {
+            if (g_state->discardPress) {
+                // The terms changed while this press was already held: swallow it and its release.
+                return 0;
+            }
+            g_state->pressWindow = window;
+            g_state->enterArmed = true; // a real press after the switch re-arms confirmation
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (g_state) {
+            if (g_state->discardPress) {
+                g_state->discardPress = false;
+                g_state->pressWindow = nullptr;
+                // The button took the capture on the discarded press. Its release never reaches the
+                // button's own proc, so release the capture here; otherwise the next real click is
+                // still routed to this window and can never reach the control the customer aims at.
+                if (::GetCapture() == window) {
+                    ::ReleaseCapture();
+                }
+                return 0;
+            }
+            g_state->pressWindow = nullptr;
+        }
+        break;
+    case BM_CLICK:
+        // H13/CR-01 (Slice 1): a BM_CLICK queued under the free terms is delivered after the switch
+        // with its original queue time. Swallow it so it cannot synthesize a BN_CLICKED the parent
+        // would trust. A genuine press is either synchronous within this switch (carrying the current
+        // message's time) or queued after the switch.
+        if (g_state && GetMessageTime() <= g_state->termsChangedAt) {
             return 0;
         }
         break;
@@ -695,6 +879,60 @@ inline int layoutChildren(State* st)
     return y;
 }
 
+/// CR-02 (08-09 repair): an open question that still draws the free pre-stream deck switches to the
+/// active-stream deck once the run's stream is confirmed. The active sentence is longer, so the two
+/// cost controls are re-labelled AND the layout is measured again and the frame resized to it -
+/// otherwise the new line is clipped by a frame sized from the old one. Monotone by construction: it
+/// returns immediately when the question already shows the active deck, so a server-confirmed ACTIVE
+/// question can never be rewritten to the free one. It never opens, dismisses or answers anything.
+inline void upgradeOpenQuestionToActiveStream()
+{
+    State* st = g_state;
+    if (!st || st->closed || !st->hwnd || !IsWindow(st->hwnd) || st->labels.activeStream) {
+        return;
+    }
+    st->labels = EndChoiceLabels::approved(true);
+    // CR-01 (r3 B1): the relabelled controls have not drawn the active cost lines yet. Clear the
+    // acknowledgement before the text changes; each control sets its own flag in its `WM_PAINT`.
+    st->costEnDrawn = false;
+    st->costArDrawn = false;
+    if (st->costEn) {
+        SetWindowTextW(st->costEn, st->labels.costEn.c_str());
+    }
+    if (st->costAr) {
+        SetWindowTextW(st->costAr, st->labels.costAr.c_str());
+    }
+    st->contentHeight = layoutChildren(st);
+    // H13 / Slice 2: the terms just changed under any input already in flight. A key queued before
+    // now is refused by its own message time; a press already held is discarded with its release.
+    st->termsChangedAt = GetTickCount();
+    st->enterArmed = false;
+    st->spaceDownArmed = false;
+    if (st->end) {
+        // A button keyed down before the switch keeps its native pressed highlight until its keyup.
+        // The keyup is swallowed, so clear the highlight with the switch.
+        SendMessageW(st->end, BM_SETSTATE, FALSE, 0);
+    }
+    if (st->pressWindow) {
+        st->discardPress = true;
+    }
+    else {
+        // A press that is queued but not yet delivered is just as stale. Look for one without
+        // removing it: the message is still handled, and the button swallows it there.
+        MSG pending = {};
+        if (PeekMessageW(&pending, nullptr, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_NOREMOVE) &&
+            pending.hwnd && IsChild(st->hwnd, pending.hwnd)) {
+            st->discardPress = true;
+        }
+    }
+    RECT frame = { 0, 0, MulDiv(460, scaleForDpi(st->dpi), 96),
+                   st->contentHeight > 0 ? st->contentHeight
+                                         : MulDiv(332, scaleForDpi(st->dpi), 96) };
+    AdjustWindowRectExForDpi(&frame, WS_CAPTION | WS_SYSMENU | WS_POPUP, FALSE, 0, st->dpi);
+    SetWindowPos(st->hwnd, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 inline void setControlFont(State* st, HWND control, HFONT font)
 {
     if (control) {
@@ -751,6 +989,11 @@ inline bool createChildren(State* st)
         || !st->costAr || !st->hold
         || !st->holdAr || !st->stop || !st->stopAr || !st->length10 || !st->length30
         || !st->length60 || !st->lengthNoLimit || !st->end || !st->keep) {
+        return false;
+    }
+    // CR-01 (r3 B1): the two cost controls acknowledge their own first paint of the active deck.
+    if (!SetWindowSubclass(st->costEn, costProc, 1, 0)
+        || !SetWindowSubclass(st->costAr, costProc, 1, 0)) {
         return false;
     }
     for (HWND button : { st->hold, st->stop, st->length10, st->length30, st->length60,
@@ -852,7 +1095,14 @@ inline LRESULT CALLBACK dialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             CheckRadioButton(st ? st->hwnd : hwnd, kIdHold, kIdStop, kIdHold);
             return 0;
         case kIdEnd: {
-            const bool hold = IsDlgButtonChecked(st ? st->hwnd : hwnd, kIdHold) == BST_CHECKED;
+            // H13/CR-01 (Slice 1): reject a stale activation at the parent too. A queued BN_CLICKED
+            // carries its pre-switch queue time, and only the current End control may answer this
+            // question; anything else is not this question's confirmation.
+            if (!st || reinterpret_cast<HWND>(lParam) != st->end
+                || GetMessageTime() <= st->termsChangedAt || !costLinesDrawn(st)) {
+                return 0;
+            }
+            const bool hold = IsDlgButtonChecked(st->hwnd, kIdHold) == BST_CHECKED;
             finish(hold ? EndChoice::Hold : EndChoice::Stop);
             return 0;
         }
@@ -921,6 +1171,11 @@ inline LRESULT CALLBACK streamWindowProc(HWND hwnd, UINT message, WPARAM wParam,
         // Consumed by the dialog (a dismissal, never an SDL quit) whenever the question is open OR a
         // failed show is still being rolled back. It reaches the stream only when there is no
         // question at all (`NoStream`), which is the ordinary "no attempt" case (R4 F6).
+        //
+        // CR-01 (08-09 repair): no context is passed here on purpose. The no-argument request reads
+        // the current run's own confirmed stream-start fact (bound by `beginRun`), so an X during a
+        // stream draws both costs and records the disclosed Hold. A literal default here is how the
+        // free pre-stream line used to be drawn over a paid stream.
         const EndRequest request = EndChoiceDialog::requestOverStream();
         if (request == EndRequest::Opened || request == EndRequest::Failed) {
             return 0;
@@ -1002,22 +1257,34 @@ inline int SDLCALL EndChoiceDialog::watchEvent(void*, SDL_Event* event)
     return end_choice_detail::windowWatch(nullptr, event);
 }
 
-inline EndChoiceLabels EndChoiceLabels::approved()
+inline EndChoiceLabels EndChoiceLabels::approved(bool activeStream)
 {
     // Both approved scripts, always together. Arabic is drawn under its English line inside the same
     // control; there is no language switch and no mirrored layout (ADR-0043).
     EndChoiceLabels labels;
+    labels.activeStream = activeStream;
     labels.caption = L"End session?";
     labels.headingEn = L"End session?";
     labels.headingAr = L"إنهاء الجلسة؟";
     labels.bodyEn = L"Unused minutes stay in your account.";
     labels.bodyAr = L"الدقائق غير المستخدمة تبقى في حسابك.";
-    labels.costEn = L"Hold my seat uses 1 wallet minute for each full minute you hold the PC, up to "
-                    L"the length you choose. Cancel my session costs at least 5 minutes, and a longer "
-                    L"session pays only what it used.";
-    labels.costAr = L"يُخصم من رصيدك دقيقة واحدة مقابل كل دقيقة كاملة تحتفظ فيها بالجهاز، بحسب المدة "
-                     L"التي تختارها. الإلغاء يكلفك 5 دقائق على الأقل، والجلسة الأطول تُحسب حسب "
-                     L"استخدامها.";
+    // 08-09 (H11, ADR-0203 AM-2/AM-5, `docs/spec/copy.md`): exactly one of the two frozen cost
+    // lines. A run that is really streaming is told the five-minute stream minimum and the separate
+    // per-minute hold charge; a question asked before the stream starts says the ending is free and
+    // that only a hold already asked for stays billed.
+    if (activeStream) {
+        labels.costEn = L"Either choice costs at least 5 wallet minutes for this stream, "
+                        L"limited to your available balance. A longer stream costs only what you "
+                        L"used. Hold my seat also costs 1 wallet minute per full minute held, up to "
+                        L"your selected time or until your balance runs out.";
+        labels.costAr = L"يُخصم من رصيدك 5 دقائق على الأقل عن هذه الجلسة في أي من الخيارين، في حدود "
+                        L"رصيدك المتاح. الجلسة الأطول تُحسب حسب ما استخدمته فقط. ويُخصم عند اختيار "
+                        L"«احتفظ بمقعدي» دقيقة واحدة من رصيدك مقابل كل دقيقة كاملة تحتفظ فيها بالجهاز، "
+                        L"إلى حد المدة التي تختارها أو حتى ينفد رصيدك.";
+    } else {
+        labels.costEn = L"Minutes already billed for a hold you asked for stay billed.";
+        labels.costAr = L"الدقائق التي خُصمت بالفعل مقابل حجز طلبته تبقى محسوبة.";
+    }
     labels.holdEn = L"Hold my seat";
     labels.holdAr = L"احتفظ بمقعدي";
     labels.stopEn = L"Cancel my session";
@@ -1040,6 +1307,23 @@ inline int EndChoiceDialog::chosenHoldMinutes()
     return end_choice_detail::g_lastHoldMinutes;
 }
 
+inline bool EndChoiceDialog::chosenHoldDisclosed()
+{
+    return end_choice_detail::g_lastHoldDisclosed;
+}
+
+inline bool EndChoiceDialog::chosenAnswerActiveStream()
+{
+    return end_choice_detail::g_lastAnswerActive;
+}
+
+inline void EndChoiceDialog::forgetLastAnswer()
+{
+    end_choice_detail::g_lastHoldMinutes = -1;
+    end_choice_detail::g_lastHoldDisclosed = false;
+    end_choice_detail::g_lastAnswerActive = false;
+}
+
 inline bool EndChoiceDialog::isOpen()
 {
     return end_choice_detail::g_state != nullptr;
@@ -1060,6 +1344,12 @@ inline bool EndChoiceDialog::show(HWND owner, SDL_Window* sdlWindow, const EndCh
 {
     using namespace end_choice_detail;
     if (g_state) {
+        // H13: `WM_DESTROY` runs the answer sink before `WM_NCDESTROY` clears `g_state`. A State
+        // already marked closed is not a usable question: report failure so the caller can defer
+        // its one re-ask to the next event loop turn instead of claiming the closed one opened.
+        if (g_state->closed) {
+            return false;
+        }
         bringToFront();
         return true;
     }
@@ -1230,6 +1520,12 @@ inline void EndChoiceDialog::attachStreamWindow(HWND hwnd, SDL_Window* sdlWindow
     if (!st || st->closed || !IsWindow(st->hwnd)) {
         return;
     }
+    // CR-02 floor: the handoff is the moment a connecting question becomes the stream's question. If
+    // the run already confirmed its stream, the free deck must not survive the move; the upgrade is
+    // monotone, so a question the server had drawn as active is untouched.
+    if (g_runStreamConfirmed && g_runStreamConfirmed()) {
+        upgradeOpenQuestionToActiveStream();
+    }
     reEnableOwner(st);
     if (st->sdlWindow && st->sdlWindow != sdlWindow) {
         restoreCapture(st);
@@ -1277,10 +1573,29 @@ inline void EndChoiceDialog::detachStreamWindow()
 inline EndRequest EndChoiceDialog::requestOverStream()
 {
     using namespace end_choice_detail;
+    // Read now, not at bind time: `connectionStarted` may arrive after `beginRun` (it always does).
+    const bool activeStream = g_runStreamConfirmed ? g_runStreamConfirmed() : false;
+    return requestOverStream(activeStream);
+}
+
+inline EndRequest EndChoiceDialog::requestOverStream(bool activeStream)
+{
+    using namespace end_choice_detail;
 #ifdef SEATHUB_DIALOG_TEST_ACCESS
     g_lastRequest = EndRequest::Failed;
 #endif
     if (g_state) {
+        // H13: a closed State must never return `Opened`; the facade re-asks after
+        // `WM_NCDESTROY` has cleared it.
+        if (g_state->closed) {
+            return EndRequest::Failed;
+        }
+        // CR-02: a caller that states the stream is live (the server's own ACTIVE word on the lost
+        // Cancel) must not be answered with a free deck that was opened before it. Monotone, so the
+        // reverse never happens.
+        if (activeStream) {
+            upgradeOpenQuestionToActiveStream();
+        }
         bringToFront();
 #ifdef SEATHUB_DIALOG_TEST_ACCESS
         g_lastRequest = EndRequest::Opened;
@@ -1296,19 +1611,24 @@ inline EndRequest EndChoiceDialog::requestOverStream()
         return EndRequest::Failed;
     }
     const AnswerSink sink = g_runAnswer;
-    const bool opened = show(g_streamHwnd, g_streamWindow, EndChoiceLabels::approved(),
+    const bool opened = show(g_streamHwnd, g_streamWindow, EndChoiceLabels::approved(activeStream),
                              [sink](EndChoice choice) {
                                  if (choice == EndChoice::None || !sink) {
                                      return;
                                  }
-                                 // The adapter records the one boolean and then decides when to
-                                 // stop the stream (after the End has been saved and dispatched).
-                                 sink(choice == EndChoice::Hold);
+                                 // H13: hand the answer over exactly as it was drawn and chosen,
+                                 // captured now, so no later relabel can rewrite it.
+                                 EndChoiceAnswer answer;
+                                 answer.hold = choice == EndChoice::Hold;
+                                 answer.holdMinutes =
+                                     answer.hold ? g_lastHoldMinutes : -1;
+                                 answer.activeTerms = g_lastAnswerActive;
+                                 sink(answer);
                              });
     return opened ? EndRequest::Opened : EndRequest::Failed;
 }
 
-inline void EndChoiceDialog::beginRun(AnswerSink sink)
+inline void EndChoiceDialog::beginRun(AnswerSink sink, StreamConfirmedFn streamConfirmed)
 {
     using namespace end_choice_detail;
     // R4 F1: the run brackets the stream, not a question that has no stream window of its own yet.
@@ -1319,6 +1639,7 @@ inline void EndChoiceDialog::beginRun(AnswerSink sink)
     }
     detachStreamWindow();
     g_runAnswer = std::move(sink);
+    g_runStreamConfirmed = std::move(streamConfirmed);
     g_stop = nullptr;
     g_stopPending = false;
     g_stopLogged = false;
@@ -1332,9 +1653,17 @@ inline void EndChoiceDialog::endRun()
     }
     detachStreamWindow();
     g_runAnswer = nullptr;
+    g_runStreamConfirmed = nullptr;
     g_stop = nullptr;
     g_stopPending = false;
     g_stopLogged = false;
+}
+
+inline void EndChoiceDialog::noteStreamConfirmed()
+{
+    // CR-02: the run's stream is confirmed. Upgrade an open free question in place; anything else
+    // (no question, a question already active) is a no-op.
+    end_choice_detail::upgradeOpenQuestionToActiveStream();
 }
 
 inline void EndChoiceDialog::requestStop(StopFn stop)
@@ -1401,16 +1730,25 @@ enum class EndRequest { NoStream, Opened, Failed };
 
 struct EndChoiceLabels
 {
-    static EndChoiceLabels approved() { return EndChoiceLabels(); }
+    bool activeStream = false;
+    static EndChoiceLabels approved(bool activeStream)
+    {
+        EndChoiceLabels labels;
+        labels.activeStream = activeStream;
+        return labels;
+    }
 };
 
 class EndChoiceDialog
 {
 public:
     using Result = std::function<void(EndChoice)>;
-    using AnswerSink = std::function<void(bool hold)>;
+    using AnswerSink = std::function<void(const EndChoiceAnswer& answer)>;
     using StopFn = std::function<bool()>;
     static int chosenHoldMinutes() { return -1; }
+    static bool chosenHoldDisclosed() { return false; }
+    static bool chosenAnswerActiveStream() { return false; }
+    static void forgetLastAnswer() {}
     static bool show(void*, void*, const EndChoiceLabels&, Result) { return false; }
     static bool isOpen() { return false; }
     static void bringToFront() {}
@@ -1418,7 +1756,9 @@ public:
     static void attachStreamWindow(void*, void*, unsigned long) {}
     static void detachStreamWindow() {}
     static EndRequest requestOverStream() { return EndRequest::NoStream; }
-    static void beginRun(AnswerSink) {}
+    static EndRequest requestOverStream(bool) { return EndRequest::NoStream; }
+    static void beginRun(AnswerSink, StreamConfirmedFn) {}
+    static void noteStreamConfirmed() {}
     static void endRun() {}
     static void requestStop(StopFn) {}
     static int SDLCALL watchEvent(void*, SDL_Event*) { return 0; }

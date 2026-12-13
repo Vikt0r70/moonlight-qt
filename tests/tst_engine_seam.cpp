@@ -276,6 +276,39 @@ private slots:
                  "nothing may read the rig's name back out of the record");
     }
 
+    void theConfirmedActiveAnswerReachesAnAlreadyOpenQuestion()
+    {
+        // CR-02b (08-09 r3 repair): the adapter must not answer "a question is already open" from its
+        // own `isOpen()`/`bringToFront()` branch, because that bypasses the dialog seam which applies
+        // a newly confirmed ACTIVE context to the deck already on screen. The file is read as text
+        // for the same reason as the row above: it drags the engine in, and this binary cannot build
+        // it. `tst_stream_close` proves the seam itself upgrades an open question.
+        QDir dir(QCoreApplication::applicationDirPath());
+        QString source;
+        for (int depth = 0; depth < 8 && source.isEmpty(); ++depth) {
+            QFile file(dir.filePath(QStringLiteral("app/seathub/moonlight_engine_session.cpp")));
+            if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                source = QString::fromUtf8(file.readAll());
+            }
+            else if (!dir.cdUp()) {
+                break;
+            }
+        }
+        QVERIFY2(!source.isEmpty(), "moonlight_engine_session.cpp could not be located");
+
+        const int start = source.indexOf(
+            QStringLiteral("bool MoonlightEngineSession::requestEndChoiceWithContext("));
+        QVERIFY(start >= 0);
+        const int end = source.indexOf(
+            QStringLiteral("void MoonlightEngineSession::openEndChoiceOverStream("));
+        QVERIFY(end > start);
+        const QString body = source.mid(start, end - start);
+        QVERIFY2(body.contains(QStringLiteral("EndChoiceDialog::requestOverStream(activeStream)")),
+                 "an already-open question must be answered through the dialog seam");
+        QVERIFY2(!body.contains(QStringLiteral("bringToFront")),
+                 "the adapter must not return from its own isOpen() branch");
+    }
+
     void initTestCase()
     {
         qRegisterMetaType<PairedHostPtr>("PairedHostPtr");

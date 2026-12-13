@@ -256,7 +256,10 @@ private:
         // run binds the one answer recipient and clears the previous state, then registers the watch
         // - and the watch must already be up, because SHOWN is emitted as the window is created.
         m_answers.clear();
-        EndChoiceDialog::beginRun([this](bool hold) { m_answers.append(hold); });
+        // CR-01: this suite drives the explicit fact through `requestOverStream(bool)`. The native X
+        // path (the run's own provider) is covered by `tst_stream_close`, which is hidden-safe.
+        EndChoiceDialog::beginRun([this](const EndChoiceAnswer& a) { m_answers.append(a.hold); },
+                                  [] { return false; });
         SDL_AddEventWatch(&EndChoiceDialog::watchEvent, nullptr);
         if (mode == QLatin1String("Fullscreen")) {
             SDL_DisplayMode desktop = {};
@@ -344,13 +347,15 @@ private:
         QCOMPARE(SDL_ShowCursor(SDL_QUERY), SDL_DISABLE);
     }
 
-    bool openQuestion()
+    // 08-09 (H11, ADR-0203 AM-5): `activeStream` is the confirmed-stream context the caller knows,
+    // exactly as the adapter passes it; it selects only the two cost lines.
+    bool openQuestion(bool activeStream = false)
     {
         if (EndChoiceDialog::isOpen()) {
             EndChoiceDialog::dismissWithoutAnswer();
             pump(10);
         }
-        if (EndChoiceDialog::requestOverStream() != EndRequest::Opened) {
+        if (EndChoiceDialog::requestOverStream(activeStream) != EndRequest::Opened) {
             return false;
         }
         pump(30);
@@ -649,8 +654,11 @@ private slots:
         QVERIFY(IsWindowEnabled(standIn));
 
         m_answers.clear();
-        EndChoiceDialog::beginRun([this](bool hold) { m_answers.append(hold); });
-        QVERIFY2(EndChoiceDialog::show(standIn, nullptr, EndChoiceLabels::approved(),
+        // The question below opens over the Qt window before any engine stream exists; the run's own
+        // fact is therefore unstarted (CR-01 binds it, the handoff row does not need it).
+        EndChoiceDialog::beginRun([this](const EndChoiceAnswer& a) { m_answers.append(a.hold); },
+                                  [] { return false; });
+        QVERIFY2(EndChoiceDialog::show(standIn, nullptr, EndChoiceLabels::approved(false),
                                        [this](EndChoice choice) {
                                            if (choice != EndChoice::None) {
                                                m_answers.append(choice == EndChoice::Hold);
@@ -768,7 +776,7 @@ private slots:
         m_answers.clear();
         qWarning() << "pairing start: state" << detail::g_state << "relative"
                    << int(SDL_GetRelativeMouseMode()) << "standInEnabled" << IsWindowEnabled(standIn);
-        QVERIFY(EndChoiceDialog::show(standIn, nullptr, EndChoiceLabels::approved(),
+        QVERIFY(EndChoiceDialog::show(standIn, nullptr, EndChoiceLabels::approved(false),
                                       [this](EndChoice choice) {
                                           if (choice != EndChoice::None) {
                                               m_answers.append(choice == EndChoice::Hold);
@@ -1158,69 +1166,87 @@ private slots:
     // 13. Every approved string is drawn in full, at the approved words and sizes (R4 F5): the
     // caption and both headings, both bodies and both cost lines, and the four hold lengths. Each
     // text control must be at least as tall as its own font needs at its own width, so no approved
-    // line is clipped.
+    // line is clipped. 08-09 (H11, ADR-0203 AM-2/AM-5): both contexts are real - the active-stream
+    // deck is the one the customer sees over a run that really started, the pre-stream deck is the
+    // free line - and only the two cost lines differ between them.
     void everyApprovedStringIsShownInFull()
     {
-        createStreamWindow(QStringLiteral("Windowed"));
-        QVERIFY(openQuestion());
-        const auto handles = EndChoiceDialog::testHandles();
-        qInfo() << "approved-string handles: dialog" << handles.dialog << "state"
-                << detail::g_state->hwnd << "heading" << handles.headingEn
-                << "titleLength" << ::GetWindowTextLengthW(handles.dialog)
-                << "class" << [] (HWND h) {
-                       wchar_t name[64] = {};
-                       GetClassNameW(h, name, 64);
-                       return QString::fromWCharArray(name);
-                   }(handles.dialog);
-        QVERIFY(handles.dialog);
-        QVERIFY(handles.headingEn);
-        QVERIFY2(handles.headingAr, "the Arabic heading must be its own control");
-        QVERIFY(handles.bodyEn && handles.bodyAr && handles.costEn && handles.costAr);
-
-        QCOMPARE(windowText(handles.dialog), QStringLiteral("End session?"));
-        QCOMPARE(windowText(handles.headingEn), QStringLiteral("End session?"));
-        QCOMPARE(windowText(handles.headingAr), QString::fromUtf8("إنهاء الجلسة؟"));
-        QCOMPARE(windowText(handles.bodyEn), QStringLiteral("Unused minutes stay in your account."));
-        QCOMPARE(windowText(handles.bodyAr),
-                 QString::fromUtf8("الدقائق غير المستخدمة تبقى في حسابك."));
-        QCOMPARE(windowText(handles.costEn),
-                 QStringLiteral("Hold my seat uses 1 wallet minute for each full minute you hold the "
-                                "PC, up to the length you choose. Cancel my session costs at least 5 "
-                                "minutes, and a longer session pays only what it used."));
-        QCOMPARE(windowText(handles.costAr),
-                 QString::fromUtf8("يُخصم من رصيدك دقيقة واحدة مقابل كل دقيقة كاملة تحتفظ فيها "
-                                   "بالجهاز، بحسب المدة التي تختارها. الإلغاء يكلفك 5 دقائق على "
-                                   "الأقل، والجلسة الأطول تُحسب حسب استخدامها."));
-
-        const HWND textControls[] = { handles.headingEn, handles.headingAr, handles.bodyEn,
-                                      handles.bodyAr,      handles.costEn,    handles.costAr };
-        for (HWND control : textControls) {
-            RECT rect = {};
-            GetClientRect(control, &rect);
-            const int available = rect.bottom - rect.top;
-            const int needed = measuredTextHeight(control);
-            QVERIFY2(available >= needed,
-                     qPrintable(QStringLiteral("control %1 is %2 px tall but its text needs %3 px")
-                                    .arg(windowText(control))
-                                    .arg(available)
-                                    .arg(needed)));
-        }
-
-        const UINT dpi = GetDpiForWindow(handles.dialog);
-        auto logicalFontHeight = [dpi](HWND control) {
-            HFONT font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
-            LOGFONTW logFont = {};
-            GetObjectW(font, sizeof(logFont), &logFont);
-            return MulDiv(-logFont.lfHeight, 96, static_cast<int>(dpi));
+        struct Context
+        {
+            bool activeStream;
+            const char* what;
+            QString costEn;
+            QString costAr;
         };
-        QVERIFY2(logicalFontHeight(handles.headingEn) >= 16, "the English heading is 16 px");
-        QVERIFY2(logicalFontHeight(handles.headingAr) >= 13, "the Arabic heading is 13 px");
-        QVERIFY2(logicalFontHeight(handles.bodyEn) >= 13, "the body is at least 13 px");
-        QVERIFY2(logicalFontHeight(handles.costAr) >= 13, "the cost line is at least 13 px");
+        const Context contexts[] = {
+            { true,
+              "active stream",
+              QStringLiteral("Either choice costs at least 5 wallet minutes for this stream, "
+                             "limited to your available balance. A longer stream costs only what "
+                             "you used. Hold my seat also costs 1 wallet minute per full minute "
+                             "held, up to your selected time or until your balance runs out."),
+              QString::fromUtf8(
+                  "يُخصم من رصيدك 5 دقائق على الأقل عن هذه الجلسة في أي من الخيارين، في حدود رصيدك "
+                  "المتاح. الجلسة الأطول تُحسب حسب ما استخدمته فقط. ويُخصم عند اختيار «احتفظ بمقعدي» "
+                  "دقيقة واحدة من رصيدك مقابل كل دقيقة كاملة تحتفظ فيها بالجهاز، إلى حد المدة التي "
+                  "تختارها أو حتى ينفد رصيدك.") },
+            { false,
+              "pre-stream",
+              QStringLiteral("Minutes already billed for a hold you asked for stay billed."),
+              QString::fromUtf8("الدقائق التي خُصمت بالفعل مقابل حجز طلبته تبقى محسوبة.") },
+        };
+        for (const Context& context : contexts) {
+            createStreamWindow(QStringLiteral("Windowed"));
+            QVERIFY(openQuestion(context.activeStream));
+            const auto handles = EndChoiceDialog::testHandles();
+            QVERIFY2(handles.dialog, context.what);
+            QVERIFY(handles.headingEn);
+            QVERIFY2(handles.headingAr, "the Arabic heading must be its own control");
+            QVERIFY(handles.bodyEn && handles.bodyAr && handles.costEn && handles.costAr);
 
-        EndChoiceDialog::dismissWithoutAnswer();
-        pump(20);
-        destroyStreamWindow();
+            QCOMPARE(windowText(handles.dialog), QStringLiteral("End session?"));
+            QCOMPARE(windowText(handles.headingEn), QStringLiteral("End session?"));
+            QCOMPARE(windowText(handles.headingAr), QString::fromUtf8("إنهاء الجلسة؟"));
+            QCOMPARE(windowText(handles.bodyEn),
+                     QStringLiteral("Unused minutes stay in your account."));
+            QCOMPARE(windowText(handles.bodyAr),
+                     QString::fromUtf8("الدقائق غير المستخدمة تبقى في حسابك."));
+            // Only the cost line is chosen by context; every other approved string is the same.
+            QCOMPARE(windowText(handles.costEn), context.costEn);
+            QCOMPARE(windowText(handles.costAr), context.costAr);
+
+            const HWND textControls[] = { handles.headingEn, handles.headingAr, handles.bodyEn,
+                                          handles.bodyAr,      handles.costEn,    handles.costAr };
+            for (HWND control : textControls) {
+                RECT rect = {};
+                GetClientRect(control, &rect);
+                const int available = rect.bottom - rect.top;
+                const int needed = measuredTextHeight(control);
+                QVERIFY2(available >= needed,
+                         qPrintable(QStringLiteral("%1: control %2 is %3 px tall but its text "
+                                                   "needs %4 px")
+                                        .arg(QString::fromLatin1(context.what))
+                                        .arg(windowText(control))
+                                        .arg(available)
+                                        .arg(needed)));
+            }
+
+            const UINT dpi = GetDpiForWindow(handles.dialog);
+            auto logicalFontHeight = [dpi](HWND control) {
+                HFONT font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+                LOGFONTW logFont = {};
+                GetObjectW(font, sizeof(logFont), &logFont);
+                return MulDiv(-logFont.lfHeight, 96, static_cast<int>(dpi));
+            };
+            QVERIFY2(logicalFontHeight(handles.headingEn) >= 16, "the English heading is 16 px");
+            QVERIFY2(logicalFontHeight(handles.headingAr) >= 13, "the Arabic heading is 13 px");
+            QVERIFY2(logicalFontHeight(handles.bodyEn) >= 13, "the body is at least 13 px");
+            QVERIFY2(logicalFontHeight(handles.costAr) >= 13, "the cost line is at least 13 px");
+
+            EndChoiceDialog::dismissWithoutAnswer();
+            pump(20);
+            destroyStreamWindow();
+        }
     }
 
     // 14. ADR-0203: the hold length the customer picks travels beside the one boolean answer, so the
@@ -1235,39 +1261,103 @@ private slots:
         const Case cases[] = { { &EndChoiceDialog::TestHandles::length10, 10 },
                                { &EndChoiceDialog::TestHandles::length60, 60 },
                                { &EndChoiceDialog::TestHandles::lengthNoLimit, 0 } };
-        for (const Case& one : cases) {
+        // 08-09 (H11): the same answer on both decks. The length travels either way; the disclosed
+        // fact is true only on the question that drew the active-stream cost line.
+        for (const bool activeStream : { false, true }) {
+            for (const Case& one : cases) {
+                createStreamWindow(QStringLiteral("Windowed"));
+                QVERIFY(openQuestion(activeStream));
+                const auto handles = EndChoiceDialog::testHandles();
+                QVERIFY(handles.length10 && handles.length30 && handles.length60
+                        && handles.lengthNoLimit);
+                QVERIFY(handles.end);
+                realClick(handles.*(one.button));
+                pump(20);
+                realClick(handles.end);
+                pump(60);
+                QCOMPARE(m_answers.size(), 1);
+                QCOMPARE(m_answers.first(), true);
+                QCOMPARE(EndChoiceDialog::chosenHoldMinutes(), one.expected);
+                QCOMPARE(EndChoiceDialog::chosenHoldDisclosed(), activeStream);
+                m_answers.clear();
+                destroyStreamWindow();
+            }
+        }
+
+        // `Cancel my session` answers `false`, carries no length and claims no disclosure, on
+        // either deck.
+        for (const bool activeStream : { false, true }) {
             createStreamWindow(QStringLiteral("Windowed"));
-            QVERIFY(openQuestion());
+            QVERIFY(openQuestion(activeStream));
             const auto handles = EndChoiceDialog::testHandles();
-            QVERIFY(handles.length10 && handles.length30 && handles.length60 && handles.lengthNoLimit);
-            QVERIFY(handles.end);
-            realClick(handles.*(one.button));
+            realClick(handles.stop);
             pump(20);
             realClick(handles.end);
             pump(60);
             QCOMPARE(m_answers.size(), 1);
-            QCOMPARE(m_answers.first(), true);
-            QCOMPARE(EndChoiceDialog::chosenHoldMinutes(), one.expected);
+            QCOMPARE(m_answers.first(), false);
+            QCOMPARE(EndChoiceDialog::chosenHoldMinutes(), -1);
+            QCOMPARE(EndChoiceDialog::chosenHoldDisclosed(), false);
             m_answers.clear();
             destroyStreamWindow();
         }
 
-        // `Cancel my session` answers `false` and carries no length at all.
+        // A dismissal answers nothing and leaves the previous answer's facts behind; the next
+        // attempt resets them, so a generic answer can never inherit a disclosed one.
         createStreamWindow(QStringLiteral("Windowed"));
-        QVERIFY(openQuestion());
-        const auto handles = EndChoiceDialog::testHandles();
-        realClick(handles.stop);
-        pump(20);
-        realClick(handles.end);
-        pump(60);
-        QCOMPARE(m_answers.size(), 1);
-        QCOMPARE(m_answers.first(), false);
+        QVERIFY(openQuestion(true));
+        {
+            const auto handles = EndChoiceDialog::testHandles();
+            realClick(handles.length30);
+            pump(20);
+            realClick(handles.end);
+            pump(60);
+        }
+        QCOMPARE(EndChoiceDialog::chosenHoldMinutes(), 30);
+        QCOMPARE(EndChoiceDialog::chosenHoldDisclosed(), true);
+        EndChoiceDialog::forgetLastAnswer();
         QCOMPARE(EndChoiceDialog::chosenHoldMinutes(), -1);
+        QCOMPARE(EndChoiceDialog::chosenHoldDisclosed(), false);
+        m_answers.clear();
         destroyStreamWindow();
     }
 
     // 14. A failed show must not turn the stream's X into a quit (R4 F6): the dialog consumes
     // `WM_CLOSE` while it is rolling a failed show back, exactly as it does while open.
+    // Final review Blocker 5(c): a press held when the terms change is discarded with its release.
+    // That release must return the button's mouse capture; otherwise the next real click is still
+    // routed to the discarded button and never reaches `Keep playing`.
+    void aClickAfterADiscardedPressStillReachesKeepPlaying()
+    {
+        m_answers.clear();
+        createStreamWindow(QStringLiteral("Windowed"));
+        QVERIFY(openQuestion());
+
+        QVERIFY(detail::g_state && detail::g_state->end);
+        ::SendMessageW(detail::g_state->end, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(6, 6));
+        pump(30);
+        QCOMPARE(::GetCapture(), detail::g_state->end);
+
+        // The stream is confirmed while the press is still held: the terms change under it, so its
+        // release is discarded.
+        EndChoiceDialog::noteStreamConfirmed();
+        pump(30);
+        ::SendMessageW(detail::g_state->end, WM_LBUTTONUP, 0, MAKELPARAM(6, 6));
+        pump(30);
+        QVERIFY2(::GetCapture() != detail::g_state->end,
+                 "the discarded press must not keep the mouse capture");
+        QVERIFY(EndChoiceDialog::isOpen());
+        QVERIFY2(m_answers.isEmpty(), "the discarded press is never an answer");
+
+        // The very next click is an ordinary click on `Keep playing`: it dismisses, no answer.
+        realClick(detail::g_state->keep);
+        pump(60);
+        QVERIFY2(!EndChoiceDialog::isOpen(), "the click must reach Keep playing after the discard");
+        QVERIFY2(m_answers.isEmpty(), "Keep playing is a dismissal, never an answer");
+
+        destroyStreamWindow();
+    }
+
     void aFailedShowNeverTurnsTheStreamsXIntoAQuit()
     {
         createStreamWindow(QStringLiteral("Windowed"));

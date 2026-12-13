@@ -183,6 +183,15 @@ MoonlightEngineSession::MoonlightEngineSession(PairedHostPtr host, const NvApp& 
     connect(m_engine, &Session::stageStarting, this, &EngineSession::stageStarting);
     connect(m_engine, &Session::stageFailed, this, &EngineSession::stageFailed);
     connect(m_engine, &Session::connectionStarted, this, &EngineSession::connectionStarted);
+    // 08-09 (H11, ADR-0203 AM-5): the run's own confirmed-stream fact, from the engine's real
+    // signal. `m_streaming` is already true while the engine is still connecting, so it cannot say
+    // whether a charge is real; this can. Reset at the start of every run below.
+    connect(m_engine, &Session::connectionStarted, this, [this]() {
+        m_runStreamStarted = true;
+        // CR-02: a question opened while connecting is already on screen with the free deck; the
+        // confirmed start upgrades it in place, without opening, closing or answering anything.
+        seathub::EndChoiceDialog::noteStreamConfirmed();
+    });
     connect(m_engine, &Session::displayLaunchError, this, &EngineSession::displayLaunchError);
     connect(m_engine, &Session::displayLaunchWarning, this, &EngineSession::displayLaunchWarning);
     connect(m_engine, &Session::quitStarting, this, &EngineSession::quitStarting);
@@ -210,11 +219,16 @@ void MoonlightEngineSession::run(QWindow* window)
     // window's SHOWN event fires as the engine creates it.
     g_quitKeyTarget = this;
     seathub::QuitKeyHook::install(&handleQuitKey);
-    seathub::EndChoiceDialog::beginRun([this](bool hold) {
-        // The one boolean the End will carry. The facade records it, claims the attempt, saves the
-        // End and starts its first POST before it asks the adapter to stop (ADR-0176 dispatch
-        // order), so this sink never stops the stream itself.
-        emit endChoiceAnswered(hold);
+    // 08-09 (H11): a new run starts with no confirmed stream, whatever the previous run saw.
+    m_runStreamStarted = false;
+    seathub::EndChoiceDialog::beginRun([this](const EndChoiceAnswer& answer) {
+        // The immutable answer the End will carry (H13). The facade records it, claims the attempt,
+        // saves the End and starts its first POST before it asks the adapter to stop (ADR-0176
+        // dispatch order), so this sink never stops the stream itself.
+        emit endChoiceAnswered(answer);
+    }, [this]() {
+        // CR-01: the native X reads this run's real fact, never a default (H11, 08-09 repair).
+        return m_runStreamStarted;
     });
     SDL_AddEventWatch(&seathub::EndChoiceDialog::watchEvent, nullptr);
 
@@ -232,26 +246,39 @@ void MoonlightEngineSession::run(QWindow* window)
 
 bool MoonlightEngineSession::requestEndChoice(QWindow* owner)
 {
+    return requestEndChoiceWithContext(owner, m_runStreamStarted);
+}
+
+bool MoonlightEngineSession::requestEndChoiceConfirmedActive(QWindow* owner)
+{
+    return requestEndChoiceWithContext(owner, true);
+}
+
+bool MoonlightEngineSession::requestEndChoiceWithContext(QWindow* owner, bool activeStream)
+{
     // CUST-22 / ADR-0176: one route for every deliberate exit. When the stream window exists the
     // question is over it, on the thread that owns it (this call is already marshalled there by the
     // engine's own delivery or by the facade on the Qt thread). Before it exists the question is
     // owned by the visible Qt window, exactly as the connecting phase needs.
-    if (seathub::EndChoiceDialog::isOpen()) {
-        seathub::EndChoiceDialog::bringToFront();
-        return true;
-    }
-    if (seathub::EndChoiceDialog::requestOverStream() == seathub::EndRequest::Opened) {
+    //
+    // CR-02b (08-09 r3 repair): an already-open question goes through the same seam, never through a
+    // private already-open shortcut. The seam applies a newly confirmed context to the deck on
+    // screen (monotone), so the server's ACTIVE word reaches the question even when this client's own
+    // stream fact is still false. Short-cutting here would answer "open" while leaving the free deck
+    // up.
+    if (seathub::EndChoiceDialog::requestOverStream(activeStream) == seathub::EndRequest::Opened) {
         return true;
     }
     if (owner == nullptr) {
         return false;
     }
-    return seathub::showEndChoiceOnQtOwner(owner, [this](bool hold) { emit endChoiceAnswered(hold); });
+    return seathub::showEndChoiceOnQtOwner(
+        owner, activeStream, [this](const EndChoiceAnswer& answer) { emit endChoiceAnswered(answer); });
 }
 
 void MoonlightEngineSession::openEndChoiceOverStream()
 {
-    const seathub::EndRequest request = seathub::EndChoiceDialog::requestOverStream();
+    const seathub::EndRequest request = seathub::EndChoiceDialog::requestOverStream(m_runStreamStarted);
     if (request == seathub::EndRequest::NoStream) {
         // No stream window yet (the engine has not created it): there is nothing to ask over, and
         // refusing to let the customer leave would be worse. `interrupt()` is the pre-stream cancel
@@ -313,22 +340,30 @@ void MoonlightEngineSession::interrupt()
 namespace seathub {
 
 #ifdef _WIN32
-bool showEndChoiceOnQtOwner(QWindow* owner, const std::function<void(bool)>& answered)
+bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
+                            const std::function<void(const EndChoiceAnswer&)>& answered)
 {
     if (owner == nullptr) {
         return false;
     }
     const HWND hwnd = reinterpret_cast<HWND>(owner->winId());
-    return EndChoiceDialog::show(hwnd, nullptr, EndChoiceLabels::approved(),
+    return EndChoiceDialog::show(hwnd, nullptr, EndChoiceLabels::approved(activeStream),
                                  [answered](EndChoice choice) {
                                      if (choice != EndChoice::None && answered) {
-                                         answered(choice == EndChoice::Hold);
+                                         // H13: build the immutable answer here, in the same
+                                         // callback that ends the question, from what it drew.
+                                         EndChoiceAnswer answer;
+                                         answer.hold = choice == EndChoice::Hold;
+                                         answer.holdMinutes =
+                                             answer.hold ? EndChoiceDialog::chosenHoldMinutes() : -1;
+                                         answer.activeTerms = EndChoiceDialog::chosenAnswerActiveStream();
+                                         answered(answer);
                                      }
                                  });
 }
 #else
 // ADR-0176 decision 7: the question is Windows-only; elsewhere there is nothing to open.
-bool showEndChoiceOnQtOwner(QWindow*, const std::function<void(bool)>&)
+bool showEndChoiceOnQtOwner(QWindow*, bool, const std::function<void(const EndChoiceAnswer&)>&)
 {
     return false;
 }

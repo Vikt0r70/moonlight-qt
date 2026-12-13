@@ -108,9 +108,14 @@ public:
     /// alongside it and is meaningless when `failed` is `false` - `ControlPlaneClient` already
     /// drops it there.
     Q_INVOKABLE void teardown(const QString& sessionId, const QString& clientUuid,
-                              bool failed = false, const EndReport& report = EndReport());
+                              bool failed = false, const EndReport& report = EndReport(),
+                              EndDelivery delivery = EndDelivery::Legacy, quint64 token = 0);
     /// Abandon a teardown in flight (a second End press, or sign-out).
     Q_INVOKABLE void cancel();
+    /// Observe an End another consumer already got accepted (the outbox drain), instead of posting
+    /// a second one. Starts this controller's own verify attempt for the session; it ends in the
+    /// existing `teardownCompleted` / `teardownFailed`.
+    Q_INVOKABLE void observe(const QString& sessionId, quint64 token);
 
 signals:
     void stateChanged();
@@ -120,24 +125,31 @@ signals:
     ///
     /// `sessionId` is the session this teardown ran for, so a listener can tell a late result of an
     /// ended session from the session it is attached to now (UD-04 R06).
-    void teardownCompleted(const SessionInfo& finalSession, const QString& sessionId);
+    /// `token` is the facade's send-time intent token captured when this teardown was asked for,
+    /// so a result can be matched to the exact intent it belongs to rather than to whatever the
+    /// facade considers current.
+    void teardownCompleted(const SessionInfo& finalSession, const QString& sessionId,
+                           quint64 token = 0);
     /// Teardown failed. Always a SeatHub failure; a rig-side timeout carries
     /// `failure = "TEARDOWN_TIMEOUT"` so support can tell it apart from a transport failure.
     /// `sessionId` is the session this teardown ran for (see `teardownCompleted`).
-    void teardownFailed(const SeatHubFailure& failure, const QString& sessionId);
+    void teardownFailed(const SeatHubFailure& failure, const QString& sessionId,
+                        quint64 token = 0);
 
-    /// The End POST itself was answered (V-OUTBOX, L06). `statusCode` is the HTTP status, or 0
-    /// when the call never reached the server. 2xx confirms the end and 404 means the server holds
-    /// no such session, so the facade drops its durable record for both; any other answer keeps it
-    /// for the outbox to re-send. This is an acknowledgement of the HTTP call only - it is not the
-    /// terminal poll, and the teardown still observes the session's own progress.
-    void endAnswered(const QString& sessionId, int statusCode);
+    /// The End POST itself was answered (V-OUTBOX, L06). `kind` is
+    /// `ControlPlaneClient::EndAnswerKind`: accepted, pending, conflict, not found, auth, retry or
+    /// refused. `state` is the session state when the body carried one. Only `Accepted` retires a
+    /// durable record; a matching nonterminal 200 stays pending (contract 3.60.2).
+    /// `token` is the send-time intent token captured for this teardown, so the facade can resolve
+    /// the exact intent that sent this End instead of the current one.
+    void endAnswered(const QString& sessionId, quint64 token, int statusCode, int kind,
+                     const QString& state);
 
     /// CUST-22 / ADR-0176: the first End POST has been issued on this controller's own thread
     /// (`ControlPlaneClient::endSession()` has returned). The facade may now stop the local stream;
     /// stopping before this point lets the rig's own `STREAM_ENDED` beat the End and lose the
     /// customer's `hold` choice (ADR-0170 decision 3).
-    void endDispatched(const QString& sessionId);
+    void endDispatched(const QString& sessionId, quint64 token = 0);
 
     /// Emitted once per stage entry, so the order is observable in a log and by a test.
     void stageEntered(TeardownStage stage);
@@ -152,7 +164,7 @@ private slots:
     // attempt ran for, both captured when the request went out and never read back from the
     // members below. An end or verify reply of an earlier teardown therefore cannot advance,
     // finish or fail a later one, and a result is always reported for its own session.
-    void handleEndResult(quint64 attempt, const ControlPlaneResult& result);
+    void handleEndResult(quint64 attempt, quint64 token, const ControlPlaneResult& result);
     void handleVerifyResult(quint64 attempt, const QString& sessionId,
                             const ControlPlaneResult& result);
 
@@ -172,9 +184,13 @@ private:
     TeardownStage m_stage = TeardownStage::Idle;
     QString m_sessionId;
     QString m_clientUuid;
+    EndDelivery m_delivery = EndDelivery::Legacy;
     /// The teardown now running. `teardown()` and `cancel()` each begin a new one, which is what
     /// tells a reply issued before either apart from one issued after.
     quint64 m_attempt = 0;
+    /// The facade's send-time intent token for the teardown now running, echoed on every signal so
+    /// the facade resolves the exact intent rather than the current one.
+    quint64 m_token = 0;
 
     QElapsedTimer m_clock;
     QTimer* m_verifyTimer = nullptr;

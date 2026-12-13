@@ -66,6 +66,11 @@ class QNetworkAccessManager;
 class QNetworkReply;
 class QThread;
 
+/// How one End intent is delivered. `Legacy` is the existing `/end` (failure reports and every
+/// pre-3.60.2 path); `Protected` is the guarded `/end-before-stream`; `Active` is `/end` with the
+/// frozen `active_end_confirmed` marker. Persisted with the intent so a replay cannot change it.
+enum class EndDelivery { Legacy, Protected, Active };
+
 /// The outcome of one control-plane call. `ok` is authoritative and is derived from the
 /// response *body*, never from the HTTP status alone (Pitfall 4).
 struct ControlPlaneResult
@@ -73,6 +78,9 @@ struct ControlPlaneResult
     bool ok = false;
     /// The HTTP status, or 0 when the transport never produced one.
     int statusCode = 0;
+    /// E-02/CR-02: the route this answer came from, set by the sender. The one state-aware End
+    /// classifier is route-aware; a default (Legacy) is the documented `/end`.
+    EndDelivery delivery = EndDelivery::Legacy;
     /// `Error.error` - customer-facing text from the control plane - or a SeatHub sentence
     /// composed locally when there was no usable response.
     QString error;
@@ -151,6 +159,45 @@ struct EndReport
     /// `hold: true`, which the server answers with its 5-minute charged hold: that is the shape an
     /// older server and an End saved before this field existed keep.
     int holdMinutes = -1;
+    /// 08-09 (H11, ADR-0203 AM-3): this Hold answer was given on the question that drew the
+    /// active-stream cost line, so the customer was told the stream minimum and the separate
+    /// per-minute hold charge before confirming. Additive and optional: false means no disclosure,
+    /// which every older Hold, every generic answer and every dismissal keeps. It is a statement
+    /// about what was shown, never a price and never permission to overdraw - the server's own floor
+    /// and the balance still decide the charge.
+    bool holdMinimumDisclosed = false;
+    /// Contract 3.60.2 (H13/H14): this answer was given while the server's ACTIVE word applied,
+    /// so the fresh `/end` carries `active_end_confirmed: true`. It is the immutable delivery mode
+    /// of a second answer, persisted with the durable intent and replayed unchanged. It is never
+    /// sent on the guarded pre-stream route.
+    bool activeTerms = false;
+};
+
+/// The one state-aware reading of an End answer (contract 3.60.2). Only `Accepted` retires the
+/// intent; `Pending` keeps it and the ending/Play gate.
+enum class EndAnswerKind {
+    Accepted,
+    /// A 2xx whose body is not a matching `200 Session` in ENDING or a terminal state.
+    Pending,
+    /// A 409 on the guarded route: the session is locked ACTIVE and this intent is refused.
+    Conflict,
+    /// A canonical `200 Error` (`status:false`) or another answer the server refuses outright.
+    Refused,
+    /// A 404 that still needs the authenticated session read before the intent can be retired.
+    NotFound,
+    AuthFailed,
+    Retryable,
+    Aborted,
+};
+
+struct EndAnswer
+{
+    EndAnswerKind kind = EndAnswerKind::Retryable;
+    int statusCode = 0;
+    /// The accepted `Session.state` (`ENDING` or terminal), empty otherwise.
+    QString state;
+
+    bool accepted() const { return kind == EndAnswerKind::Accepted; }
 };
 
 /// `GET /api/sessions/{session_id}/pairing` (`SessionAuthorization`). Short-lived and scoped
@@ -460,6 +507,11 @@ public:
     /// `^SH-[0-9A-HJ-KM-NP-TV-Z]{6}$`.
     static bool isReferenceCode(const QString& reference);
 
+    /// E-01 / Slice 3: the server's canonical `Error` envelope (status:false, matching numeric
+    /// status_code, nonempty error, valid reference). The owned-read reconciliation uses it so a
+    /// bare/proxy 404 is never proof; reference shape alone is never authority.
+    static bool isCanonicalError(const ControlPlaneResult& result);
+
     /// A fresh `Idempotency-Key`: a uuid without braces. `requestSession()` mints one per call when
     /// the caller names none; the facade mints one per Play press and reuses it for every repeat of
     /// that press (A-LC `PREVIOUS_SESSION_ENDING`, ADR-0062 decision 11).
@@ -713,11 +765,37 @@ public:
     void endSession(const QString& sessionId, bool failed, const EndReport& report,
                     Callback callback);
 
+    /// Contract 3.60.2: the same End delivered with a frozen mode. `Protected` posts to
+    /// `/api/sessions/{id}/end-before-stream` with the same lenient body but never the hold
+    /// disclosure bit or the active marker; `Active` posts to `/end` with
+    /// `active_end_confirmed: true`; `Legacy` is `endSession`. Callers replay the mode saved with
+    /// the intent, never recompute it from local state.
+    void endSessionWithDelivery(const QString& sessionId, bool failed, const EndReport& report,
+                                EndDelivery delivery, Callback callback);
+    /// The guarded route alone (`Protected`). Public for tests; the facade uses the mode overload.
+    void endBeforeStream(const QString& sessionId, bool failed, const EndReport& report,
+                         Callback callback);
+    /// The guarded body: exactly `buildEndRequest`, minus the legacy hold disclosure bit (and the
+    /// active marker, which that builder never writes).
+    static QByteArray buildProtectedEndRequest(bool failed, const EndReport& report);
+    /// The `/end` body plus `active_end_confirmed: true` on a fresh active answer.
+    static QByteArray buildActiveEndRequest(bool failed, const EndReport& report);
+    /// The one state-aware reading of an End reply, judged by the `delivery` the sender stamped on
+    /// the result. Matches the Session id, and accepts only the operation's success status (guarded
+    /// 200; `/end` 202 plus the recorded deployed 200) in ENDING or a terminal state; a matching
+    /// pre-ACTIVE/ACTIVE 200, a wrong id, a malformed body or any other 2xx is `Pending`. Only a
+    /// guarded 409 carrying the canonical `Error` envelope is `Conflict`; any other 409 is
+    /// `Refused`. 404 is `NotFound` (the caller reconciles with the authenticated read), 401/403 are
+    /// `AuthFailed`, transport/other are `Retryable`.
+    static EndAnswer classifyEndAnswer(const QString& sessionId,
+                                       const ControlPlaneResult& result);
+
     /// 3.53.0 / ADR-0187 AD-1: the strict pre-stream Cancel. `Confirmed` means the server answered
     /// 2xx, or a 404 was followed by an authoritative read proving the session terminal with
-    /// `CUSTOMER_ENDED`; `CancelLostToActive` is any 409 - the session became ACTIVE first, so only
-    /// the one End dialog may decide; anything else is `Unconfirmed` and the strict journal keeps
-    /// the record for the next launch. This never falls back to `/end`.
+    /// `CUSTOMER_ENDED`; `CancelLostToActive` is a 409 carrying the server's canonical `Error`
+    /// (status:false, matching numeric status_code, nonempty error, valid reference) - the session
+    /// became ACTIVE first, so only the one End dialog may decide; anything else, including a
+    /// bare/malformed 409, is `Unconfirmed` and the strict journal keeps the record. Never `/end`.
     enum class CancelOutcome { Confirmed, Unconfirmed, CancelLostToActive };
     using CancelCallback = std::function<void(CancelOutcome)>;
     /// `POST /api/sessions/{session_id}/cancel`.

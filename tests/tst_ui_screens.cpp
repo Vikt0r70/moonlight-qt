@@ -2290,7 +2290,11 @@ void TstUiScreens::connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed()
     QObject* warningLine = itemNamed(warningContent, QStringLiteral("bootCancelWarningLine"));
     QVERIFY(warningLine);
     QTRY_COMPARE(warningLine->property("text").toString(),
-                 QStringLiteral("Your seat will be lost. You won't be charged."));
+                 QStringLiteral("Your seat will be lost."));
+    QObject* warningLineArabic =
+        itemNamed(warningContent, QStringLiteral("bootCancelWarningLineArabic"));
+    QVERIFY2(warningLineArabic, "the warning states the seat loss in Arabic too");
+    QCOMPARE(warningLineArabic->property("text").toString(), QStringLiteral("ستفقد مقعدك."));
 
     // Keep waiting dismisses it and sends nothing.
     QObject* keep = buttonNamed(warningContent, QStringLiteral("bootCancelKeepButton"));
@@ -3415,8 +3419,11 @@ void TstUiScreens::aRecoveredWaitingSeatOffersTheOneEndHold()
     QVERIFY2(connecting.contains(QStringLiteral("objectName: \"endHeldWaitPopup\"")),
              "the release asks first (copy.md § End hold before READY)");
     QVERIFY2(connecting.contains(
-                 QStringLiteral("Ending it gives up your place in line. You were not charged.")),
+                 QStringLiteral("Ending it gives up your place in line.")),
              "a queue wait says what ending it costs");
+    QVERIFY2(connecting.contains(
+                 QStringLiteral("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار.")),
+             "the queue wait states it in Arabic too");
     QVERIFY2(connecting.contains(QStringLiteral(
                  "Ending it stops the hold now. You pay only for the whole minutes held since you "
                  "asked, as far as your balance covers them.")),

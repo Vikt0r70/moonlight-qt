@@ -29,6 +29,10 @@
 #include <QTemporaryDir>
 #include <QTimer>
 
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
+
 #include "seathub/end_outbox.h"
 #include "seathub/teardown_controller.h"
 #include "seathub/teardown_guard.h"
@@ -246,6 +250,296 @@ private slots:
     }
 
     // --- the order is the safety property --------------------------------------------------
+
+    // Contract 3.60.2: new guarded records live in `<session>.protected`, so the old client's root
+    // `*.json` reader enumerates zero of them. The new reader sees one intent, prefers the guarded
+    // form, and reads an old explicit Stop/Hold as protected while a failure report stays legacy.
+    void theOutboxUpgradeKeepsOldReadersBlindAndPrefersTheGuardedRecord()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-upgrade");
+        const QString session = QStringLiteral("s-guarded");
+
+        EndReport stop;
+        stop.hasHold = true;
+        stop.hold = false;
+        QVERIFY(outbox.put(session, account, false, stop, EndDelivery::Protected));
+
+        // The old reader: the root, non-recursive, `*.json` only.
+        const QStringList legacyNames = QDir(dir.path()).entryList(
+            {QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+        QVERIFY2(legacyNames.isEmpty(), "an old reader must enumerate zero guarded records");
+        QVERIFY(outbox.hasQueued(session));
+        QList<EndOutbox::Entry> entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 1);
+        QVERIFY(entries.first().delivery == EndDelivery::Protected);
+
+        // An old explicit Stop/Hold (legacy `.json`, no mode, no active marker) is replayed as
+        // protected, never as a charge-capable `/end`.
+        QVERIFY(outbox.put(session, account, false, stop, EndDelivery::Legacy));
+        entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 1);
+        QVERIFY(entries.first().delivery == EndDelivery::Protected);
+
+        // A fresh active answer wins over the ambiguous sibling, and is one intent.
+        EndReport active = stop;
+        active.activeTerms = true;
+        QVERIFY(outbox.put(session, account, false, active, EndDelivery::Active));
+        entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 1);
+        QVERIFY(entries.first().delivery == EndDelivery::Active);
+        QVERIFY(entries.first().report.activeTerms);
+        QCOMPARE(entries.first().supersededPaths.size(), 1);
+
+        // Acceptance retires both forms for that intent.
+        outbox.removeEntry(entries.first());
+        QVERIFY(!outbox.hasQueued(session));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(session + QStringLiteral(".json"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(session + QStringLiteral(".protected"))));
+    }
+
+    void activeOutboxTermsRequireTheGuardedWriterShape_data()
+    {
+        QTest::addColumn<QString>("suffix");
+        QTest::addColumn<QString>("mode");
+        QTest::newRow("protected-mode") << QStringLiteral(".protected") << QStringLiteral("protected");
+        QTest::newRow("root-json") << QStringLiteral(".json") << QStringLiteral("active");
+    }
+
+    void activeOutboxTermsRequireTheGuardedWriterShape()
+    {
+        QFETCH(QString, suffix);
+        QFETCH(QString, mode);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString account = QStringLiteral("acct-upgrade");
+        const QString session = QStringLiteral("s-guarded");
+        QFile file(QDir(dir.path()).filePath(session + suffix));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const QByteArray bytes = QJsonDocument(QJsonObject{
+            {QStringLiteral("account_id"), account},
+            {QStringLiteral("session_id"), session},
+            {QStringLiteral("delivery"), mode},
+            {QStringLiteral("active_end_confirmed"), true},
+            {QStringLiteral("report"), QJsonObject{{QStringLiteral("hold"), true}}},
+        }).toJson(QJsonDocument::Compact);
+        QCOMPARE(file.write(bytes), bytes.size());
+        file.close();
+
+        const auto entries = EndOutbox(dir.path()).entriesForAccount(account);
+        QCOMPARE(entries.size(), 1);
+        QCOMPARE(static_cast<int>(entries.first().delivery), static_cast<int>(EndDelivery::Protected));
+        QVERIFY(!entries.first().report.activeTerms);
+    }
+
+    // ADR-0203 / Slice 3: an unmarked historical root `.json` is classified by its Hold answer
+    // (`hasHold`), never by `failed`. A no-choice End (failure or not) stays Legacy; an explicit
+    // Stop or Hold stays guarded regardless of `failed`, and never gains active terms.
+    void unmarkedHistoricalRecordsClassifyByHoldNotFailure()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-hist");
+
+        const auto entryFor = [&](const QString& id) {
+            for (const EndOutbox::Entry& entry : outbox.entriesForAccount(account)) {
+                if (entry.sessionId == id) {
+                    return entry;
+                }
+            }
+            return EndOutbox::Entry();
+        };
+
+        // New no-choice Legacy (failed false and true) reloads on `/end`.
+        QVERIFY(outbox.put(QStringLiteral("s-legacy-ok"), account, false, EndReport(),
+                           EndDelivery::Legacy));
+        QVERIFY(outbox.put(QStringLiteral("s-legacy-failed"), account, true, EndReport(),
+                           EndDelivery::Legacy));
+        QVERIFY(entryFor(QStringLiteral("s-legacy-ok")).delivery == EndDelivery::Legacy);
+        QVERIFY(entryFor(QStringLiteral("s-legacy-failed")).delivery == EndDelivery::Legacy);
+
+        // Historical unmarked records: the `hold` key's presence, not `failed`, decides the route.
+        const auto seed = [&](const QString& id, bool failed, const QJsonValue& hold) {
+            QJsonObject report;
+            if (!hold.isNull()) {
+                report.insert(QStringLiteral("hold"), hold);
+            }
+            QJsonObject object;
+            object.insert(QStringLiteral("account_id"), account);
+            object.insert(QStringLiteral("session_id"), id);
+            object.insert(QStringLiteral("failed"), failed);
+            object.insert(QStringLiteral("report"), report);
+            QFile file(QDir(dir.path()).filePath(id + QStringLiteral(".json")));
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return false;
+            }
+            file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+            return true;
+        };
+        QVERIFY(seed(QStringLiteral("s-hold-failed"), true, QJsonValue(true)));
+        QVERIFY(seed(QStringLiteral("s-stop-failed"), true, QJsonValue(false)));
+        QVERIFY(seed(QStringLiteral("s-stop-ok"), false, QJsonValue(false)));
+        QVERIFY(seed(QStringLiteral("s-nochoice-ok"), false, QJsonValue(QJsonValue::Null)));
+
+        QVERIFY(entryFor(QStringLiteral("s-hold-failed")).delivery == EndDelivery::Protected);
+        QVERIFY(entryFor(QStringLiteral("s-stop-failed")).delivery == EndDelivery::Protected);
+        QVERIFY(entryFor(QStringLiteral("s-stop-ok")).delivery == EndDelivery::Protected);
+        QVERIFY(entryFor(QStringLiteral("s-nochoice-ok")).delivery == EndDelivery::Legacy);
+        QVERIFY(!entryFor(QStringLiteral("s-hold-failed")).report.activeTerms);
+        QVERIFY(!entryFor(QStringLiteral("s-hold-failed")).report.holdMinimumDisclosed);
+    }
+
+    // WR-01 / Slice 3: matched siblings are removed before the winner; a failed sibling cleanup
+    // retains the winner and reports failure. An absent sibling is not a failure; a replaced one is
+    // never deleted.
+    void removeIfMatchesRetainsTheWinnerWhenSiblingCleanupFails_data()
+    {
+        QTest::addColumn<QString>("blocked");
+        QTest::newRow("held-sibling") << QStringLiteral("sibling");
+        QTest::newRow("replaced-winner") << QStringLiteral("replaced");
+#ifdef Q_OS_WIN
+        QTest::newRow("unreadable-winner") << QStringLiteral("unreadable");
+#endif
+    }
+
+    void removeIfMatchesRetainsTheWinnerWhenSiblingCleanupFails()
+    {
+        QFETCH(QString, blocked);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-two");
+        const QString session = QStringLiteral("s-two");
+
+        EndReport stop;
+        stop.hasHold = true;
+        stop.hold = false;
+        QVERIFY(outbox.put(session, account, false, stop, EndDelivery::Legacy));
+        QVERIFY(outbox.put(session, account, false, stop, EndDelivery::Protected));
+
+        QList<EndOutbox::Entry> entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 1);
+        const EndOutbox::Entry winner = entries.first();
+        QVERIFY(winner.path.endsWith(QStringLiteral(".protected")));
+        QCOMPARE(winner.supersededPaths.size(), 1);
+
+        if (blocked == QStringLiteral("replaced")) {
+            EndReport hold = stop;
+            hold.hold = true;
+            QVERIFY(outbox.put(session, account, false, hold, EndDelivery::Protected));
+            QVERIFY(!outbox.removeIfMatches(winner));
+            QVERIFY(QFile::exists(winner.path));
+            QVERIFY2(QFile::exists(winner.supersededPaths.first()), "a replaced winner must leave its sibling alone");
+            return;
+        }
+
+#ifdef Q_OS_WIN
+        if (blocked == QStringLiteral("unreadable")) {
+            // QFile's ordinary read handle blocks deletion but permits another reader.
+            // Deny sharing here to exercise the unreadable-winner branch instead.
+            const auto nativePath = QDir::toNativeSeparators(winner.path).toStdWString();
+            const HANDLE held = CreateFileW(nativePath.c_str(), GENERIC_READ, 0, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            QVERIFY(held != INVALID_HANDLE_VALUE);
+            QFile winnerRead(winner.path);
+            const bool unreadable = !winnerRead.open(QIODevice::ReadOnly);
+            winnerRead.close();
+            const bool removed = outbox.removeIfMatches(winner);
+            CloseHandle(held);
+            QVERIFY(unreadable);
+            QVERIFY2(!removed, "a present unreadable winner must report failure");
+            QVERIFY(QFile::exists(winner.path));
+            QVERIFY(QFile::exists(winner.supersededPaths.first()));
+            return;
+        }
+#endif
+
+        // Keep the sibling open: Windows refuses its deletion, so cleanup genuinely fails.
+        QFile sibling(winner.supersededPaths.first());
+        QVERIFY(sibling.open(QIODevice::ReadOnly));
+        QVERIFY2(!outbox.removeIfMatches(winner), "a failed sibling cleanup must report failure");
+        QVERIFY2(QFile::exists(winner.path), "the winner must survive a failed sibling cleanup");
+        sibling.close();
+
+        QVERIFY(outbox.removeIfMatches(winner));
+        QVERIFY(!QFile::exists(winner.path));
+        QVERIFY(!QFile::exists(winner.supersededPaths.first()));
+    }
+
+    // Post-code (disclosed): the writer returns the exact record it wrote, so a caller never has
+    // to rescan by mode. A failed write leaves the out-parameter untouched.
+    void putReturnsTheExactEntryForTheRecordItWrote()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-exact");
+        const QString session = QStringLiteral("s-exact");
+
+        EndReport stop;
+        stop.hasHold = true;
+        stop.hold = false;
+        EndOutbox::Entry written;
+        QVERIFY(outbox.put(session, account, false, stop, EndDelivery::Protected, &written));
+        QVERIFY(written.path.endsWith(QStringLiteral(".protected")));
+        QCOMPARE(written.sessionId, session);
+        QVERIFY(written.delivery == EndDelivery::Protected);
+        QVERIFY(written.report.hasHold);
+        QFile file(written.path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), written.fingerprint);
+
+        EndOutbox::Entry untouched;
+        untouched.sessionId = QStringLiteral("unchanged");
+        QVERIFY(!outbox.put(QString(), account, false, stop, EndDelivery::Protected, &untouched));
+        QCOMPARE(untouched.sessionId, QStringLiteral("unchanged"));
+    }
+
+    // Slice 3 calibration (Task 2): the failed-save fixture must really fail. A predecessor held
+    // open by this process refuses the replacement, the writer's out-parameter stays untouched and
+    // the predecessor's bytes are identical afterwards. If this ever passes, the attached
+    // pre-stream test proves nothing.
+    void putFailsWithoutTouchingAPredecessorHeldOpen()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-held");
+        const QString session = QStringLiteral("s-held");
+
+        EndReport stop;
+        stop.hasHold = true;
+        stop.hold = false;
+        QVERIFY(outbox.put(session, account, false, stop, EndDelivery::Legacy));
+        const QString path = QDir(dir.path()).filePath(session + QStringLiteral(".json"));
+        QByteArray bytes;
+        {
+            QFile seed(path);
+            QVERIFY(seed.open(QIODevice::ReadOnly));
+            bytes = seed.readAll();
+        }
+
+        QFile held(path);
+        QVERIFY(held.open(QIODevice::ReadOnly));
+        EndOutbox::Entry sentinel;
+        sentinel.sessionId = QStringLiteral("unchanged");
+        const bool wrote =
+            outbox.put(session, account, true, EndReport(), EndDelivery::Legacy, &sentinel);
+        QVERIFY2(!wrote, "a held predecessor must refuse the replacement");
+        QCOMPARE(sentinel.sessionId, QStringLiteral("unchanged"));
+        {
+            QFile after(path);
+            QVERIFY(after.open(QIODevice::ReadOnly));
+            QCOMPARE(after.readAll(), bytes);
+        }
+
+        // Releasing it lets the same write succeed, so the failure was the hold and not the write.
+        held.close();
+        QVERIFY(outbox.put(session, account, true, EndReport(), EndDelivery::Legacy));
+    }
 
     void stages_areOrderedDisableThenRemoveThenVerify()
     {
@@ -543,6 +837,40 @@ private slots:
         QCOMPARE(failure.reference, QStringLiteral("SH-4F7KQ2"));
     }
 
+    void unchangedNonterminalOnHttp200_doesNotAdvanceOrComplete()
+    {
+        // Contract 3.60.2: a matching 200 Session is acceptance only in ENDING or a terminal
+        // state. The server's failed-return path can answer the unchanged READY body with HTTP
+        // 200 when the source rig lock defers the credit; the old code advanced on the status
+        // alone, which reported a completed teardown for a session that never moved.
+        TeardownController controller;
+        auto* client = new ControlPlaneClient(&controller);
+        auto* fake = new FakeNetworkAccessManager;
+        client->setNetworkAccessManager(fake);
+        controller.setControlPlane(client);
+        controller.setVerifyIntervalMs(1);
+
+        fake->statuses = { 200, 200 };
+        fake->bodies = { sessionBody(QStringLiteral("READY")),
+                         sessionBody(QStringLiteral("READY")) };
+
+        QSignalSpy completed(&controller, &TeardownController::teardownCompleted);
+        QSignalSpy failed(&controller, &TeardownController::teardownFailed);
+        QSignalSpy stages(&controller, &TeardownController::stageEntered);
+
+        controller.teardown(QString::fromLatin1(kSessionId), QString::fromLatin1(kClientUuid));
+
+        QTRY_VERIFY_WITH_TIMEOUT(fake->calls >= 1, 5000);
+        QTest::qWait(30);
+        QCOMPARE(completed.count(), 0);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(controller.stage(), TeardownStage::Disable);
+        for (const QList<QVariant>& emission : stages) {
+            QVERIFY2(emission.at(0).toInt() < static_cast<int>(TeardownStage::Unpair),
+                     "an unchanged nonterminal 200 must not advance the teardown");
+        }
+    }
+
     void unreachableControlPlane_waitsRatherThanGuessing()
     {
         TeardownController controller;
@@ -566,6 +894,43 @@ private slots:
         QCOMPARE(failed.count(), 0);
         QCOMPARE(completed.count(), 0);
         QVERIFY2(fake->calls > 2, "the controller must keep verifying, not give up after one try");
+    }
+
+    void aVerifyReadMustBe200SameIdAndTerminal_data()
+    {
+        QTest::addColumn<int>("firstVerifyStatus");
+        QTest::addColumn<QByteArray>("firstVerifyBody");
+        QTest::newRow("bare-404") << 404 << QByteArray();
+        QTest::newRow("wrong-id") << 200
+            << sessionBodyFor(QStringLiteral("11111111-2222-3333-4444-555555555555"),
+                              QStringLiteral("COMPLETED"));
+    }
+
+    void aVerifyReadMustBe200SameIdAndTerminal()
+    {
+        QFETCH(int, firstVerifyStatus);
+        QFETCH(QByteArray, firstVerifyBody);
+        TeardownController controller;
+        auto* client = new ControlPlaneClient(&controller);
+        auto* fake = new FakeNetworkAccessManager;
+        client->setNetworkAccessManager(fake);
+        controller.setControlPlane(client);
+        controller.setVerifyIntervalMs(1);
+        controller.setTeardownGraceMs(10000);
+
+        fake->statuses = {202, firstVerifyStatus, 200, 200};
+        fake->bodies = {sessionBody(QStringLiteral("ENDING")), firstVerifyBody,
+                        sessionBodyFor(QStringLiteral("11111111-2222-3333-4444-555555555555"),
+                                       QStringLiteral("COMPLETED")),
+                        sessionBody(QStringLiteral("ENDING"))};
+        QSignalSpy failed(&controller, &TeardownController::teardownFailed);
+        QSignalSpy completed(&controller, &TeardownController::teardownCompleted);
+        controller.teardown(QString::fromLatin1(kSessionId), QString::fromLatin1(kClientUuid));
+
+        QTRY_VERIFY(fake->calls > 3 || !failed.isEmpty() || !completed.isEmpty());
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(completed.count(), 0);
+        QVERIFY(fake->calls > 3);
     }
 
     void emptySessionId_failsImmediately()

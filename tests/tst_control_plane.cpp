@@ -1110,9 +1110,9 @@ private slots:
     }
 
     // 3.53.0 / ADR-0187 AD-1: Connecting's Cancel is its own route, never `/end`. A 2xx confirms;
-    // any 409 means the session became ACTIVE first (CancelLostToActive, the facade then opens the
-    // one End dialog); a 404 is only a confirmation once the authoritative read proves the session
-    // over - never on a blind 404.
+    // a canonical 409 means the session became ACTIVE first (CancelLostToActive, the facade then
+    // opens the one End dialog); a 404 is only a confirmation once the authoritative read proves
+    // the session over - never on a blind 404.
     void cancelSession_postsToTheCancelRouteAndConfirmsOn200()
     {
         ControlPlaneClient client;
@@ -1137,14 +1137,19 @@ private slots:
         QCOMPARE(fake->paths.size(), 1);
     }
 
-    void cancelSession_mapsAny409ToCancelLostToActiveAndNeverPostsEnd()
+    void cancelSession_mapsACanonical409ToCancelLostToActiveAndNeverPostsEnd()
     {
         ControlPlaneClient client;
         auto* fake = new FakeNetworkAccessManager;
         client.setNetworkAccessManager(fake);
         fake->status = 409;
-        fake->body = refusedBody(QStringLiteral("You already have a session running."),
-                                 QStringLiteral("SH-4K2XQ1"));
+        QJsonObject conflictBody;
+        conflictBody.insert(QStringLiteral("status_code"), 409);
+        conflictBody.insert(QStringLiteral("status"), false);
+        conflictBody.insert(QStringLiteral("error"),
+                            QStringLiteral("You already have a session running."));
+        conflictBody.insert(QStringLiteral("reference"), QStringLiteral("SH-4K2XQ1"));
+        fake->body = QJsonDocument(conflictBody).toJson(QJsonDocument::Compact);
 
         ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::Confirmed;
         bool called = false;
@@ -1223,6 +1228,129 @@ private slots:
         for (const QString& path : fake->paths) {
             QVERIFY2(!path.endsWith(QStringLiteral("/end")), "a 404 must never fall back to /end");
         }
+    }
+
+    // E-02 / CR-02 (Slice 2): only the server's canonical `Error` is a real 409. A bare/HTML 409, a
+    // non-boolean status, a missing or wrong numeric status_code, or a missing/invalid reference
+    // must not be read as "the session became ACTIVE".
+    void cancelSession_treatsANonCanonical409AsUnconfirmed_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("empty") << QByteArray();
+        QTest::newRow("html") << QByteArrayLiteral("<html>conflict</html>");
+        QTest::newRow("status true") << QByteArrayLiteral("{\"status\":true}");
+        QTest::newRow("missing status_code")
+            << QByteArrayLiteral("{\"status\":false,\"error\":\"x\",\"reference\":\"SH-4K2XQ1\"}");
+        QTest::newRow("wrong status_code")
+            << QByteArrayLiteral("{\"status_code\":200,\"status\":false,\"error\":\"x\","
+                                 "\"reference\":\"SH-4K2XQ1\"}");
+        QTest::newRow("missing reference")
+            << QByteArrayLiteral("{\"status_code\":409,\"status\":false,\"error\":\"x\"}");
+        QTest::newRow("bad reference")
+            << QByteArrayLiteral("{\"status_code\":409,\"status\":false,\"error\":\"x\","
+                                 "\"reference\":\"sh-4k2xq1\"}");
+    }
+
+    void cancelSession_treatsANonCanonical409AsUnconfirmed()
+    {
+        QFETCH(QByteArray, body);
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 409;
+        fake->body = body;
+
+        ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::CancelLostToActive;
+        bool called = false;
+        client.cancelSession(QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111"),
+                             [&](ControlPlaneClient::CancelOutcome answer) {
+                                 outcome = answer;
+                                 called = true;
+                             });
+        QTRY_VERIFY(called);
+        QVERIFY2(outcome == ControlPlaneClient::CancelOutcome::Unconfirmed,
+                 "a non-canonical 409 must not report CancelLostToActive");
+        QCOMPARE(fake->paths.size(), 1);
+        QVERIFY2(!fake->lastPath.endsWith(QStringLiteral("/end")), "Cancel never falls back to /end");
+    }
+
+    // E-02 / CR-02 (Slice 2): the decoder is route-aware and requires the canonical envelope. Only
+    // the guarded route's canonical 409 is the locked-ACTIVE conflict; a 2xx is acceptance only at
+    // that operation's success status (guarded 200; /end 202 plus the recorded deployed 200) with a
+    // same-ID ENDING/terminal body.
+    void endAnswerIsRouteAwareAndRequiresTheCanonicalEnvelope()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+        const auto sessionBody = [&](const char* state) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), sessionId);
+            body.insert(QStringLiteral("state"), QLatin1String(state));
+            return QJsonDocument(body).toJson(QJsonDocument::Compact);
+        };
+        const QByteArray canonical409 = QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"The session is active.\","
+            "\"reference\":\"SH-4F7KQ2\"}");
+
+        const auto judged = [&](EndDelivery delivery, int status, const QByteArray& body) {
+            ControlPlaneClient client;
+            auto* fake = new FakeNetworkAccessManager;
+            client.setNetworkAccessManager(fake);
+            fake->status = status;
+            fake->body = body;
+            ControlPlaneResult captured;
+            bool called = false;
+            client.endSessionWithDelivery(
+                sessionId, false, EndReport(), delivery,
+                [&](const ControlPlaneResult& result) {
+                    captured = result;
+                    called = true;
+                });
+            for (int i = 0; i < 500 && !called; ++i) {
+                QTest::qWait(10);
+            }
+            return ControlPlaneClient::classifyEndAnswer(sessionId, captured).kind;
+        };
+
+        // A canonical guarded 409 is the conflict; the same body on /end is only a refusal.
+        QCOMPARE(judged(EndDelivery::Protected, 409, canonical409), EndAnswerKind::Conflict);
+        QCOMPARE(judged(EndDelivery::Legacy, 409, canonical409), EndAnswerKind::Refused);
+        // Non-canonical guarded 409s are never the conflict.
+        QCOMPARE(judged(EndDelivery::Protected, 409, QByteArray()), EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::Protected, 409, QByteArrayLiteral("<html>409</html>")),
+                 EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::Protected, 409, QByteArrayLiteral("{\"status\":true}")),
+                 EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::Protected, 409,
+                        QByteArrayLiteral("{\"status_code\":200,\"status\":false,\"error\":\"x\","
+                                          "\"reference\":\"SH-4F7KQ2\"}")),
+                 EndAnswerKind::Refused);
+        // Route-specific success status.
+        QCOMPARE(judged(EndDelivery::Protected, 200, sessionBody("ENDING")), EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::Protected, 202, sessionBody("ENDING")), EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::Protected, 201, sessionBody("CANCELLED")), EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::Legacy, 202, sessionBody("ENDING")), EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("CANCELLED")), EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::Legacy, 201, sessionBody("ENDING")), EndAnswerKind::Pending);
+        // Unchanged matching states stay pending; the existing 2xx Error refusal lane is preserved.
+        QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("ACTIVE")), EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("READY")), EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::Legacy, 200,
+                        QByteArrayLiteral("{\"status_code\":200,\"status\":false,\"error\":\"x\","
+                                          "\"reference\":\"SH-4F7KQ2\"}")),
+                 EndAnswerKind::Refused);
+    }
+
+    // ADR-0008: the reference shape is the frozen alphabet; shape alone is never authority, but a
+    // lookalike must be rejected before the envelope can be trusted.
+    void referenceCodeMatchesTheFrozenAlphabet()
+    {
+        QVERIFY(ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQ2")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQI")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQO")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("sh-4f7kq2")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQ")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQ22")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQ2X")));
     }
 
     // ADR-0187 AD-2: End hold posts only the hold route.
@@ -1659,6 +1787,139 @@ private slots:
         });
         QTRY_VERIFY(called);
         QCOMPARE(fake->lastBody, QByteArrayLiteral("{\"hold\":true}"));
+    }
+
+    // H13/H14 Slice 3: the guarded pre-stream End has its own route and must never carry the legacy
+    // disclosure bit that older builds minted when a question was relabeled. The protected route
+    // also never carries the fresh active-confirmation marker.
+    void protectedEndPostsTheGuardedRouteWithoutLegacyMarkers()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+
+        EndReport hold;
+        hold.hasHold = true;
+        hold.hold = true;
+        hold.holdMinutes = 30;
+        hold.holdMinimumDisclosed = true;
+
+        const QJsonObject protectedBody =
+            QJsonDocument::fromJson(ControlPlaneClient::buildProtectedEndRequest(false, hold)).object();
+        QCOMPARE(protectedBody.value(QStringLiteral("hold")).toBool(), true);
+        QCOMPARE(protectedBody.value(QStringLiteral("hold_minutes")).toInt(), 30);
+        QVERIFY2(!protectedBody.contains(QStringLiteral("hold_minimum_disclosed")),
+                 "the protected route must drop the pre-H13 disclosure bit");
+        QVERIFY2(!protectedBody.contains(QStringLiteral("active_end_confirmed")),
+                 "the protected route is not a fresh active confirmation");
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        QJsonObject accepted;
+        accepted.insert(QStringLiteral("id"), sessionId);
+        accepted.insert(QStringLiteral("state"), QStringLiteral("CANCELLED"));
+        fake->status = 200;
+        fake->body = QJsonDocument(accepted).toJson(QJsonDocument::Compact);
+
+        bool called = false;
+        client.endBeforeStream(sessionId, false, hold, [&](const ControlPlaneResult& result) {
+            QVERIFY(result.ok);
+            called = true;
+        });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastPath,
+                 QStringLiteral("/api/sessions/%1/end-before-stream").arg(sessionId));
+        const QJsonObject posted = QJsonDocument::fromJson(fake->lastBody).object();
+        QVERIFY(!posted.contains(QStringLiteral("hold_minimum_disclosed")));
+        QVERIFY(!posted.contains(QStringLiteral("active_end_confirmed")));
+    }
+
+    // A fresh second answer after an ACTIVE conflict is a new, explicit confirmation. It travels on
+    // the ordinary `/end` route with the confirmation marker, and never with the legacy disclosure
+    // bit of its own.
+    void activeEndCarriesOnlyTheFreshConfirmationMarker()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+
+        EndReport stop;
+        stop.activeTerms = true;
+        stop.hasHold = true;
+        stop.hold = false;
+
+        const QJsonObject activeBody =
+            QJsonDocument::fromJson(ControlPlaneClient::buildActiveEndRequest(false, stop)).object();
+        QCOMPARE(activeBody.value(QStringLiteral("active_end_confirmed")).toBool(), true);
+        QCOMPARE(activeBody.value(QStringLiteral("hold")).toBool(), false);
+        QVERIFY(!activeBody.contains(QStringLiteral("active_terms")));
+        QVERIFY(!activeBody.contains(QStringLiteral("hold_minimum_disclosed")));
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        QJsonObject accepted;
+        accepted.insert(QStringLiteral("id"), sessionId);
+        accepted.insert(QStringLiteral("state"), QStringLiteral("CANCELLED"));
+        fake->status = 200;
+        fake->body = QJsonDocument(accepted).toJson(QJsonDocument::Compact);
+
+        bool called = false;
+        client.endSessionWithDelivery(
+            sessionId, false, stop, EndDelivery::Active,
+            [&](const ControlPlaneResult& result) {
+                QVERIFY(result.ok);
+                called = true;
+            });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/%1/end").arg(sessionId));
+        const QJsonObject posted = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(posted.value(QStringLiteral("active_end_confirmed")).toBool(), true);
+        QVERIFY(!posted.contains(QStringLiteral("hold_minimum_disclosed")));
+    }
+
+    // The one completion rule: an unchanged non-terminal Session in a matching 200 is pending, not
+    // acceptance. ENDING and every terminal state are accepted; another id or a malformed body is
+    // not.
+    void endAnswerAcceptsOnlyMatchingEndingOrTerminalSessions()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+
+        const auto answerFor = [&](const QString& id, const QString& state) {
+            ControlPlaneResult result;
+            result.ok = true;
+            result.statusCode = 200;
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), id);
+            body.insert(QStringLiteral("state"), state);
+            result.body = body;
+            return ControlPlaneClient::classifyEndAnswer(sessionId, result);
+        };
+
+        QCOMPARE(answerFor(sessionId, QStringLiteral("READY")).kind, EndAnswerKind::Pending);
+        QCOMPARE(answerFor(sessionId, QStringLiteral("ACTIVE")).kind, EndAnswerKind::Pending);
+        QCOMPARE(answerFor(sessionId, QStringLiteral("ENDING")).kind, EndAnswerKind::Accepted);
+        QCOMPARE(answerFor(sessionId, QStringLiteral("CANCELLED")).kind, EndAnswerKind::Accepted);
+        QCOMPARE(answerFor(sessionId, QStringLiteral("COMPLETED")).kind, EndAnswerKind::Accepted);
+        QCOMPARE(answerFor(QStringLiteral("other-session"), QStringLiteral("CANCELLED")).kind,
+                 EndAnswerKind::Pending);
+
+        ControlPlaneResult malformed;
+        malformed.ok = true;
+        malformed.statusCode = 200;
+        malformed.body = QJsonObject();
+        QCOMPARE(ControlPlaneClient::classifyEndAnswer(sessionId, malformed).kind,
+                 EndAnswerKind::Pending);
+
+        ControlPlaneResult conflict;
+        conflict.statusCode = 409;
+        conflict.ok = false;
+        conflict.delivery = EndDelivery::Protected;
+        QJsonObject conflictBody;
+        conflictBody.insert(QStringLiteral("status_code"), 409);
+        conflictBody.insert(QStringLiteral("status"), false);
+        conflictBody.insert(QStringLiteral("error"), QStringLiteral("The session is active."));
+        conflictBody.insert(QStringLiteral("reference"), QStringLiteral("SH-4F7KQ2"));
+        conflict.body = conflictBody;
+        QCOMPARE(ControlPlaneClient::classifyEndAnswer(sessionId, conflict).kind,
+                 EndAnswerKind::Conflict);
     }
 
     // UD-04 O01: a customer's own quit - a Cancel, an End session press, or the in-stream quit

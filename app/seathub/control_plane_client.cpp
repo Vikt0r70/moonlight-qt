@@ -773,6 +773,9 @@ ControlPlaneResult ControlPlaneClient::classify(int httpStatus, const QByteArray
         const QJsonValue status = object.value(QStringLiteral("status"));
         if (!status.isUndefined() && (!status.isBool() || !status.toBool())) {
             result.ok = false;
+            // Kept so an End answer can tell a canonical `200 Error` from a malformed body
+            // without treating every 2xx as acceptance (contract 3.60.2).
+            result.body = object;
             result.error = object.value(QStringLiteral("error")).toString();
             result.reference = object.value(QStringLiteral("reference")).toString();
             result.failure = object.value(QStringLiteral("failure")).toString();
@@ -794,6 +797,8 @@ ControlPlaneResult ControlPlaneClient::classify(int httpStatus, const QByteArray
     // Non-2xx: the `Error` schema is the documented shape for every one of these, including
     // 402 (balance under the floor), 409 (no host / already a live session) and 429.
     result.ok = false;
+    // E-02/CR-02: keep the raw envelope so a 409 is judged canonical, never by status alone.
+    result.body = object;
     result.error = object.value(QStringLiteral("error")).toString();
     result.reference = object.value(QStringLiteral("reference")).toString();
     result.failure = object.value(QStringLiteral("failure")).toString();
@@ -888,6 +893,14 @@ QByteArray ControlPlaneClient::buildEndRequest(bool failed, const EndReport& rep
                           report.holdMinutes > 0 ? QJsonValue(report.holdMinutes)
                                                  : QJsonValue(QStringLiteral("no_limit")));
         }
+        // 08-09 (H11, ADR-0203 AM-3): `hold_minimum_disclosed: true` is the one thing that makes this
+        // Hold pay the stream's five-minute minimum, and it says only that the dialog drew the
+        // active-stream cost line before the answer. Written only on a true Hold: a Stop, a generic
+        // answer, a legacy record and a pre-stream answer omit it, so old intents can never become
+        // chargeable. An older server ignores the unknown member.
+        if (report.hold && report.holdMinimumDisclosed) {
+            object.insert(QStringLiteral("hold_minimum_disclosed"), true);
+        }
         return QJsonDocument(object).toJson(QJsonDocument::Compact);
     }
     QJsonObject object;
@@ -926,6 +939,135 @@ QByteArray ControlPlaneClient::buildEndRequest(bool failed, const EndReport& rep
         object.insert(QStringLiteral("hold"), report.hold);
     }
     return QJsonDocument(object).toJson(QJsonDocument::Compact);
+}
+
+QByteArray ControlPlaneClient::buildProtectedEndRequest(bool failed, const EndReport& report)
+{
+    // Contract 3.60.2: the guarded route parses the same lenient SessionEndRequest, but a legacy
+    // disclosure bit can never authorize a priced answer - it predates the protection against a
+    // stale press. The active marker is likewise never sent here: only a fresh answer on `/end`
+    // carries it. An empty body (a free Stop) stays empty.
+    EndReport protectedReport = report;
+    protectedReport.holdMinimumDisclosed = false;
+    protectedReport.activeTerms = false;
+    return buildEndRequest(failed, protectedReport);
+}
+
+QByteArray ControlPlaneClient::buildActiveEndRequest(bool failed, const EndReport& report)
+{
+    // A fresh second answer, already given while the server's ACTIVE word applied, is the one
+    // request allowed to carry `active_end_confirmed`. A failure report is not consent, so it is
+    // never upgraded here.
+    if (failed && !report.customerQuit) {
+        return buildEndRequest(failed, report);
+    }
+    const QByteArray base = buildEndRequest(failed, report);
+    QJsonObject object = base.isEmpty() ? QJsonObject() : QJsonDocument::fromJson(base).object();
+    object.insert(QStringLiteral("active_end_confirmed"), true);
+    return QJsonDocument(object).toJson(QJsonDocument::Compact);
+}
+
+namespace {
+
+// E-02/CR-02: the server's `Error` is `{status:false, status_code:<http>, error, reference}`. A
+// bare/HTML/proxy 409, one with a non-boolean or true status, a wrong/missing numeric status_code,
+// an empty error, or a reference that fails the frozen shape is not proof of the server's refusal.
+bool isCanonicalErrorEnvelope(const ControlPlaneResult& result)
+{
+    if (result.body.isEmpty()) {
+        return false;
+    }
+    const QJsonValue status = result.body.value(QStringLiteral("status"));
+    if (!status.isBool() || status.toBool()) {
+        return false;
+    }
+    const QJsonValue statusCode = result.body.value(QStringLiteral("status_code"));
+    if (!statusCode.isDouble() || statusCode.toInt(-1) != result.statusCode) {
+        return false;
+    }
+    if (result.body.value(QStringLiteral("error")).toString().isEmpty()) {
+        return false;
+    }
+    const QString reference = result.body.value(QStringLiteral("reference")).toString();
+    return ControlPlaneClient::isReferenceCode(reference);
+}
+
+} // namespace
+
+bool ControlPlaneClient::isCanonicalError(const ControlPlaneResult& result)
+{
+    return isCanonicalErrorEnvelope(result);
+}
+
+EndAnswer ControlPlaneClient::classifyEndAnswer(const QString& sessionId,
+                                                const ControlPlaneResult& result)
+{
+    EndAnswer answer;
+    answer.statusCode = result.statusCode;
+    if (result.wasAborted) {
+        answer.kind = EndAnswerKind::Aborted;
+        return answer;
+    }
+    if (result.statusCode == 0) {
+        answer.kind = EndAnswerKind::Retryable;
+        return answer;
+    }
+    if (result.statusCode == 409) {
+        // E-02/CR-02: only the guarded route AND the server's canonical `Error` body is the
+        // locked-ACTIVE conflict. A bare/intermediary 409, a malformed/mismatched envelope, or any
+        // 409 on `/end` is the refusal surface - it never latches active terms or retires an End.
+        answer.kind = (result.delivery == EndDelivery::Protected
+                       && isCanonicalErrorEnvelope(result))
+                          ? EndAnswerKind::Conflict
+                          : EndAnswerKind::Refused;
+        return answer;
+    }
+    if (result.statusCode == 404) {
+        // Only the authenticated owned-session read may turn this into a retirement; a bare or
+        // malformed 404 is not proof (contract 3.60.2).
+        answer.kind = EndAnswerKind::NotFound;
+        return answer;
+    }
+    if (result.statusCode == 401 || result.statusCode == 403) {
+        answer.kind = EndAnswerKind::AuthFailed;
+        return answer;
+    }
+    if (result.statusCode >= 200 && result.statusCode < 300) {
+        // Pitfall 4: a canonical `200 Error` (`status:false`) is a refusal, not a pending answer.
+        // A 2xx that is not a JSON object is malformed and stays pending (contract 3.60.2).
+        const QJsonValue status = result.body.value(QStringLiteral("status"));
+        if (status.isBool() && !status.toBool()) {
+            answer.kind = EndAnswerKind::Refused;
+            return answer;
+        }
+        // E-02: acceptance requires the operation's own success status. The guarded route accepts
+        // exactly 200; `/end` accepts the contract's 202 and the recorded deployed 200 drift. Any
+        // other 2xx (201, a stray 202 on the guarded route) is not acceptance and stays pending.
+        const bool successStatus =
+            result.delivery == EndDelivery::Protected
+                ? result.statusCode == 200
+                : (result.statusCode == 202 || result.statusCode == 200);
+        if (!successStatus) {
+            answer.kind = EndAnswerKind::Pending;
+            return answer;
+        }
+        SessionInfo session;
+        if (!SessionInfo::parse(result.body, &session) || session.id != sessionId) {
+            answer.kind = EndAnswerKind::Pending;
+            return answer;
+        }
+        if (session.state == QLatin1String("ENDING") || session.isTerminal()) {
+            answer.kind = EndAnswerKind::Accepted;
+            answer.state = session.state;
+            return answer;
+        }
+        // A matching pre-ACTIVE or ACTIVE 200 is the server's unchanged session, not acceptance.
+        answer.kind = EndAnswerKind::Pending;
+        answer.state = session.state;
+        return answer;
+    }
+    answer.kind = EndAnswerKind::Retryable;
+    return answer;
 }
 
 bool ControlPlaneClient::isValidLivenessState(const QString& state)
@@ -1620,6 +1762,50 @@ void ControlPlaneClient::endSession(const QString& sessionId, bool failed, const
          buildEndRequest(failed, report), true, callback);
 }
 
+void ControlPlaneClient::endBeforeStream(const QString& sessionId, bool failed,
+                                         const EndReport& report, Callback callback)
+{
+    send(QStringLiteral("POST"), QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+             + QStringLiteral("/end-before-stream"),
+         buildProtectedEndRequest(failed, report), true,
+         [callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             // E-02/CR-02: stamp the route the answer came from; the classifier is route-aware.
+             ControlPlaneResult stamped = result;
+             stamped.delivery = EndDelivery::Protected;
+             callback(stamped);
+         });
+}
+
+void ControlPlaneClient::endSessionWithDelivery(const QString& sessionId, bool failed,
+                                                const EndReport& report, EndDelivery delivery,
+                                                Callback callback)
+{
+    switch (delivery) {
+    case EndDelivery::Protected:
+        endBeforeStream(sessionId, failed, report, callback);
+        return;
+    case EndDelivery::Active:
+        send(QStringLiteral("POST"), QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+                 + QStringLiteral("/end"),
+             buildActiveEndRequest(failed, report), true,
+             [callback](const ControlPlaneResult& result) {
+                 if (!callback) {
+                     return;
+                 }
+                 ControlPlaneResult stamped = result;
+                 stamped.delivery = EndDelivery::Active;
+                 callback(stamped);
+             });
+        return;
+    case EndDelivery::Legacy:
+        break;
+    }
+    endSession(sessionId, failed, report, callback);
+}
+
 void ControlPlaneClient::cancelSession(const QString& sessionId, CancelCallback callback)
 {
     // ADR-0187 AD-1: a 404 here is not proof the session is over - the old server may not know the
@@ -1637,7 +1823,12 @@ void ControlPlaneClient::cancelSession(const QString& sessionId, CancelCallback 
                  return;
              }
              if (result.statusCode == 409) {
-                 callback(CancelOutcome::CancelLostToActive);
+                 // ADR-0187 AD-1 / E-02: only the server's canonical Error proves the session
+                 // became ACTIVE first. A bare/intermediary or malformed 409 keeps the strict
+                 // record unconfirmed; it never opens the End question on a guess.
+                 callback(isCanonicalErrorEnvelope(result)
+                              ? CancelOutcome::CancelLostToActive
+                              : CancelOutcome::Unconfirmed);
                  return;
              }
              if (result.statusCode >= 200 && result.statusCode < 300) {

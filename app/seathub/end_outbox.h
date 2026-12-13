@@ -19,6 +19,7 @@
 
 #include <functional>
 
+#include <QByteArray>
 #include <QMutex>
 #include <QString>
 #include <QStringList>
@@ -64,18 +65,45 @@ public:
         QString sessionId;
         bool failed = false;
         EndReport report;
+        /// The frozen delivery mode saved with this intent (contract 3.60.2). An old record with
+        /// no mode reads as Protected for a Stop/Hold and Legacy for a failure report.
+        EndDelivery delivery = EndDelivery::Legacy;
+        /// The exact file this entry was read from.
+        QString path;
+        /// The exact bytes read from `path`, so an acceptance reply retires the record it actually
+        /// saw and never a newer replacement written while the reply was in flight.
+        QByteArray fingerprint;
+        /// Other files holding the same intent (a `.json` sibling superseded by `.protected`).
+        /// Acceptance retires these too; conflict retires only this intent.
+        QStringList supersededPaths;
+        /// The bytes read from each `supersededPaths` entry, in the same order.
+        QList<QByteArray> supersededFingerprints;
     };
 
     /// Write (or overwrite) the entry for `sessionId`. Called before the first End POST. Returns
     /// false only when the file could not be written - the caller still sends, but has no durable
     /// record, so it must keep Home unconfirmed and must not report the End as saved: a failure of
     /// the send then reaches the customer through the ordinary failure screen, never a ready Home.
+    ///
+    /// `Protected` and `Active` write `<session>.protected` beside the old `<session>.json`; the
+    /// old reader only lists `*.json`, so it enumerates zero new guarded files. `Legacy` keeps the
+    /// old path and shape exactly.
     bool put(const QString& sessionId, const QString& accountId, bool failed,
-             const EndReport& report);
+             const EndReport& report, EndDelivery delivery = EndDelivery::Legacy,
+             Entry* written = nullptr);
 
-    /// Remove the entry for `sessionId`. Called once the server confirmed the end (2xx) or the
-    /// session is already gone (404).
+    /// Remove every record for `sessionId`, both the old `.json` and the guarded `.protected`.
     void remove(const QString& sessionId);
+
+    /// Remove exactly the files this entry was read from: its own path and any superseded
+    /// sibling. Acceptance uses it to retire one intent without touching another session.
+    void removeEntry(const Entry& entry);
+
+    /// Remove the sent intent only while the file still holds the exact bytes this entry read.
+    /// Returns true when the target was absent or matched; false when a newer replacement is on
+    /// disk. Used by acceptance and by a conflict, so a delayed answer never deletes a newer
+    /// confirmed record (contract 3.60.2).
+    bool removeIfMatches(const Entry& entry);
 
     /// True when an entry for `sessionId` is on disk.
     bool hasQueued(const QString& sessionId) const;
@@ -112,6 +140,7 @@ public:
 
 private:
     QString pathFor(const QString& sessionId) const;
+    QString protectedPathFor(const QString& sessionId) const;
     QString cancelDirectory(const QString& accountId) const;
     QString cancelPathFor(const QString& sessionId, const QString& accountId) const;
 

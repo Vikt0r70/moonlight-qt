@@ -111,6 +111,7 @@ call :suite tst_single_instance
 call :suite tst_reporting_consent
 call :suite tst_end_choice
 call :suite tst_stream_record
+call :suite tst_stream_close
 
 if defined FAILED goto :failed
 

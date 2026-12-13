@@ -568,6 +568,8 @@ public:
 
     /// C-ENDING: is an End saved on disk for the signed-in account?
     bool hasSavedEnd() const;
+    /// The in-memory (undurable) End intent for the signed-in account, if any (test seam).
+    bool hasUnconfirmedEndForAccount() const;
 
     /// The one sign-in (`POST /api/auth/login`, A-ID, `screens.md` §22): the field's raw text and the
     /// password, for a phone and an email alike. The identifier is sent as typed (only surrounding
@@ -814,9 +816,19 @@ private slots:
     void onLivenessWarning();
     /// `finalSession` is the terminal read teardown ended on: the source of the end reason Home shows.
     /// `sessionId` is the session the teardown ran for. One that is no longer the attached session
-    /// is a late step of an ended session and acts on nothing (UD-04 R06).
-    void handleTeardownCompleted(const SessionInfo& finalSession, const QString& sessionId);
-    void handleTeardownFailed(const SeatHubFailure& failure, const QString& sessionId);
+    /// is a late step of an ended session and acts on nothing (UD-04 R06). `token` is the End intent
+    /// the controller observed; only a live token retires that intent's record here.
+    void handleTeardownCompleted(const SessionInfo& finalSession, const QString& sessionId,
+                                 quint64 token = 0);
+    void handleTeardownFailed(const SeatHubFailure& failure, const QString& sessionId,
+                              quint64 token = 0);
+    /// CR-06/B3: every terminal effect of an attached End once teardown proved the session over -
+    /// detach, quality, end text, telemetry, and Home/Play follow-up. A record still owed keeps
+    /// Home ending and Try again waiting; the drain continues it when the last one resolves.
+    void finishAttachedEnd(const SessionInfo& finalSession, const QString& sessionId,
+                           quint64 token);
+    /// B3: flips Home ready when nothing is owed and continues a waiting Try again exactly once.
+    void continueEndOutboxFollowUp(const QString& accountId, quint64 epoch);
     void handlePairingCompleted(const QString& clientUuid);
     void handlePairingFailed(const SeatHubFailure& failure);
 
@@ -844,7 +856,13 @@ private slots:
     /// the server does.
     void handleCredentialRefused();
 
-    void handleTeardownEndAnswered(const QString& sessionId, int statusCode);
+    void handleTeardownEndAnswered(const QString& sessionId, quint64 token, int statusCode,
+                                   int kind, const QString& state);
+    /// Schedule exactly one same-attempt re-ask after the native dialog's `WM_NCDESTROY` has
+    /// cleared its state. A closed question never returns `Opened`; a fresh answer on `/end`
+    /// carries the active confirmation.
+    void scheduleEndReask();
+    void requestDeferredEndReask();
 
 private:
     void setAppState(const QString& state);
@@ -885,12 +903,63 @@ private:
     /// crash-durable and is never presented as such; it only stops Play from allocating while the
     /// server may still hold the session, and it is dropped by the same 2xx/404 answer that drops a
     /// durable record (or by the session's own terminal teardown result).
-    void rememberUnconfirmedEnd(const QString& sessionId, bool failed, const EndReport& report);
+    void rememberUnconfirmedEnd(const QString& sessionId, bool failed, const EndReport& report,
+                                EndDelivery delivery = EndDelivery::Legacy);
+    /// Remember the exact intent the teardown is about to send: the `Entry` returned by the write
+    /// (or the exact entry selected for replay), its account and auth epoch. A delayed answer
+    /// retires only this intent. Passing no entry records the volatile intent only (failed save).
+    void captureSentEndIntent(const QString& sessionId, EndDelivery delivery,
+                              const EndOutbox::Entry* exact = nullptr);
     /// Tries to make the in-memory intent durable again (a repaired directory or a network return).
     /// Returns true once a record exists on disk.
     bool persistUnconfirmedEnd();
     void clearUnconfirmedEnd(const QString& sessionId);
-    bool hasUnconfirmedEndForAccount() const;
+    /// Reply-driven clear: only the volatile intent with this same route, account and auth generation
+    /// may be released, so a newer unsaved answer survives. Terminal cleanup keeps the session-only
+    /// form.
+    void clearUnconfirmedEndForIntent(const QString& sessionId, EndDelivery delivery,
+                                      const QString& accountId, quint64 authEpoch);
+    /// Which consumer produced an End answer: the teardown controller's own POST (`Controller`,
+    /// which verifies on Accepted) or the outbox drain / owned read (`Drain`, which must start the
+    /// observation itself). One handler owns every terminal effect of one intent.
+    enum class EndAnswerOrigin { Controller, Drain, OwnedRead };
+    /// Resolve exactly one End intent (`token`) with `kind`. Accepted retires the sent bytes, clears
+    /// the matching volatile intent and, for an attached guarded End, stops once and - when the
+    /// drain owns the answer - starts the controller's observation. Conflict retires, releases the
+    /// claim and busy wait, and schedules exactly one same-attempt re-ask. NotFound keeps the record.
+    /// `finalSession` is the owned read's own body when it proved the session terminal (or ENDING);
+    /// a null body with Accepted is the canonical missing answer.
+    void resolveEndAnswer(EndAnswerOrigin origin, quint64 token, const QString& sessionId,
+                          EndDelivery delivery, EndAnswerKind kind, const QString& state,
+                          const EndOutbox::Entry* sentEntry,
+                          const SessionInfo* finalSession = nullptr,
+                          const QHash<QString, quint64>* siblingOwners = nullptr);
+    /// The process-local owner of one drain entry at the moment it is sent: the intent token that
+    /// last wrote or claimed this exact disk path, the live token for a volatile (unsaved) intent,
+    /// or 0 for a record this process does not own (a restart replay).
+    quint64 endOutboxSendToken(const EndOutbox::Entry& entry) const;
+    /// True when the reply that carried `sendToken` may still retire these bytes. A newer intent
+    /// that rewrote the same path - even with identical bytes - makes it false; a detached record
+    /// (no live owner) keeps byte-matched retirement, which is all a recovered record has.
+    bool endOutboxReplyOwnsEntry(const EndOutbox::Entry& entry, quint64 sendToken) const;
+    /// Retire exactly the bytes this reply answered. A failed disk removal (a held sibling, a
+    /// locked file) is remembered for cleanup on the existing pace, never re-sent. When
+    /// `siblingOwners` is given, a superseded sibling is removed only while its path still maps to
+    /// the owner snapshotted when the intent was sent; a sibling rewritten under a newer intent is
+    /// left to that intent.
+    bool retireOwnedEndEntry(const EndOutbox::Entry& entry, quint64 sendToken,
+                             const QHash<QString, quint64>* siblingOwners = nullptr);
+    /// CR-07: the same entry with any superseded sibling dropped whose path owner no longer
+    /// matches the snapshot taken when the intent was sent. A null snapshot changes nothing.
+    EndOutbox::Entry endEntryWithOwnedSiblings(
+        const EndOutbox::Entry& entry,
+        const QHash<QString, quint64>* siblingOwners) const;
+    /// CR-05: the captured predecessor is still the exact file this process may retire - same
+    /// account, same path, same bytes and same path owner as the capture.
+    bool capturedEndPredecessorMatchesDisk(const QString& accountId);
+    /// Retry the removals that failed after their reply already resolved the intent. Returns true
+    /// when at least one record was removed by this call.
+    bool retryPendingEndCleanup();
     bool hasUnconfirmedEnd(const QString& sessionId) const;
     /// V-OUTBOX (V42): re-send every saved End for the signed-in account; drop on 2xx/404.
     void drainEndOutbox();
@@ -982,15 +1051,20 @@ private:
     /// CUST-22 / ADR-0176: the customer's one answer for this attempt's End - `hold: true` (Hold for
     /// 5 minutes) or `hold: false` (Stop now). Reachable only from this object's own slots; the
     /// engine adapter's `endChoiceAnswered` reaches `handleEndChoiceAnswered()` below.
-    void adoptEndChoice(bool hold);
+    void adoptEndChoice(const EndChoiceAnswer& answer);
     /// The one answer handler: records the answer, claims the attempt, writes the End to the outbox
     /// and starts its first POST before the local stream is stopped.
-    void handleEndChoiceAnswered(bool hold);
+    void handleEndChoiceAnswered(const EndChoiceAnswer& answer);
     /// TeardownController's post-dispatch handoff: the End POST has been issued on the network
     /// thread, so the local stream may stop now.
-    void handleEndDispatched(const QString& sessionId);
+    void handleEndDispatched(const QString& sessionId, quint64 token);
     /// The claim/save/dispatch half of `handleEndChoiceAnswered()`, idempotent per attempt.
     void dispatchCustomerEnd();
+    /// 08-09 (H11): the one body of `requestEndChoice()`. `serverConfirmedActive` is the server's own
+    /// word that this session is ACTIVE - what `CancelLostToActive` means - so the question draws the
+    /// active-stream cost line even while this client is still connecting. False uses the local
+    /// stream-start fact (`m_streamStarted`) alone.
+    bool askEndChoice(QWindow* owner, bool serverConfirmedActive);
     /// Marks this attempt as the customer's own quit before any report is built (ADR-0170: a
     /// deliberate End is never a failed one). Shared by `interrupt()` and the dialog answer.
     void markCustomerDeliberateEnd();
@@ -1487,6 +1561,70 @@ private:
     bool m_endChoiceHold = false;
     /// ADR-0203: the hold length the answer carried (10/30/60, 0 = no limit, -1 = none read).
     int m_endChoiceHoldMinutes = -1;
+    /// 08-09 (H11, ADR-0203 AM-3): that answer was a Hold given on the question that drew the
+    /// active-stream cost line. Captured beside the length, in the same synchronous answer, so it
+    /// can never be derived later from a stray boolean or a leftover length. Cleared by
+    /// `beginSession()`: it belongs to the one attempt whose dialog disclosed the charge.
+    bool m_endChoiceHoldDisclosed = false;
+    /// 08-09 (H13, contract 3.60.2): the answer was given under the server's own ACTIVE word.
+    /// Captured with the answer, so the fresh second answer can carry `active_end_confirmed`.
+    /// Cleared by `beginSession()`.
+    bool m_endChoiceActiveTerms = false;
+    /// H13: the server refused a guarded End because this attached attempt is locked ACTIVE.
+    /// Every open for the rest of the attempt draws active terms. Cleared by reset, terminal,
+    /// detach or auth change.
+    bool m_activeTermsLatched = false;
+    /// H13: the immutable route saved with this attempt's End intent.
+    EndDelivery m_endDelivery = EndDelivery::Legacy;
+    bool m_endReaskScheduled = false;
+    /// The exact intent handed to the current teardown, read back from disk after its durable
+    /// write. A delayed answer retires only these bytes, so a newer confirmed record survives.
+    EndOutbox::Entry m_sentEndEntry;
+    bool m_hasSentEndEntry = false;
+    QString m_sentEndSessionId;
+    QString m_sentEndAccountId;
+    quint64 m_sentEndAuthEpoch = 0;
+    /// Process-local identity for the End intent currently on the wire. Allocated once when an
+    /// intent is created, preserved across a retry or a memory-to-disk promotion, and echoed by the
+    /// teardown controller so a reply resolves the exact intent that sent it, never the current one.
+    /// Distinct from the on-disk bytes, which cannot tell two identical in-process intents apart.
+    quint64 m_sentEndToken = 0;
+    /// The delivery captured with that intent. The clear sites compare the confirmed intent against
+    /// this, never against `m_endDelivery`: a pre-Play End captures Protected without touching
+    /// `m_endDelivery`, and a later dispatch may overwrite the member before the answer arrives.
+    EndDelivery m_sentEndDelivery = EndDelivery::Legacy;
+    /// Monotonic source for `m_sentEndToken`. Never written to the wire or to disk.
+    quint64 m_intentTokenSeq = 0;
+    /// Outbox path -> the intent token that last wrote or claimed it in this process. A drain reply
+    /// may retire a record only while its path still maps to the token captured when it was sent,
+    /// so a byte-identical replacement written by a newer intent is never deleted by an older
+    /// reply. Cleared by a new `beginSession()`, whose generation owns no earlier intent.
+    QHash<QString, quint64> m_endRecordOwners;
+    /// The intent's sibling ownership snapshot, taken when it is created (controller sends). A
+    /// reply may retire a superseded sibling only while the path still maps to this token.
+    QHash<QString, quint64> m_sentEndSiblingOwners;
+    /// CR-05: the durable record a live volatile intent shadowed. It is never a POST candidate
+    /// while captured; only an authenticated owned read may retire it, and only while its path
+    /// owner and bytes still match this snapshot.
+    struct CapturedEndPredecessor
+    {
+        bool valid = false;
+        EndOutbox::Entry entry;
+        quint64 owner = 0;
+        QString accountId;
+        quint64 authEpoch = 0;
+        QHash<QString, quint64> siblingOwners;
+    };
+    CapturedEndPredecessor m_capturedEndPredecessor;
+    /// Resolved intents whose disk removal failed (a held sibling, a locked file). Cleanup retries on
+    /// the existing drain pace; the record is never POSTed again while it waits here.
+    struct PendingEndCleanup
+    {
+        EndOutbox::Entry entry;
+        quint64 token = 0;
+        QHash<QString, quint64> siblingOwners;
+    };
+    QList<PendingEndCleanup> m_endCleanupPending;
     /// CUST-22 / ADR-0176: one claim and one local stop per answered attempt.
     bool m_endDispatchedForAttempt = false;
     /// ADR-0190 AD-3: the command ids already acted on for the attempt now running, each mapped to
@@ -1630,6 +1768,7 @@ private:
     QString m_unconfirmedEndAccountId;
     bool m_unconfirmedEndFailed = false;
     EndReport m_unconfirmedEndReport;
+    EndDelivery m_unconfirmedEndDelivery = EndDelivery::Legacy;
     /// What pairing returned about this client: the SHA-256 fingerprint of its own certificate,
     /// which is the identity a host-side reader of Sunshine's client list can match to this
     /// client's record. It is the only thing that identifies this client - never the rig's name,

@@ -570,10 +570,24 @@ Item {
             Text {
                 objectName: "bootCancelWarningLine"
                 width: parent.width
-                text: qsTr("Your seat will be lost. You won't be charged.")
+                text: qsTr("Your seat will be lost.")
                 wrapMode: Text.Wrap
                 color: Tokens.foregroundDefault
                 font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "bootCancelWarningLineArabic"
+                width: parent.width
+                text: qsTr("ستفقد مقعدك.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontArabicDefault
                 font.pixelSize: Metrics.fontBody
                 lineHeight: 1.4
             }
@@ -642,7 +656,7 @@ Item {
                 objectName: "endHeldWaitBody"
                 width: parent.width
                 text: root.waitingSeat.startPath === "queue"
-                      ? qsTr("Ending it gives up your place in line. You were not charged.")
+                      ? qsTr("Ending it gives up your place in line.")
                       : qsTr("Ending it stops the hold now. You pay only for the whole minutes held since you asked, as far as your balance covers them.")
                 wrapMode: Text.WordWrap
                 color: Tokens.foregroundMutedDefault
@@ -655,7 +669,7 @@ Item {
                 objectName: "endHeldWaitBodyArabic"
                 width: parent.width
                 text: root.waitingSeat.startPath === "queue"
-                      ? qsTr("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار. لم يتم خصم أي مبلغ منك.")
+                      ? qsTr("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار.")
                       : qsTr("إنهاء الحجز يوقفه الآن. ولا تُحسب عليك إلا الدقائق الكاملة التي مضت منذ طلبك في حدود ما يغطيه رصيدك.")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap

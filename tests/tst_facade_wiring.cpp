@@ -36,6 +36,12 @@
  *   cd tests && qmake tst_facade_wiring.pro && jom && tst_facade_wiring.exe -o tst_facade_wiring-out.txt,txt
  *****************************************************************************/
 
+// 08-09: this suite now includes the end dialog header (whose `SDL.h` would otherwise rename this
+// binary's own `main` to `SDL_main`), so the flag every other SDL-linking suite sets comes first.
+#ifndef SDL_MAIN_HANDLED
+#define SDL_MAIN_HANDLED
+#endif
+
 #include <QtTest>
 #include "seathub/pairing_seam.h"
 #include <QBuffer>
@@ -85,6 +91,7 @@
 #include "seathub/control_plane_client.h"
 #include "seathub/countries.h"
 #include "seathub/duration_text.h"
+#include "seathub/end_choice_dialog.h"
 #include "seathub/engine_session.h"
 #include "seathub/evidence_journal.h"
 #include "seathub/jordan_time.h"
@@ -165,12 +172,16 @@ namespace seathub {
 int g_showEndChoiceCalls = 0;
 int g_dismissEndChoiceCalls = 0;
 bool g_showEndChoiceRefuse = false;
+/// 08-09 (H11): the stream context the last route handed the (stubbed) dialog, so a test can tell
+/// whether it would have drawn the active-stream cost line or the free-ending one.
+bool g_showEndChoiceActive = false;
 /// 04-29 T2: the last answer a route handed the (stubbed) End question, so a test can answer it the
 /// way the dialog does after the customer has chosen.
-std::function<void(bool)> g_endChoiceAnswer;
-bool showEndChoiceOnQtOwner(QWindow*, const std::function<void(bool)>& answer)
+std::function<void(const EndChoiceAnswer&)> g_endChoiceAnswer;
+bool showEndChoiceOnQtOwner(QWindow*, bool activeStream, const std::function<void(const EndChoiceAnswer&)>& answer)
 {
     ++g_showEndChoiceCalls;
+    g_showEndChoiceActive = activeStream;
     g_endChoiceAnswer = answer;
     return !g_showEndChoiceRefuse;
 }
@@ -539,6 +550,7 @@ public:
         QMutexLocker lock(&m_mutex);
         m_endStatus = status;
         m_endBody = body;
+        m_endDefaultBody = (body == QByteArrayLiteral("{\"status\":true}"));
         m_endDelay = delayMs;
     }
 
@@ -625,6 +637,97 @@ public:
         QMutexLocker lock(&m_mutex);
         m_endHoldStatus = status;
         m_endHoldBody = body;
+    }
+
+    /// One answer per `/end` request, in order (both End routes share the request count), so a
+    /// pending 200 on the first send can be followed by an accepted retry while both stay tellable
+    /// apart. Without a queued answer the request uses `answerEnd`'s single status/body as before.
+    void queueEnd(int status, const QByteArray& body = QByteArrayLiteral("{\"status\":true}"))
+    {
+        QMutexLocker lock(&m_mutex);
+        m_endQueue.append(qMakePair(status, body));
+    }
+    /// Hold the `/end` reply for this 1-based End request occurrence until it is released by
+    /// `releaseHeldEndAt`, so two same-byte sends can each be answered at the moment a test picks.
+    void holdEndOccurrence(int occurrence)
+    {
+        QMutexLocker lock(&m_mutex);
+        m_holdEndOccurrences.append(occurrence);
+    }
+    int heldEndCount()
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_heldEndReplies.size();
+    }
+    /// Every `/end` or `/end-before-stream` request the fake has answered so far, so a test can
+    /// hold the next one without hard-coding how many earlier teardown attempts sent.
+    int endRequestCount()
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_endRequests;
+    }
+    /// Finish the held End reply at `index` (0 is the first one held), on its own thread.
+    void releaseHeldEndAt(int index)
+    {
+        FakeReply* reply = nullptr;
+        {
+            QMutexLocker lock(&m_mutex);
+            if (index < 0 || index >= m_heldEndReplies.size()) {
+                return;
+            }
+            reply = m_heldEndReplies.at(index);
+        }
+        if (!reply) {
+            return;
+        }
+        QMetaObject::invokeMethod(reply, [reply]() { reply->complete(); }, Qt::QueuedConnection);
+    }
+
+    /// Slice 3 / Task 2: hold the next `GET /api/sessions/{id}` (the owned read a POST 404 is
+    /// reconciled through) until `releaseHeldSessionGetAt(0)`, so a test can inspect the intent,
+    /// Home and Play while the read is in flight and then answer it. One shot: the next owned read
+    /// only, and never a list, a pairing or a verify request. The answer body is the one configured
+    /// when the request arrives (`answerSession`/`answerSessionBody`), exactly as an unheld read.
+    void holdNextSessionGet()
+    {
+        QMutexLocker lock(&m_mutex);
+        m_holdSessionGet = true;
+    }
+    int heldSessionGetCount() const
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_heldSessionGets.size();
+    }
+    QString heldSessionGetPath(int index) const
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_heldSessionGetPaths.value(index);
+    }
+    int heldSessionGetStatus(int index) const
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_heldSessionGetStatuses.value(index);
+    }
+    QByteArray heldSessionGetBody(int index) const
+    {
+        QMutexLocker lock(&m_mutex);
+        return m_heldSessionGetBodies.value(index);
+    }
+    /// Finish the held owned read at `index` (0 is the first one held), on its own thread.
+    void releaseHeldSessionGetAt(int index)
+    {
+        FakeReply* reply = nullptr;
+        {
+            QMutexLocker lock(&m_mutex);
+            if (index < 0 || index >= m_heldSessionGets.size()) {
+                return;
+            }
+            reply = m_heldSessionGets.at(index);
+        }
+        if (!reply) {
+            return;
+        }
+        QMetaObject::invokeMethod(reply, [reply]() { reply->complete(); }, Qt::QueuedConnection);
     }
 
     /// R7 F2: finish the most recent `/end` reply now, on its own thread, so a test can hold an End
@@ -727,6 +830,14 @@ public:
         m_sessionBody = body;
     }
 
+    /// The status every owned `GET /api/sessions/{id}` answers with (default 200). The body comes
+    /// from `answerSession`/`answerSessionBody`, so a canonical or bare 404 can be driven too.
+    void answerSessionReadStatus(int status)
+    {
+        QMutexLocker lock(&m_mutex);
+        m_sessionReadStatus = status;
+    }
+
     /// What a profile list route answers for the page at `cursor` (empty for the first page). `path` is
     /// the route (`/api/sessions`, `/api/wallet/history`, `/api/topup-notices`). Status 0 is a
     /// transport failure. A page nobody answered for is an empty last page.
@@ -810,6 +921,29 @@ public:
     }
 
 protected:
+    /// The reply an End request gets: its queued answer for this occurrence when one was queued,
+    /// held open when this occurrence is in `m_holdEndOccurrences`, so a test can answer two
+    /// identical End sends one at a time.
+    FakeReply* makeEndReply(int status, const QByteArray& body)
+    {
+        QMutexLocker lock(&m_mutex);
+        const int occurrence = m_endRequests;
+        int replyStatus = status;
+        QByteArray replyBody = body;
+        if (!m_endQueue.isEmpty()) {
+            const QPair<int, QByteArray> queued = m_endQueue.takeFirst();
+            replyStatus = queued.first;
+            replyBody = queued.second;
+        }
+        const bool hold = m_holdEndOccurrences.removeOne(occurrence);
+        auto* reply = new FakeReply(replyStatus, replyBody, this, hold ? 600000 : m_endDelay);
+        m_lastEndReply = reply;
+        if (hold) {
+            m_heldEndReplies.append(reply);
+        }
+        return reply;
+    }
+
     QNetworkReply* createRequest(Operation operation, const QNetworkRequest& request,
                                  QIODevice* outgoing) override
     {
@@ -865,6 +999,16 @@ protected:
             sessionBody = m_sessionBody;
             endStatus = m_endStatus;
             endBody = m_endBody;
+            if (m_endDefaultBody) {
+                // Contract 3.60.2: the default answer is the real acceptance shape - a matching
+                // session already CANCELLED. Tests that pin a pending or refused answer pass
+                // their own body.
+                const QString id = path.section(QLatin1Char('/'), -2, -2);
+                QJsonObject accepted;
+                accepted.insert(QStringLiteral("id"), id);
+                accepted.insert(QStringLiteral("state"), QStringLiteral("CANCELLED"));
+                endBody = QJsonDocument(accepted).toJson(QJsonDocument::Compact);
+            }
             qualityStatus = m_qualityStatus;
             qualityBody = m_qualityBody;
             qualityDelay = m_qualityDelay;
@@ -1010,19 +1154,26 @@ protected:
             return reply;
         }
 
+        if (path.endsWith(QLatin1String("/end-before-stream"))) {
+            {
+                QMutexLocker lock(&m_mutex);
+                if (++m_endRequests == 1 && m_endProbe) {
+                    m_endOutboxExistedAtFirstEnd = m_endProbe();
+                }
+                m_endRequestsBySession[path.section(QLatin1Char('/'), 3, 3)] += 1;
+            }
+            return makeEndReply(endStatus, endBody);
+        }
+
         if (path.endsWith(QLatin1String("/end"))) {
             {
                 QMutexLocker lock(&m_mutex);
                 if (++m_endRequests == 1 && m_endProbe) {
                     m_endOutboxExistedAtFirstEnd = m_endProbe();
                 }
+                m_endRequestsBySession[path.section(QLatin1Char('/'), 3, 3)] += 1;
             }
-            auto* reply = new FakeReply(endStatus, endBody, this, m_endDelay);
-            {
-                QMutexLocker lock(&m_mutex);
-                m_lastEndReply = reply;
-            }
-            return reply;
+            return makeEndReply(endStatus, endBody);
         }
         if (path.endsWith(QLatin1String("/evidence"))) {
             return new FakeReply(evidenceStatus, evidenceBody, this);
@@ -1033,9 +1184,48 @@ protected:
         if (path.endsWith(QLatin1String("/pairing")) && pairingCustom) {
             return new FakeReply(pairingStatus, pairingBody, this);
         }
-        if (path.startsWith(QLatin1String("/api/sessions/")) && path.count(QLatin1Char('/')) == 3
-                && !sessionBody.isEmpty()) {
+        if (!isGet && path.startsWith(QLatin1String("/api/sessions/"))
+                && path.count(QLatin1Char('/')) == 3 && !sessionBody.isEmpty()) {
             return new FakeReply(200, sessionBody, this);
+        }
+        if (isGet && path.startsWith(QLatin1String("/api/sessions/"))
+                && path.count(QLatin1Char('/')) == 3) {
+            // The owned session read. A held reply keeps the drain's follow-up GET pending so the
+            // test can see the intent/Home/Play before answering it; otherwise the configured
+            // `answerSession`/`answerSessionBody` (or this session's own terminal default) answers
+            // at once. The default carries the id the path names: a terminal read is proof only for
+            // its own session (CR-06).
+            const QString readSessionId =
+                path.mid(QStringLiteral("/api/sessions/").size());
+            // Before any End for this session it is still live: a poll must not see a terminal
+            // state the server never sent. After its End, the default is the terminal read CR-06
+            // accepts; tests that need another state call `answerSession`/`answerSessionBody`.
+            bool ended = false;
+            {
+                QMutexLocker lock(&m_mutex);
+                ended = m_endRequestsBySession.value(readSessionId, 0) > 0;
+            }
+            const QByteArray readBody = !sessionBody.isEmpty()
+                ? sessionBody
+                : (ended ? terminalSessionBody(readSessionId)
+                         : liveSessionBody(readSessionId));
+            bool hold = false;
+            int readStatus = 200;
+            {
+                QMutexLocker lock(&m_mutex);
+                hold = m_holdSessionGet;
+                m_holdSessionGet = false;
+                readStatus = m_sessionReadStatus;
+            }
+            auto* reply = new FakeReply(readStatus, readBody, this, hold ? 600000 : 0);
+            if (hold) {
+                QMutexLocker lock(&m_mutex);
+                m_heldSessionGets.append(reply);
+                m_heldSessionGetPaths.append(path);
+                m_heldSessionGetStatuses.append(readStatus);
+                m_heldSessionGetBodies.append(readBody);
+            }
+            return reply;
         }
         if (path.endsWith(QLatin1String("/pairing"))) {
             // No host was assigned to this session: the documented refusal, so pairing stops.
@@ -1045,14 +1235,28 @@ protected:
             body.insert(QStringLiteral("reference"), QStringLiteral("SH-9K2XQ1"));
             return new FakeReply(404, QJsonDocument(body).toJson(QJsonDocument::Compact), this);
         }
-        return new FakeReply(200, terminalSessionBody(), this);
+        return new FakeReply(200, terminalSessionBody(QStringLiteral("session")), this);
     }
 
 private:
-    static QByteArray terminalSessionBody()
+    /// The default read before this session's End: a body for no session this facade owns, so an
+    /// ordinary poll neither resolves nor advances the attached session (the historical default).
+    static QByteArray liveSessionBody(const QString&)
     {
         QJsonObject object;
         object.insert(QStringLiteral("id"), QStringLiteral("session"));
+        object.insert(QStringLiteral("state"), QStringLiteral("ACTIVE"));
+        object.insert(QStringLiteral("quality_profile"), QStringLiteral("1080p60"));
+        object.insert(QStringLiteral("minutes_billed"), 0);
+        object.insert(QStringLiteral("reconnect_count"), 0);
+        object.insert(QStringLiteral("requested_at"), QStringLiteral("2026-09-19T00:00:00Z"));
+        return QJsonDocument(object).toJson(QJsonDocument::Compact);
+    }
+
+    static QByteArray terminalSessionBody(const QString& sessionId)
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("id"), sessionId);
         object.insert(QStringLiteral("state"), QStringLiteral("COMPLETED"));
         object.insert(QStringLiteral("quality_profile"), QStringLiteral("1080p60"));
         object.insert(QStringLiteral("minutes_billed"), 7);
@@ -1118,13 +1322,28 @@ private:
     QByteArray m_pairingBody;
     bool m_pairingCustom = false;
     QByteArray m_sessionBody;
+    int m_sessionReadStatus = 200;
     int m_endStatus = 200;
     int m_endDelay = 0;
     FakeReply* m_lastEndReply = nullptr;
     QByteArray m_endBody = QByteArrayLiteral("{\"status\":true}");
+    bool m_endDefaultBody = true;
     std::function<bool()> m_endProbe;
     bool m_endOutboxExistedAtFirstEnd = false;
     int m_endRequests = 0;
+    QHash<QString, int> m_endRequestsBySession;
+    /// One answer per End request occurrence, consumed in order; empty uses `m_endStatus`/`m_endBody`.
+    QList<QPair<int, QByteArray>> m_endQueue;
+    /// 1-based End request occurrences whose reply stays pending until released by the test.
+    QList<int> m_holdEndOccurrences;
+    QList<FakeReply*> m_heldEndReplies;
+    /// Slice 3: one-shot hold for the next owned `GET /api/sessions/{id}`, and the answers it was
+    /// created with, so the test can tell what it released.
+    bool m_holdSessionGet = false;
+    QList<FakeReply*> m_heldSessionGets;
+    QStringList m_heldSessionGetPaths;
+    QList<int> m_heldSessionGetStatuses;
+    QList<QByteArray> m_heldSessionGetBodies;
     int m_evidenceStatus = 200;
     QByteArray m_evidenceBody = QByteArrayLiteral("{\"stored\":1,\"duplicates\":0,\"rejected\":0}");
     int m_qualityStatus = 200;
@@ -1155,6 +1374,14 @@ public:
         lastEndChoiceOwner = owner;
         return !refuseEndChoice;
     }
+    /// 08-09 (H11): the route the facade takes when the server itself confirmed an ACTIVE stream
+    /// (CancelLostToActive). Counted apart so a test can tell the two contexts apart.
+    bool requestEndChoiceConfirmedActive(QWindow* owner) override
+    {
+        ++confirmedActiveRequests;
+        lastConfirmedActiveOwner = owner;
+        return !refuseEndChoice;
+    }
     void stopAfterEndDispatched() override
     {
         // F8: run the caller's check BEFORE the stop is counted, so a stop that preceded the saved
@@ -1173,7 +1400,7 @@ public:
     }
     /// The facade's one answer connection, counted from inside the subclass: `receivers()` is
     /// protected in Qt, so the test asks through the fake.
-    int answerReceiverCount() const { return receivers(SIGNAL(endChoiceAnswered(bool))); }
+    int answerReceiverCount() const { return receivers(SIGNAL(endChoiceAnswered(EndChoiceAnswer))); }
 
 public slots:
     /// ADR-0169/ADR-0176: the slot `seathub::queueEndChoice()` invokes by name on the engine's own
@@ -1186,8 +1413,10 @@ public:
     QStringList comboLetters;
     std::atomic<int> interrupts{0}; // atomic: read from test threads
     std::atomic<int> endChoiceRequests{0};
+    std::atomic<int> confirmedActiveRequests{0};
     std::atomic<int> stops{0};
     QWindow* lastEndChoiceOwner = nullptr;
+    QWindow* lastConfirmedActiveOwner = nullptr;
     /// F8: called at the moment the facade asks for the stop, before the stop is counted.
     std::function<void()> atStop;
     /// 04-28-FIX F1: called from inside `run()`, after the run is recorded, so a test can deliver a
@@ -1741,6 +1970,30 @@ private:
         if (!failure.isEmpty()) {
             body.insert(QStringLiteral("failure"), failure);
         }
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    }
+
+    /// The server's canonical 409 `Error` (E-02/CR-02): a bare/HTML/proxy 409, or this body with a
+    /// wrong/missing `status_code` or reference, is not the guarded conflict.
+    static QByteArray playConflictBody(const QString& sentence, const QString& reference)
+    {
+        QJsonObject body;
+        body.insert(QStringLiteral("status_code"), 409);
+        body.insert(QStringLiteral("status"), false);
+        body.insert(QStringLiteral("error"), sentence);
+        body.insert(QStringLiteral("reference"), reference);
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    }
+
+    /// The server's canonical `Error` for a failed owned read (contract 3.60.2): the envelope the
+    /// drain's reconcile path accepts as proof the session is gone.
+    static QByteArray canonicalErrorBody(int statusCode, const QString& reference)
+    {
+        QJsonObject body;
+        body.insert(QStringLiteral("status_code"), statusCode);
+        body.insert(QStringLiteral("status"), false);
+        body.insert(QStringLiteral("error"), QStringLiteral("No such session."));
+        body.insert(QStringLiteral("reference"), reference);
         return QJsonDocument(body).toJson(QJsonDocument::Compact);
     }
 
@@ -4181,6 +4434,178 @@ private slots:
                  1);
     }
 
+    // --- CR-03 (r4): a drain in flight never reconciles under the next account's token -----------
+
+    void anOldAccountsDetachedEndSurvivesASignInAsAnother()
+    {
+        // CR-03: the 404 reconcile read is launched under whatever credential is current at launch.
+        // A record sent while A was signed in must not be proved gone - and deleted - after B signs
+        // in. A's file keeps its exact bytes; no read goes out for it.
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString accountA = QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        const QString outboxFile = QDir(outboxDir).filePath(QStringLiteral("s-old.json"));
+        QVERIFY(QDir().mkpath(outboxDir));
+        const QByteArray record = QJsonDocument(QJsonObject{
+            { QStringLiteral("account_id"), accountA },
+            { QStringLiteral("session_id"), QStringLiteral("s-old") },
+            { QStringLiteral("failed"), false },
+        }).toJson(QJsonDocument::Compact);
+        {
+            QFile file(outboxFile);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(record);
+        }
+
+        // A's drain sends the record; its End answer is held on the wire until B is signed in.
+        m_fake->answerEnd(404);
+        m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+        QMetaObject::invokeMethod(&client, "onNetworkBack");
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 1, 15000);
+
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+
+        const QByteArray bAccountBody = QByteArrayLiteral(
+            "{\"id\":\"77777777-7777-7777-7777-777777777777\",\"display_name\":\"Omar\","
+            "\"username\":\"omar\",\"email\":\"omar@example.com\",\"phone_e164\":\"+962790000001\","
+            "\"role\":\"customer\",\"signup_stage\":\"complete\",\"email_verified\":true,"
+            "\"phone_verified\":true,\"created_at\":\"2026-09-01T00:00:00Z\"}");
+        m_fake->answerMe(200, bAccountBody);
+        m_fake->answerWallet(200, walletBody(45));
+        m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_for_b\"}"));
+        client.signInWithPassword(QStringLiteral("omar@example.com"), QStringLiteral("irrelevant"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+
+        // The 404 answer now lands and asks for the owned read. The read may stay unlaunched (the
+        // fence) or be held (the pre-fix path); either way nothing may prove A's record gone.
+        m_fake->answerSessionReadStatus(404);
+        m_fake->answerSessionBody(canonicalErrorBody(404, QStringLiteral("SH-0000A1")));
+        m_fake->holdNextSessionGet();
+        m_fake->releaseHeldEndAt(0);
+        QElapsedTimer window;
+        window.start();
+        while (m_fake->heldSessionGetCount() == 0 && window.elapsed() < 1500) {
+            QTest::qWait(25);
+        }
+        if (m_fake->heldSessionGetCount() > 0) {
+            m_fake->releaseHeldSessionGetAt(0);
+        }
+        QTest::qWait(300);
+
+        QFile kept(outboxFile);
+        QVERIFY2(kept.exists(), "another account's sign-in must never delete A's End");
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), record);
+        QVERIFY2(client.homeStatus() != QStringLiteral("ending"),
+                 "A's ending state is not B's");
+    }
+
+    // --- B2 (r1/r4): an owned read that proves the session gone ends the attached attempt --------
+
+    void aProvenAbsentEndAfterTryAgainStartsTheFreshPlayOnce()
+    {
+        // B2: a 404 answer is reconciled by the authenticated owned read. When that read proves the
+        // session missing, the attached attempt must end exactly as the controller's own accepted
+        // completion does: detach, release Try again's wait, and start its one fresh Play.
+        const QString session = QStringLiteral("s-stages");
+        const QString path = QStringLiteral("/api/sessions/s-stages");
+        const QString endPath = path + QStringLiteral("/end-before-stream");
+        const QString playsPath = QStringLiteral("/api/sessions");
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(session, QStringLiteral("ACTIVE"));
+        client.teardown()->setVerifyIntervalMs(1);
+        client.teardown()->setTeardownGraceMs(1);
+        client.beginSession(session);
+        emit engine->displayLaunchError(QStringLiteral("boom"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        client.dismissError();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), session, 15000);
+
+        // The launch-error End is durable and unresolved. Try again waits for it; the next sends
+        // answer READY (still the server's unchanged session), then 404 (owned read).
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-fresh\"}"));
+        m_fake->queueEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"READY\"}"));
+        m_fake->queueEnd(404);
+        m_fake->answerSessionReadStatus(404);
+        m_fake->answerSessionBody(canonicalErrorBody(404, QStringLiteral("SH-0000A1")));
+        m_fake->holdNextSessionGet();
+
+        const int playsBefore = m_fake->countOfPathEndingWith(playsPath);
+        client.retry();
+        QVERIFY(client.retryBusy());
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(playsPath), playsBefore);
+        QVERIFY(client.retryBusy());
+
+        m_fake->releaseHeldSessionGetAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(playsPath), playsBefore + 1, 15000);
+        QVERIFY(!client.hasSavedEnd());
+
+        // A send already on the wire when the read resolves may still land. Count only sends that
+        // start after the outbox is quiet: the resolution must leave no retry loop behind.
+        int endsSettled = m_fake->countOfPathEndingWith(endPath);
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 5000) {
+            QTest::qWait(150);
+            const int now = m_fake->countOfPathEndingWith(endPath);
+            if (now == endsSettled) {
+                break;
+            }
+            endsSettled = now;
+        }
+        QTest::qWait(700);
+        QCOMPARE(m_fake->countOfPathEndingWith(endPath), endsSettled);
+        endStreaming(client, engine);
+    }
+
+    // --- r3 B3 (CR-06): a dispatch notice from another send never stops the live engine ----------
+
+    void aDispatchFromAnotherSendNeverStopsTheLiveEngine()
+    {
+        // CR-06: the dispatch notice identifies the send that produced it. A notice with no token
+        // (a synthetic or stale one) must not stop the live engine; the real send stops it once,
+        // after its POST is on the wire.
+        const QString endPath = QStringLiteral("/api/sessions/s-live/end");
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        WalletTicks ticks;
+        beginStreaming(client, engine, &ticks, 10, 10);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerEnd(200, QByteArrayLiteral("{\"status\":true}"), 300000);
+
+        int postsAtStop = -1;
+        engine->atStop = [&] { postsAtStop = m_fake->countOfPathEndingWith(endPath); };
+
+        const int stopsBefore = engine->stops.load();
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, true});
+        // No event loop runs between the answer and this notice: the real dispatch cannot have
+        // arrived, so any stop here is the notice's own.
+        emit client.teardown()->endDispatched(QStringLiteral("s-live"));
+        QCOMPARE(engine->stops.load(), stopsBefore);
+
+        QTRY_COMPARE_WITH_TIMEOUT(engine->stops.load(), stopsBefore + 1, 15000);
+        QCOMPARE(postsAtStop, 1);
+        m_fake->releaseHeldEnd();
+        QTest::qWait(200);
+        endStreaming(client, engine);
+    }
+
     // --- WR-06: a fresh sign-in's own first session is never dropped for lack of an account id ----
 
     void aFreshSignInsFirstSessionQualityReportIsStoredUnderTheRealAccountId()
@@ -5591,11 +6016,21 @@ private slots:
         noLimit.holdMinutes = 0;
         QVERIFY(outbox.put(QStringLiteral("s-choice-nolimit"), QStringLiteral("acct-choice"), false, noLimit));
 
+        // 08-09 (H11, ADR-0203 AM-3): the disclosure round-trips beside the length, so a replay of this
+        // End keeps the minimum the customer confirmed instead of degrading to a plain `hold: true`.
+        EndReport disclosed;
+        disclosed.hasHold = true;
+        disclosed.hold = true;
+        disclosed.holdMinutes = 10;
+        disclosed.holdMinimumDisclosed = true;
+        QVERIFY(outbox.put(QStringLiteral("s-choice-disclosed"), QStringLiteral("acct-choice"), false,
+                           disclosed));
+
         EndReport legacy;
         QVERIFY(outbox.put(QStringLiteral("s-choice-legacy"), QStringLiteral("acct-choice"), false, legacy));
 
         const QList<EndOutbox::Entry> entries = outbox.entriesForAccount(QStringLiteral("acct-choice"));
-        QCOMPARE(entries.size(), 5);
+        QCOMPARE(entries.size(), 6);
         for (const EndOutbox::Entry& entry : entries) {
             const QJsonObject body = QJsonDocument::fromJson(
                 ControlPlaneClient::buildEndRequest(entry.failed, entry.report)).object();
@@ -5618,12 +6053,22 @@ private slots:
                 QVERIFY(entry.report.hold);
                 QCOMPARE(entry.report.holdMinutes, 60);
                 QCOMPARE(body.value(QStringLiteral("hold_minutes")).toInt(), 60);
+                QVERIFY2(!body.contains(QStringLiteral("hold_minimum_disclosed")),
+                         "a Hold from before the disclosure must not gain it on replay");
             } else if (entry.sessionId == QLatin1String("s-choice-nolimit")) {
                 QVERIFY(entry.report.hasHold);
                 QVERIFY(entry.report.hold);
                 QCOMPARE(entry.report.holdMinutes, 0);
                 QCOMPARE(body.value(QStringLiteral("hold_minutes")).toString(),
                          QStringLiteral("no_limit"));
+            } else if (entry.sessionId == QLatin1String("s-choice-disclosed")) {
+                QVERIFY(entry.report.hasHold);
+                QVERIFY(entry.report.hold);
+                QVERIFY2(entry.report.holdMinimumDisclosed,
+                         "the disclosure must survive the outbox, not read back as absent");
+                QCOMPARE(entry.report.holdMinutes, 10);
+                QCOMPARE(body.value(QStringLiteral("hold_minimum_disclosed")), QJsonValue(true));
+                QCOMPARE(body.value(QStringLiteral("hold_minutes")).toInt(), 10);
             } else {
                 QVERIFY2(!entry.report.hasHold,
                          "an older entry has no answer, and must keep replaying as legacy");
@@ -5631,6 +6076,40 @@ private slots:
                          "a legacy End still posts no body");
             }
         }
+
+        // Slice 3 journal round trip: a fresh reader classifies each written shape identically.
+        // No-choice Legacy (failure or not) stays Legacy; Protected and Active keep their mode.
+        const QString matrix = QStringLiteral("s-choice-matrix");
+        EndReport none;
+        QVERIFY(outbox.put(matrix + QStringLiteral("-legacy-ok"), QStringLiteral("acct-choice"),
+                           false, none, EndDelivery::Legacy));
+        QVERIFY(outbox.put(matrix + QStringLiteral("-legacy-failed"),
+                           QStringLiteral("acct-choice"), true, none, EndDelivery::Legacy));
+        QVERIFY(outbox.put(matrix + QStringLiteral("-protected"), QStringLiteral("acct-choice"),
+                           false, none, EndDelivery::Protected));
+        // The real Active writer stores the customer's explicit answer beside the marker
+        // (`end_outbox.cpp`); an Active record with no answer is not a shape the writer produces.
+        EndReport active;
+        active.activeTerms = true;
+        active.hasHold = true;
+        active.hold = false;
+        QVERIFY(outbox.put(matrix + QStringLiteral("-active"), QStringLiteral("acct-choice"),
+                           false, active, EndDelivery::Active));
+        EndOutbox fresh(dir.path());
+        const QList<EndOutbox::Entry> reread =
+            fresh.entriesForAccount(QStringLiteral("acct-choice"));
+        const auto deliveryFor = [&](const QString& id) {
+            for (const EndOutbox::Entry& entry : reread) {
+                if (entry.sessionId == id) {
+                    return entry.delivery;
+                }
+            }
+            return EndDelivery::Legacy;
+        };
+        QVERIFY(deliveryFor(matrix + QStringLiteral("-legacy-ok")) == EndDelivery::Legacy);
+        QVERIFY(deliveryFor(matrix + QStringLiteral("-legacy-failed")) == EndDelivery::Legacy);
+        QVERIFY(deliveryFor(matrix + QStringLiteral("-protected")) == EndDelivery::Protected);
+        QVERIFY(deliveryFor(matrix + QStringLiteral("-active")) == EndDelivery::Active);
     }
 
     // --- T026 / E20: a pre-stream End that the network drops is retried, not lost -------------------
@@ -5695,10 +6174,11 @@ private slots:
         QVERIFY(m_fake->bodiesFor(endPath).isEmpty()); // nothing sent before an answer
         QCOMPARE(engine->stops.load(), 0);             // and the stream is still running
 
-        emit engine->endChoiceAnswered(false);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, true});
 
         QTRY_VERIFY_WITH_TIMEOUT(!m_fake->bodiesFor(endPath).isEmpty(), 30000);
-        QCOMPARE(m_fake->bodiesFor(endPath).first(), QByteArrayLiteral("{\"hold\":false}"));
+        QCOMPARE(m_fake->bodiesFor(endPath).first(),
+                 QByteArrayLiteral("{\"active_end_confirmed\":true,\"hold\":false}"));
         QTRY_COMPARE_WITH_TIMEOUT(engine->stops.load(), 1, 15000);
         QVERIFY2(stopSawSavedEnd,
                  "the durable End must be saved before the adapter is told to stop the stream");
@@ -5731,18 +6211,19 @@ private slots:
         m_fake->answerEnd(0);
 
         QSignalSpy failed(client.teardown(), &TeardownController::teardownFailed);
-        emit engine->endChoiceAnswered(false);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, true});
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 15000);
         QVERIFY(client.hasSavedEnd());
 
         m_fake->answerEnd(200);
         const int bodiesBefore = m_fake->bodiesFor(endPath).size();
-        emit engine->endChoiceAnswered(false);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, true});
         QTest::qWait(200);
         QCOMPARE(m_fake->bodiesFor(endPath).size(), bodiesBefore);
 
         QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() > bodiesBefore, 5000);
-        QCOMPARE(m_fake->bodiesFor(endPath).first(), QByteArrayLiteral("{\"hold\":false}"));
+        QCOMPARE(m_fake->bodiesFor(endPath).first(),
+                 QByteArrayLiteral("{\"active_end_confirmed\":true,\"hold\":false}"));
         endStreaming(client, engine);
     }
 
@@ -5761,10 +6242,10 @@ private slots:
 
     void aPairingTimeAnswerNeverStartsTheStream()
     {
-        // CUST-22 / ADR-0176 (R4 F1): an answer given while connecting is carried on the End
-        // dispatched then, and the pairing completion that arrives afterwards must not start the
-        // engine the customer just ended.
-        const QString endPath = QStringLiteral("/api/sessions/s-stages/end");
+        // CUST-22 / ADR-0176 (R4 F1): an answer given while connecting is carried on the guarded
+        // End dispatched then, and the pairing completion that arrives afterwards must not start
+        // the engine the customer just ended.
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end-before-stream");
         SeatHubClient client;
         auto* engine = new FakeEngineSession;
         beginStagedSession(client);
@@ -5772,7 +6253,7 @@ private slots:
         client.session()->attachSession(engine);
         m_fake->answerEnd(200);
 
-        emit engine->endChoiceAnswered(false);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
         QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() >= 1, 30000);
         QCOMPARE(engine->runs.size(), 0);
 
@@ -5790,20 +6271,21 @@ private slots:
         // dispatches the End and then interrupts the attempt. That interrupt must not leave Home
         // showing "ready" while the End is still on the wire; it stays "ending" until the server
         // answers, then becomes "ready".
-        const QString endPath = QStringLiteral("/api/sessions/s-stages/end");
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end-before-stream");
         SeatHubClient client;
         auto* engine = new FakeEngineSession;
         beginStagedSession(client);
         QVERIFY(!QTest::currentTestFailed());
         client.session()->attachSession(engine);
-        m_fake->answerEnd(200, QByteArrayLiteral("{\"status\":true}"), 300000);
+        m_fake->answerEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"CANCELLED\"}"),
+                          300000);
 
-        emit engine->endChoiceAnswered(false);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
         QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() >= 1, 30000);
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
-        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 15000);
 
         m_fake->releaseHeldEnd();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
         QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
         endStreaming(client, engine);
     }
@@ -5831,7 +6313,7 @@ private slots:
         const int bodiesBefore = m_fake->bodiesFor(endPath).size();
         // Deletion detaches the engine before this signal, so the answer cannot reach the facade
         // through the engine; the Qt-owner fallback assertion below is what checks non-adoption.
-        emit engine->endChoiceAnswered(false);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
         QTest::qWait(300);
         QCOMPARE(engine->stops.load(), stopsBefore);
         QCOMPARE(m_fake->bodiesFor(endPath).size(), bodiesBefore);
@@ -6022,14 +6504,15 @@ private slots:
         m_fake->answerEnd(500);
 
         QVERIFY(client.requestEndChoice(nullptr));
-        emit engine->endChoiceAnswered(true);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{true, -1, true});
 
         QTRY_VERIFY_WITH_TIMEOUT(client.hasSavedEnd(), 30000);
         QTRY_COMPARE_WITH_TIMEOUT(engine->stops.load(), 1, 15000);
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
         QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() >= 2, 30000);
         for (const QByteArray& body : m_fake->bodiesFor(endPath)) {
-            QCOMPARE(body, QByteArrayLiteral("{\"hold\":true}"));
+            QCOMPARE(body, QByteArrayLiteral(
+                "{\"active_end_confirmed\":true,\"hold\":true,\"hold_minimum_disclosed\":true}"));
         }
 
         m_fake->answerEnd(200);
@@ -6048,7 +6531,7 @@ private slots:
         QTest::addColumn<bool>("manualObserved");
         QTest::addColumn<int>("nativeCode");
 
-        constexpr int none = std::numeric_limits<int>::min();
+        constexpr int none = (std::numeric_limits<int>::min)();
         QTest::newRow("generic quit, nothing observed")
             << QStringList() << "unknown" << false << none;
         QTest::newRow("graceful termination code only")
@@ -6077,7 +6560,7 @@ private slots:
         QFETCH(QString, presentation);
         QFETCH(bool, manualObserved);
         QFETCH(int, nativeCode);
-        constexpr int none = std::numeric_limits<int>::min();
+        constexpr int none = (std::numeric_limits<int>::min)();
         const QString endPath = QStringLiteral("/api/sessions/s-stages/end");
 
         auto* engine = new FakeEngineSession;
@@ -6956,16 +7439,17 @@ private slots:
             QVERIFY(client.session()->start(nullptr));
             QVERIFY(client.requestEndChoice(nullptr));
             QCOMPARE(engine->endChoiceRequests.load(), 1);
-            emit engine->endChoiceAnswered(false);
+            emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
 
             QTRY_VERIFY_WITH_TIMEOUT(
-                m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-stages/end")),
+                m_fake->requestPaths().contains(
+                    QStringLiteral("/api/sessions/s-stages/end-before-stream")),
                 15000);
             QTRY_COMPARE_WITH_TIMEOUT(engine->interrupts.load(), 1, 15000);
             emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
 
             const QJsonObject sent = QJsonDocument::fromJson(
-                m_fake->bodyFor(QStringLiteral("/api/sessions/s-stages/end"))).object();
+                m_fake->bodyFor(QStringLiteral("/api/sessions/s-stages/end-before-stream"))).object();
             QVERIFY2(!sent.value(QStringLiteral("failed")).toBool(),
                      "a Cancel must not be reported as a connection failure");
             QCOMPARE(sent.value(QStringLiteral("hold")).toBool(), false);
@@ -8784,19 +9268,24 @@ private slots:
 
     void aSavedEndSurvivesARestartAndIsSentBeforePlay()
     {
-        // Exactly the record a crashed run leaves behind on disk - written before this run starts.
+        // Exactly the record a crashed run leaves behind on disk - the real protected writer shape
+        // (`<session>.protected`, delivery + report), written before this run starts.
         const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
-        const QString outboxFile = QDir(outboxDir).filePath(QStringLiteral("s-live.json"));
+        const QString outboxFile = QDir(outboxDir).filePath(QStringLiteral("s-live.protected"));
         QVERIFY(QDir().mkpath(outboxDir));
         {
+            QJsonObject report;
+            report.insert(QStringLiteral("hold"), false);
+            QJsonObject object;
+            object.insert(QStringLiteral("account_id"),
+                          QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e"));
+            object.insert(QStringLiteral("session_id"), QStringLiteral("s-live"));
+            object.insert(QStringLiteral("failed"), false);
+            object.insert(QStringLiteral("delivery"), QStringLiteral("protected"));
+            object.insert(QStringLiteral("report"), report);
             QFile file(outboxFile);
             QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
-            file.write(QJsonDocument(QJsonObject{
-                { QStringLiteral("account_id"),
-                  QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e") },
-                { QStringLiteral("session_id"), QStringLiteral("s-live") },
-                { QStringLiteral("failed"), false },
-            }).toJson(QJsonDocument::Compact));
+            file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
         }
 
         // The restart: a fresh client signs in and finds the saved End on the way in.
@@ -8807,13 +9296,146 @@ private slots:
         // It was re-sent and confirmed as part of signing in, before any Play.
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(outboxFile), 10000);
         QVERIFY(!client.hasSavedEnd());
-        QVERIFY(m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1);
+        QVERIFY(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")) >= 1);
 
         // Nothing is re-sent at Play: the record was already confirmed before it.
-        const int endsBeforePlay = m_fake->countOfPathEndingWith(QStringLiteral("/end"));
+        const int endsBeforePlay =
+            m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream"));
         client.start();
         QTest::qWait(200);
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), endsBeforePlay);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")),
+                 endsBeforePlay);
+    }
+
+    /// Task 3 pin (post-code): a fresh facade started on a written journal row posts it once on
+    /// the row's own route with the mode-specific builder's exact body, never on the alternative,
+    /// and keeps Home ending until the answer arrives. The outbox-level reader matrix is pinned
+    /// separately in `anEndChoiceSurvivesTheOutboxUnchanged`; this is its facade half.
+    void aFreshFacadePostsEachSavedJournalRowOnItsOwnRoute()
+    {
+        struct Row
+        {
+            const char* name;
+            const char* fileName;
+            const char* delivery;  // nullptr for an unmarked historical record
+            bool failed;
+            const char* report;    // compact JSON object
+            bool protectedRoute;
+        };
+        const QList<Row> rows = {
+            { "legacy ok", "s-journal.json", nullptr, false, "{}", false },
+            { "legacy failed", "s-journal.json", nullptr, true,
+              "{\"stage\":\"connecting\",\"port_test\":{\"failed_mask\":16,"
+              "\"outcome\":\"failed\"}}", false },
+            { "protected", "s-journal.protected", "protected", false, "{\"hold\":true}", true },
+            { "active", "s-journal.protected", "active", false,
+              "{\"hold\":true,\"hold_minutes\":10,\"hold_minimum_disclosed\":true}", false },
+            { "unmarked historical hold", "s-journal.json", nullptr, false, "{\"hold\":true}",
+              true },
+            { "unmarked historical hold failed", "s-journal.json", nullptr, true,
+              "{\"hold\":true}", true },
+            { "unmarked explicit stop", "s-journal.json", nullptr, false, "{\"hold\":false}",
+              true },
+            { "unmarked explicit stop failed", "s-journal.json", nullptr, true,
+              "{\"hold\":false}", true },
+        };
+        const QString account = QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QVERIFY(QDir().mkpath(outboxDir));
+
+        for (const Row& row : rows) {
+            const QString rowName = QString::fromLatin1(row.name);
+            // Arm the fake before anything touches it (the suite's own crash rule), then seed the
+            // row's record after sign-in so only this row's journal can be drained.
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            QVERIFY2(!QTest::currentTestFailed(), qPrintable(rowName));
+
+            // One record only: a row must not inherit the previous row's journal or holds.
+            for (const QString& stale : { QStringLiteral("s-journal.json"),
+                                          QStringLiteral("s-journal.protected") }) {
+                QFile::remove(QDir(outboxDir).filePath(stale));
+            }
+            QJsonObject object;
+            object.insert(QStringLiteral("account_id"), account);
+            object.insert(QStringLiteral("session_id"), QStringLiteral("s-journal"));
+            object.insert(QStringLiteral("failed"), row.failed);
+            object.insert(QStringLiteral("report"),
+                          QJsonDocument::fromJson(QByteArray(row.report)).object());
+            if (row.delivery) {
+                object.insert(QStringLiteral("delivery"), QString::fromLatin1(row.delivery));
+                if (QLatin1String(row.delivery) == QLatin1String("active")) {
+                    object.insert(QStringLiteral("active_end_confirmed"), true);
+                }
+            }
+            const QString recordPath = QDir(outboxDir).filePath(QString::fromLatin1(row.fileName));
+            {
+                QFile file(recordPath);
+                QVERIFY2(file.open(QIODevice::WriteOnly | QIODevice::Truncate), qPrintable(rowName));
+                file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+            }
+            const auto readBytes = [recordPath]() {
+                QFile file(recordPath);
+                return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+            };
+            const QByteArray savedBytes = readBytes();
+
+            // Wake the drain; hold its one reply so the row can inspect the single send.
+            m_fake->setEndProbe([]() { return true; });
+            m_fake->holdEndOccurrence(1);
+            const QString endPath = QStringLiteral("/api/sessions/s-journal/end");
+            const QString protectedPath = QStringLiteral("/api/sessions/s-journal/end-before-stream");
+            const int endBefore = m_fake->countOfPathEndingWith(endPath);
+            const int protectedBefore = m_fake->countOfPathEndingWith(protectedPath);
+            QMetaObject::invokeMethod(&client, "onNetworkBack");
+
+            const QString routePath = row.protectedRoute ? protectedPath : endPath;
+            QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(routePath),
+                                      (row.protectedRoute ? protectedBefore : endBefore) + 1, 10000);
+            QCOMPARE(m_fake->countOfPathEndingWith(row.protectedRoute ? endPath : protectedPath),
+                     row.protectedRoute ? endBefore : protectedBefore);
+
+            EndOutbox reader(outboxDir);
+            const QList<EndOutbox::Entry> entries = reader.entriesForAccount(account);
+            QCOMPARE(entries.size(), 1);
+            const EndOutbox::Entry entry = entries.first();
+            QByteArray expected;
+            switch (entry.delivery) {
+            case EndDelivery::Protected:
+                expected = ControlPlaneClient::buildProtectedEndRequest(entry.failed, entry.report);
+                break;
+            case EndDelivery::Active:
+                expected = ControlPlaneClient::buildActiveEndRequest(entry.failed, entry.report);
+                break;
+            case EndDelivery::Legacy:
+                expected = ControlPlaneClient::buildEndRequest(entry.failed, entry.report);
+                break;
+            }
+            const QJsonObject wireObject =
+                QJsonDocument::fromJson(m_fake->bodyFor(routePath)).object();
+            const QJsonObject expectedObject =
+                expected.isEmpty() ? QJsonObject() : QJsonDocument::fromJson(expected).object();
+            QCOMPARE(wireObject, expectedObject);
+            if (entry.delivery == EndDelivery::Active) {
+                QVERIFY2(wireObject.value(QStringLiteral("active_end_confirmed")).toBool(false),
+                         qPrintable(rowName));
+                QVERIFY2(wireObject.value(QStringLiteral("hold_minimum_disclosed")).toBool(false),
+                         qPrintable(rowName));
+            }
+            else {
+                QVERIFY2(!wireObject.contains(QStringLiteral("active_end_confirmed")),
+                         qPrintable(rowName + QStringLiteral(": no inferred active marker")));
+                QVERIFY2(!wireObject.contains(QStringLiteral("hold_minimum_disclosed")),
+                         qPrintable(rowName + QStringLiteral(": no inferred disclosure")));
+            }
+            QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+            QCOMPARE(readBytes(), savedBytes);
+
+            m_fake->releaseHeldEnd();
+            QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 10000);
+        }
     }
 
     // 04-26 T2 / ADR-0187 AD-1: Connecting's Cancel is a strict cancel, not the End question. It
@@ -8852,7 +9474,7 @@ private slots:
         isolateStore(client);
         beginStagedSession(client);
         m_fake->answerCancel(409,
-                             playRefusalBody(QStringLiteral("You already have a session running."),
+                             playConflictBody(QStringLiteral("You already have a session running."),
                                              QStringLiteral("SH-4K2XQ1")));
 
         const QString journal =
@@ -8878,6 +9500,150 @@ private slots:
         emit engine->readyForDeletion();
         client.session()->attachSession(nullptr);
         delete engine;
+    }
+
+    // --- 08-09 / H11: the dialog's answer carries whether it disclosed the stream's cost ----------
+
+    // The lost Cancel is the one route that asks before this attempt's own stream started, so the
+    // dialog must be told the stream is live from the server's ACTIVE word, not from `m_streamStarted`.
+    void theLostCancelAsksOverAStream()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        m_fake->answerCancel(409,
+                             playConflictBody(QStringLiteral("You already have a session running."),
+                                             QStringLiteral("SH-4K2XQ1")));
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = false;
+
+        client.cancelConnecting(nullptr);
+
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+        QVERIFY2(seathub::g_showEndChoiceActive,
+                 "the server's ACTIVE word puts the stream's cost line on the dialog");
+    }
+
+    // With an adapter attached, the same route asks through the confirmed-ACTIVE entry point, never
+    // the plain one, so the adapter draws the stream's cost line for the same reason.
+    void theLostCancelAsksTheEngineForTheConfirmedActiveContext()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        m_fake->answerCancel(409,
+                             playConflictBody(QStringLiteral("You already have a session running."),
+                                             QStringLiteral("SH-4K2XQ1")));
+
+        client.cancelConnecting(nullptr);
+
+        QTRY_COMPARE_WITH_TIMEOUT(engine->confirmedActiveRequests.load(), 1, 15000);
+        QCOMPARE(engine->endChoiceRequests.load(), 0);
+        client.session()->attachSession(nullptr);
+        delete engine;
+    }
+
+    // A question asked while the attempt is still connecting is not over a stream: the dialog draws
+    // the free-ending line, so a Hold answered there can carry no disclosure.
+    void aConnectingQuestionIsNotOverAStream()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = true;
+
+        QVERIFY(client.requestEndChoice(nullptr));
+
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+        QVERIFY2(!seathub::g_showEndChoiceActive,
+                 "connecting has no stream whose minimum could apply");
+    }
+
+    // An answer belongs to its attempt: a new attempt must not inherit the previous dialog's length,
+    // nor its disclosure.
+    void beginningAnAttemptForgetsTheLastDialogAnswer()
+    {
+        seathub::end_choice_detail::g_lastHoldMinutes = 30;
+        seathub::end_choice_detail::g_lastHoldDisclosed = true;
+        SeatHubClient client;
+        isolateStore(client);
+        beginStagedSession(client);
+
+        QCOMPARE(seathub::EndChoiceDialog::chosenHoldMinutes(), -1);
+        QVERIFY2(!seathub::EndChoiceDialog::chosenHoldDisclosed(),
+                 "a new attempt must not inherit the previous dialog's disclosure");
+    }
+
+    // A Hold that never passed the disclosed dialog carries neither a length nor the disclosure. A
+    // free-deck answer taken while the server may be ACTIVE is guarded, so the server can refuse it
+    // and the customer re-answers on the active deck.
+    void aGenericHoldOverAStreamCarriesNeitherLengthNorDisclosure()
+    {
+        const QString endPath = QStringLiteral("/api/sessions/s-live/end-before-stream");
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        WalletTicks ticks;
+        beginStreaming(client, engine, &ticks, 10, 10);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("CANCELLED"),
+                              QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerEnd(200);
+
+        QVERIFY(client.requestEndChoice(nullptr));
+        QCOMPARE(seathub::EndChoiceDialog::chosenHoldMinutes(), -1);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{true, -1, false});
+
+        QTRY_VERIFY_WITH_TIMEOUT(!m_fake->bodiesFor(endPath).isEmpty(), 30000);
+        const QJsonObject sent =
+            QJsonDocument::fromJson(m_fake->bodiesFor(endPath).first()).object();
+        QCOMPARE(sent.value(QStringLiteral("hold")), QJsonValue(true));
+        QVERIFY2(!sent.contains(QStringLiteral("hold_minutes")),
+                 "a Hold with no dialog behind it must post no length");
+        QVERIFY2(!sent.contains(QStringLiteral("hold_minimum_disclosed")),
+                 "a Hold with no disclosed cost line must post no disclosure");
+        emit engine->sessionFinished(0);
+        emit engine->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        endStreaming(client, engine);
+    }
+
+    // The one Hold that confirms the active-stream line sends the disclosure beside the length the
+    // same dialog read.
+    void aDisclosedHoldSendsTheFlag()
+    {
+        const QString endPath = QStringLiteral("/api/sessions/s-live/end");
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        WalletTicks ticks;
+        beginStreaming(client, engine, &ticks, 10, 10);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("CANCELLED"),
+                              QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerEnd(200);
+
+        QVERIFY(client.requestEndChoice(nullptr));
+        // The real dialog has just read its length and drawn the active-stream cost line.
+        seathub::end_choice_detail::g_lastHoldMinutes = 20;
+        seathub::end_choice_detail::g_lastHoldDisclosed = true;
+        emit engine->endChoiceAnswered(EndChoiceAnswer{true, 20, true});
+
+        QTRY_VERIFY_WITH_TIMEOUT(!m_fake->bodiesFor(endPath).isEmpty(), 30000);
+        const QJsonObject sent =
+            QJsonDocument::fromJson(m_fake->bodiesFor(endPath).first()).object();
+        QCOMPARE(sent.value(QStringLiteral("hold")), QJsonValue(true));
+        QCOMPARE(sent.value(QStringLiteral("hold_minutes")).toInt(), 20);
+        QCOMPARE(sent.value(QStringLiteral("hold_minimum_disclosed")), QJsonValue(true));
+        QCOMPARE(sent.value(QStringLiteral("active_end_confirmed")), QJsonValue(true));
+        emit engine->sessionFinished(0);
+        emit engine->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        endStreaming(client, engine);
     }
 
     // The server could not be reached: the sentence shows, the app stays on Connecting, and the
@@ -9310,7 +10076,7 @@ private slots:
         m_fake->answerEnd(0);
         QVERIFY(client.requestEndChoice(nullptr));
         QVERIFY(seathub::g_endChoiceAnswer);
-        seathub::g_endChoiceAnswer(false);
+        seathub::g_endChoiceAnswer(EndChoiceAnswer{false, -1, false});
         QTRY_VERIFY_WITH_TIMEOUT(client.hasSavedEnd(), 15000);
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
 
@@ -9322,11 +10088,320 @@ private slots:
         QCOMPARE(client.attachedSessionId(), QStringLiteral("s-after-the-saved-end"));
 
         const QStringList paths = m_fake->requestPaths();
-        const int endIndex = paths.lastIndexOf(QStringLiteral("/api/sessions/s-stages/end"));
+        const int endIndex =
+            paths.lastIndexOf(QStringLiteral("/api/sessions/s-stages/end-before-stream"));
         const int playIndex = paths.lastIndexOf(QStringLiteral("/api/sessions"));
         QVERIFY2(endIndex >= 0, "the saved End must be re-sent");
         QVERIFY2(playIndex > endIndex,
                  "the saved End must be sent before the Play asks for a new session");
+    }
+
+    void anUnchangedReadyAnswerKeepsTheSavedEndForRetry()
+    {
+        // Contract 3.60.2's failed-return pin, on the client side: the server may answer the
+        // unchanged READY session with HTTP 200 while the source rig lock defers the credit. That
+        // is not acceptance, so the durable intent must survive and the facade must stay in the
+        // ending state. The old drain removed the record on any 2xx.
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString dirPath = m_dir->path() + QStringLiteral("/end-outbox");
+        QVERIFY(QDir().mkpath(dirPath));
+        QJsonObject report;
+        report.insert(QStringLiteral("stage"), QStringLiteral("connecting"));
+        report.insert(QStringLiteral("attempt_step"), QStringLiteral("pairing"));
+        report.insert(QStringLiteral("customer_quit"), false);
+        QJsonObject entry;
+        entry.insert(QStringLiteral("account_id"), accountAId());
+        entry.insert(QStringLiteral("session_id"), session);
+        entry.insert(QStringLiteral("failed"), true);
+        entry.insert(QStringLiteral("report"), report);
+        const QString path = QDir(dirPath).filePath(session + QStringLiteral(".json"));
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(entry).toJson(QJsonDocument::Compact));
+        }
+
+        m_fake->answerEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"READY\"}"));
+        client.retryNow();
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1, 15000);
+        QTest::qWait(80);
+        QVERIFY2(QFile::exists(path),
+                 "an unchanged 200 READY must not retire the saved failed-return End");
+        QVERIFY2(client.hasSavedEnd(), "Home must keep the ending gate while the answer is pending");
+
+        // The same intent, once the server reports it CANCELLED, is accepted and retired once.
+        m_fake->answerEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"CANCELLED\"}"));
+        client.retryNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(path), 15000);
+        QVERIFY(!client.hasSavedEnd());
+    }
+
+    void aGuardedEndConflictOnTheDrainAsksAgainOnce()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->queueEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"READY\"}"));
+        m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                             QStringLiteral("SH-4K2XQ1")));
+        QVERIFY(client.requestEndChoice(nullptr));
+        QVERIFY(seathub::g_endChoiceAnswer);
+        const int questions = seathub::g_showEndChoiceCalls;
+        seathub::g_endChoiceAnswer(EndChoiceAnswer{false, -1, false});
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 2, 20000);
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, questions + 1, 5000);
+        QTest::qWait(150);
+        QCOMPARE(seathub::g_showEndChoiceCalls, questions + 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 2);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void aGuardedEndAcceptedOnTheDrainStopsAndObservesOnce()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        client.teardown()->setVerifyIntervalMs(1);
+        m_fake->queueEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"READY\"}"));
+        m_fake->queueEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        m_fake->holdEndOccurrence(2);
+        QSignalSpy completed(client.teardown(), &TeardownController::teardownCompleted);
+        QVERIFY(client.requestEndChoice(nullptr));
+        QVERIFY(seathub::g_endChoiceAnswer);
+        seathub::g_endChoiceAnswer(EndChoiceAnswer{false, -1, false});
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 1, 20000);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        const QString path = QStringLiteral("/api/sessions/s-stages");
+        const int reads = m_fake->countOfPathEndingWith(path);
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("COMPLETED"));
+        m_fake->releaseHeldEndAt(0);
+
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QVERIFY(client.appState() != QStringLiteral("connecting"));
+        QCOMPARE(m_fake->countOfPathEndingWith(path), reads + 1);
+        QVERIFY(client.attachedSessionId().isEmpty());
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 2);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void aProtectedRecordOnDiskIsReplayedOnTheGuardedRoute()
+    {
+        // The upgrade path: a new guarded record is `<session>.protected` beside the old
+        // `<session>.json`. The new client must read it, send it to the guarded route, and retire
+        // it only on acceptance. The old reader must keep enumerating zero of these.
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString dirPath = m_dir->path() + QStringLiteral("/end-outbox");
+        QVERIFY(QDir().mkpath(dirPath));
+        QJsonObject report;
+        report.insert(QStringLiteral("customer_quit"), false);
+        QJsonObject entry;
+        entry.insert(QStringLiteral("account_id"), accountAId());
+        entry.insert(QStringLiteral("session_id"), session);
+        entry.insert(QStringLiteral("failed"), false);
+        entry.insert(QStringLiteral("report"), report);
+        const QString path = QDir(dirPath).filePath(session + QStringLiteral(".protected"));
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(entry).toJson(QJsonDocument::Compact));
+        }
+
+        m_fake->answerEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"CANCELLED\"}"));
+        client.retryNow();
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")) >= 1, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(path), 15000);
+        QVERIFY(!client.hasSavedEnd());
+    }
+
+    void aDelayedProtectedConflictNeverRetiresANewerActiveRecord()
+    {
+        // A protected intent is on the wire when a newer, explicitly active intent becomes
+        // durable for the same session. The delayed 409 answers the older protected intent only:
+        // it must not delete the newer active record, schedule a stale re-ask or touch another
+        // attempt. A restart then replays the active record on `/end` with its marker.
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString dirPath = m_dir->path() + QStringLiteral("/end-outbox");
+        const QString path = QDir(dirPath).filePath(session + QStringLiteral(".protected"));
+
+        // Hold the protected request open, then answer it 409 after the newer record is durable.
+        m_fake->answerEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                              QStringLiteral("SH-4K2XQ1")),
+                          300000);
+        QVERIFY(client.requestEndChoice(nullptr));
+        QVERIFY(seathub::g_endChoiceAnswer);
+        seathub::g_endChoiceAnswer(EndChoiceAnswer{false, -1, false});
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(path), 15000);
+
+        QJsonObject laterReport;
+        laterReport.insert(QStringLiteral("customer_quit"), false);
+        laterReport.insert(QStringLiteral("hold"), false);
+        QJsonObject later;
+        later.insert(QStringLiteral("account_id"), accountAId());
+        later.insert(QStringLiteral("session_id"), session);
+        later.insert(QStringLiteral("failed"), false);
+        later.insert(QStringLiteral("delivery"), QStringLiteral("active"));
+        later.insert(QStringLiteral("active_end_confirmed"), true);
+        later.insert(QStringLiteral("report"), laterReport);
+        const QByteArray activeBytes =
+            QJsonDocument(later).toJson(QJsonDocument::Compact);
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(activeBytes);
+        }
+
+        const int reasksBefore = seathub::g_showEndChoiceCalls;
+        const int guardedBefore =
+            m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream"));
+        m_fake->releaseHeldEnd();
+        QTRY_VERIFY_WITH_TIMEOUT(client.homeStatus() == QStringLiteral("ending"), 15000);
+        QTest::qWait(200);
+
+        QVERIFY2(QFile::exists(path),
+                 "a delayed protected 409 must not retire a newer active record");
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), activeBytes);
+        }
+        QVERIFY(client.hasSavedEnd());
+        QCOMPARE(seathub::g_showEndChoiceCalls, reasksBefore);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")),
+                 guardedBefore);
+
+        // A delayed answer for a different attempt/session leaves this record and this attempt
+        // alone.
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleTeardownEndAnswered", Q_ARG(QString, QStringLiteral("s-other")),
+            Q_ARG(quint64, quint64(1)), Q_ARG(int, 409),
+            Q_ARG(int, static_cast<int>(EndAnswerKind::Conflict)),
+            Q_ARG(QString, QStringLiteral("ACTIVE"))));
+        QTest::qWait(80);
+        QVERIFY(QFile::exists(path));
+        QCOMPARE(seathub::g_showEndChoiceCalls, reasksBefore);
+
+        // Restart: a fresh client replays the newer active record on `/end` with its marker, and
+        // only an accepted answer retires it.
+        SeatHubClient replay;
+        replay.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(replay);
+        m_fake->answerEnd(200);
+        const int endsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/end"));
+        reachHome(replay, 90);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end")) > endsBefore, 15000);
+        const QList<QByteArray> bodies = m_fake->bodiesFor(
+            QStringLiteral("/api/sessions/s-stages/end"));
+        QVERIFY(!bodies.isEmpty());
+        QVERIFY2(bodies.last().contains(QByteArrayLiteral("\"active_end_confirmed\":true")),
+                 "the restarted client must replay the active record's marker");
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(path), 15000);
+        QVERIFY(!replay.hasSavedEnd());
+    }
+
+    /// B1 (Slice 3 Task 1 row 4): a drain reply belongs to the send that made it. A newer intent
+    /// that rewrites the same account, route and bytes - including a same-ID `beginSession()` - is
+    /// not retired by the older reply, and Home cannot go ready while the newer End is unconfirmed.
+    void aStaleDrainReplyCannotRetireAByteIdenticalSameIdReplacement()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString path = QDir(m_dir->path() + QStringLiteral("/end-outbox"))
+                                 .filePath(session + QStringLiteral(".protected"));
+        const QByteArray accepted =
+            QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"CANCELLED\"}");
+        const QByteArray ready = QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"READY\"}");
+
+        // Send #1: the guarded Stop's own POST answers a matching READY 200, which is pending and
+        // arms the paced drain. Send #2: that drain retry is held and will be accepted. Send #3:
+        // the second attempt's own POST is held too.
+        m_fake->queueEnd(200, ready);
+        m_fake->queueEnd(200, accepted);
+        m_fake->queueEnd(200, accepted);
+        m_fake->holdEndOccurrence(2);
+        m_fake->holdEndOccurrence(3);
+
+        QVERIFY(client.requestEndChoice(nullptr));
+        QVERIFY(seathub::g_endChoiceAnswer);
+        seathub::g_endChoiceAnswer(EndChoiceAnswer{false, -1, false});
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(path), 15000);
+        QByteArray firstBytes;
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            firstBytes = file.readAll();
+        }
+        QVERIFY(!firstBytes.isEmpty());
+
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 1, 20000);
+
+        // A new attempt for the same session id answers the same guarded Stop. Its intent is new;
+        // the bytes it writes are identical.
+        client.beginSession(session);
+        QVERIFY(client.requestEndChoice(nullptr));
+        seathub::g_endChoiceAnswer(EndChoiceAnswer{false, -1, false});
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 2, 20000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), firstBytes);
+        }
+
+        // Release only the OLDER drain reply: it must not retire the newer record, reveal Home, or
+        // let Play allocate.
+        m_fake->releaseHeldEndAt(0);
+        QTest::qWait(400);
+        QVERIFY2(QFile::exists(path),
+                 "a stale drain reply must not retire a byte-identical newer record");
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), firstBytes);
+        }
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        QVERIFY(client.hasSavedEnd());
+        const int playsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions"));
+        client.start();
+        QTest::qWait(200);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), playsBefore);
+        QVERIFY(client.appState() != QStringLiteral("streaming"));
+
+        // The newer intent's own reply retires its own record.
+        m_fake->releaseHeldEndAt(1);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(path), 15000);
+        QVERIFY(!client.hasSavedEnd());
     }
 
     void aCancelledFrameWhileTheEngineRunsStopsItOnceAndGoesHome()
@@ -9728,9 +10803,10 @@ private slots:
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), cancelsBefore);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
 
-        emit engine->endChoiceAnswered(false);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
         emit engine->readyForDeletion();
-        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 1, 15000);
 
         client.session()->attachSession(nullptr);
         delete engine;
@@ -10805,14 +11881,255 @@ private slots:
         QVERIFY(client.hasSavedEnd());
         QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
 
-        // 404 says the server holds no such session, so the record is done and Home is ready.
+        // The POST 404 is not proof by itself: the authenticated GET for s-live confirms the
+        // termination, then the record is done and Home is ready.
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("CANCELLED"));
         m_fake->answerEnd(404);
-        const int endsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/end"));
+        const int endsBefore =
+            m_fake->countOfPathEndingWith(QStringLiteral("/end"));
         QMetaObject::invokeMethod(&client, "onNetworkBack");
         QTRY_VERIFY_WITH_TIMEOUT(
             m_fake->countOfPathEndingWith(QStringLiteral("/end")) > endsBefore, 10000);
         QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 15000);
         QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+    }
+
+    void anOwnedReadMustMatchTheSessionAndBeTerminalOrCanonical404()
+    {
+        // E-01 / Slice 3, all eight rows: a POST 404 is reconciled only by an authenticated GET for
+        // the same session that is a valid 200 ENDING/terminal, or a canonical authenticated 404.
+        // Every other answer leaves the exact intent on disk and Home ending. Each row runs a fresh
+        // facade, holds the read open, checks intent/Home/Play while it is in flight, then releases
+        // it. A fresh facade per row also keeps one row's retry timer out of the next row's waking.
+        struct Row
+        {
+            const char* name;
+            int status;
+            const char* state;      // 200 session state, or nullptr for a raw body
+            const char* rawBody;    // used when state is nullptr
+            bool retired;
+        };
+        const QByteArray account =
+            QByteArrayLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e");
+        const QByteArray canonical = QByteArrayLiteral(
+            "{\"status\":false,\"status_code\":404,\"error\":\"No such session\","
+            "\"reference\":\"SH-2K2XQ1\"}");
+        const QByteArray canonicalBadRef = QByteArrayLiteral(
+            "{\"status\":false,\"status_code\":404,\"error\":\"No such session\","
+            "\"reference\":\"sh-2k2xq1\"}");
+        const QList<Row> rows = {
+            { "wrong-id terminal", 200, nullptr,
+              "{\"id\":\"session\",\"state\":\"COMPLETED\",\"quality_profile\":\"1080p60\","
+              "\"minutes_billed\":7,\"reconnect_count\":0,"
+              "\"requested_at\":\"2026-09-19T00:00:00Z\"}", false },
+            { "bare 404", 404, nullptr, "{}", false },
+            { "canonical 404 with a bad reference", 404, nullptr, canonicalBadRef.constData(), false },
+            { "same-id READY", 200, "READY", nullptr, false },
+            { "same-id ACTIVE", 200, "ACTIVE", nullptr, false },
+            { "non-200 success", 204, nullptr, "{}", false },
+            { "same-id ENDING", 200, "ENDING", nullptr, true },
+            { "same-id terminal", 200, "COMPLETED", nullptr, true },
+            { "canonical authenticated 404", 404, nullptr, canonical.constData(), true },
+        };
+
+        for (const Row& row : rows) {
+            const QString rowName = QString::fromLatin1(row.name);
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            QVERIFY2(!QTest::currentTestFailed(), qPrintable(rowName));
+
+            const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+            QVERIFY2(QDir().mkpath(outboxDir), qPrintable(rowName));
+            const QString recordPath =
+                QDir(outboxDir).filePath(QStringLiteral("s-live.protected"));
+            QFile::remove(recordPath);
+            {
+                QJsonObject object;
+                object.insert(QStringLiteral("account_id"), QString::fromLatin1(account));
+                object.insert(QStringLiteral("session_id"), QStringLiteral("s-live"));
+                object.insert(QStringLiteral("failed"), false);
+                QFile file(recordPath);
+                QVERIFY2(file.open(QIODevice::WriteOnly | QIODevice::Truncate), qPrintable(rowName));
+                file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+            }
+
+            if (row.state) {
+                m_fake->answerSession(QStringLiteral("s-live"), QString::fromLatin1(row.state));
+            }
+            else {
+                m_fake->answerSessionBody(QByteArray(row.rawBody));
+            }
+            m_fake->answerSessionReadStatus(row.status);
+            m_fake->holdNextSessionGet();
+            m_fake->answerEnd(404);
+
+            const QString endPath = QStringLiteral("/api/sessions/s-live/end-before-stream");
+            const int endsBefore = m_fake->countOfPathEndingWith(endPath);
+            QMetaObject::invokeMethod(&client, "onNetworkBack");
+            QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(endPath), endsBefore + 1, 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 10000);
+            QCOMPARE(m_fake->heldSessionGetPath(0), QStringLiteral("/api/sessions/s-live"));
+            QCOMPARE(m_fake->heldSessionGetStatus(0), row.status);
+            QVERIFY2(!m_fake->authorizationFor(QStringLiteral("/api/sessions/s-live")).isEmpty(),
+                     qPrintable(rowName + QStringLiteral(": the owned read carries the bearer")));
+            if (!row.state) {
+                QCOMPARE(m_fake->heldSessionGetBody(0), QByteArray(row.rawBody));
+            }
+
+            // Before the read resolves: the exact intent is still saved, Home is ending and Play
+            // has sent nothing. A row that resolves retires only after its proof arrives.
+            QVERIFY2(client.hasSavedEnd(), qPrintable(rowName));
+            QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), 0);
+
+            m_fake->releaseHeldSessionGetAt(0);
+            if (row.retired) {
+                QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 10000);
+                QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 10000);
+                QVERIFY2(!QFile::exists(recordPath), qPrintable(rowName));
+                QCOMPARE(m_fake->countOfPathEndingWith(endPath), endsBefore + 1);
+            }
+            else {
+                // The read was processed and kept the intent: the paced retry posts the same exact
+                // record again (one more POST, same route), so the row cannot pass by never
+                // reaching its callback.
+                QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(endPath), endsBefore + 2,
+                                          10000);
+                QVERIFY2(client.hasSavedEnd(), qPrintable(rowName));
+                QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+                QVERIFY2(QFile::exists(recordPath), qPrintable(rowName));
+            }
+        }
+    }
+
+    /// Slice 3 / Task 2 Action: the 404 reconcile GET is part of the drain's in-flight lifetime.
+    /// While it is held open a wake must not post the same record again; its terminal proof retires
+    /// exactly that intent and recovers Home.
+    void aHeldOwnedReadKeepsTheEndInFlightAndAWakeAddsNoPost()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QVERIFY(QDir().mkpath(outboxDir));
+        const QString recordPath = QDir(outboxDir).filePath(QStringLiteral("s-live.protected"));
+        {
+            QJsonObject object;
+            object.insert(QStringLiteral("account_id"),
+                          QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e"));
+            object.insert(QStringLiteral("session_id"), QStringLiteral("s-live"));
+            object.insert(QStringLiteral("failed"), false);
+            QFile file(recordPath);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+        }
+        const QByteArray savedBytes = [recordPath]() {
+            QFile file(recordPath);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        }();
+        QVERIFY(!savedBytes.isEmpty());
+
+        const QString endPath = QStringLiteral("/api/sessions/s-live/end-before-stream");
+        const int endsBefore = m_fake->countOfPathEndingWith(endPath);
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("ENDING"));
+        m_fake->holdNextSessionGet();
+        m_fake->answerEnd(404);
+        QMetaObject::invokeMethod(&client, "onNetworkBack");
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(endPath), endsBefore + 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 10000);
+        QCOMPARE(m_fake->heldSessionGetPath(0), QStringLiteral("/api/sessions/s-live"));
+        QVERIFY(!m_fake->authorizationFor(QStringLiteral("/api/sessions/s-live")).isEmpty());
+        QVERIFY(client.hasSavedEnd());
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+
+        // A wake while the read is in flight must not send the same End again. The fixed wait is
+        // the absence proof: past the 1 s retry pace, a wrongly admitted drain would have posted.
+        m_fake->answerEnd(200);
+        QMetaObject::invokeMethod(&client, "onNetworkBack");
+        QTest::qWait(1200);
+        QCOMPARE(m_fake->countOfPathEndingWith(endPath), endsBefore + 1);
+        QVERIFY(QFile::exists(recordPath));
+
+        m_fake->releaseHeldSessionGetAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 10000);
+        QCOMPARE(m_fake->countOfPathEndingWith(endPath), endsBefore + 1);
+        QVERIFY(!QFile::exists(recordPath));
+    }
+
+    /// Slice 3 / Task 2 (the matrix's newer-generation row): a held owned read that belongs to an
+    /// older record must neither retire nor suppress a newer record written at the same path while
+    /// the read was in flight. The replacement stays eligible, is sent once, and its own answer
+    /// retires it.
+    void aHeldOwnedReadCannotRetireOrSuppressANewerSameRouteRecord()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QVERIFY(QDir().mkpath(outboxDir));
+        const QString recordPath = QDir(outboxDir).filePath(QStringLiteral("s-live.protected"));
+        const auto writeRecord = [recordPath](const QJsonObject& report) {
+            QJsonObject object;
+            object.insert(QStringLiteral("account_id"),
+                          QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e"));
+            object.insert(QStringLiteral("session_id"), QStringLiteral("s-live"));
+            object.insert(QStringLiteral("failed"), false);
+            object.insert(QStringLiteral("report"), report);
+            QFile file(recordPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return false;
+            }
+            file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+            return true;
+        };
+        const auto readBytes = [recordPath]() {
+            QFile file(recordPath);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        QVERIFY(writeRecord(QJsonObject()));
+        const QByteArray oldBytes = readBytes();
+
+        const QString endPath = QStringLiteral("/api/sessions/s-live/end-before-stream");
+        m_fake->holdNextSessionGet();
+        m_fake->answerSessionReadStatus(404);
+        m_fake->answerSessionBody(
+            QByteArrayLiteral("{\"status\":false,\"status_code\":404,\"error\":\"No such session\","
+                              "\"reference\":\"SH-2K2XQ1\"}"));
+        m_fake->answerEnd(404);
+        const int endsBefore = m_fake->countOfPathEndingWith(endPath);
+        QMetaObject::invokeMethod(&client, "onNetworkBack");
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(endPath), endsBefore + 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 10000);
+
+        // A newer generation owns the path now, with different bytes, while the read is held.
+        QJsonObject newerReport;
+        newerReport.insert(QStringLiteral("hold"), true);
+        QVERIFY(writeRecord(newerReport));
+        const QByteArray newerBytes = readBytes();
+        QVERIFY(newerBytes != oldBytes);
+
+        m_fake->releaseHeldSessionGetAt(0);  // the old intent's own canonical-404 proof
+        QTest::qWait(300);
+        // The stale proof may not remove the replacement, nor reveal Home, nor post anything.
+        QCOMPARE(readBytes(), newerBytes);
+        QVERIFY(client.hasSavedEnd());
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        QCOMPARE(m_fake->countOfPathEndingWith(endPath), endsBefore + 1);
+
+        // The replacement is still its own eligible intent: one more wake sends it once.
+        m_fake->answerEnd(200);
+        QMetaObject::invokeMethod(&client, "onNetworkBack");
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(endPath), endsBefore + 2, 15000);
+        QCOMPARE(QByteArray(m_fake->bodyFor(endPath)), QByteArray("{\"hold\":true}"));
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 10000);
     }
 
     void anEndIsOnDiskBeforeTheFirstEndRequestIsSent()
@@ -10842,20 +12159,138 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-stages"), 15000);
 
         const QString outboxFile =
-            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.json"));
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.protected"));
         m_fake->setEndProbe([outboxFile]() { return QFile::exists(outboxFile); });
         m_fake->answerEnd(0);  // the server never answers; the probe is what this test reads
 
-        const int endsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/end"));
+        const int endsBefore =
+            m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream"));
         client.start();
         QTRY_VERIFY_WITH_TIMEOUT(
-            m_fake->countOfPathEndingWith(QStringLiteral("/end")) > endsBefore, 15000);
+            m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")) > endsBefore, 15000);
         QVERIFY(m_fake->endOutboxExistedAtFirstEnd());
         QVERIFY(QFile::exists(outboxFile));
         QVERIFY(client.hasSavedEnd());
         // Nothing was allocated while the End is unconfirmed.
         QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), 0);
+
+        // Pin (post-code, Task 3): the durable wrapper's own report, serialized through the
+        // Protected builder, is exactly the body the POST carried; the saved bytes do not change
+        // while the reply is unresolved, and no Legacy record appears beside it.
+        EndOutbox reader(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")));
+        const QList<EndOutbox::Entry> savedEntries =
+            reader.entriesForAccount(QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e"));
+        QCOMPARE(savedEntries.size(), 1);
+        const EndOutbox::Entry savedEntry = savedEntries.first();
+        QCOMPARE(savedEntry.sessionId, QStringLiteral("s-stages"));
+        QCOMPARE(savedEntry.failed, false);
+        // This free pre-Play End has no optional report field; the nonempty disk-versus-wire
+        // equality is the Legacy replay pin (`aSavedPreStreamFailureIsReplayedBeforePlayExactly
+        // AsSaved`), which carries the port-test object. Here the builder's body and the wire must
+        // describe the same object, with the transport's `{}` spelling of an empty body allowed.
+        const QByteArray expectedWire =
+            ControlPlaneClient::buildProtectedEndRequest(savedEntry.failed, savedEntry.report);
+        const QJsonObject expectedObject =
+            expectedWire.isEmpty() ? QJsonObject() : QJsonDocument::fromJson(expectedWire).object();
+        const QList<QByteArray> wireBodies =
+            m_fake->bodiesFor(QStringLiteral("/end-before-stream"));
+        // A free pre-Play End has an empty body; Qt records no outgoing data for it, so absence is
+        // the empty object here. Any recorded body must still parse to the builder's object.
+        const QByteArray wireBody = wireBodies.isEmpty() ? QByteArray() : wireBodies.last();
+        QCOMPARE(QJsonDocument::fromJson(wireBody).object(), expectedObject);
+        for (const QByteArray& body : wireBodies) {
+            QCOMPARE(QJsonDocument::fromJson(body).object(), expectedObject);
+        }
+        const auto readSavedBytes = [outboxFile]() {
+            QFile file(outboxFile);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        const QByteArray savedBefore = readSavedBytes();
+        QTest::qWait(300);
+        QCOMPARE(readSavedBytes(), savedBefore);
+        QVERIFY(!QFile::exists(
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.json"))));
+    }
+
+    /// Task 3 pin (post-code): a pre-stream failure already saved for this session is replayed
+    /// before Play exactly as it was saved, including the port-test field; the wire equals the
+    /// saved report, the bytes stay put while unresolved, and no other route is used.
+    void aSavedPreStreamFailureIsReplayedBeforePlayExactlyAsSaved()
+    {
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("ACTIVE"));
+        client.teardown()->setVerifyIntervalMs(1);
+        client.teardown()->setTeardownGraceMs(1);
+        client.beginSession(QStringLiteral("s-stages"));
+        emit engine->displayLaunchError(QStringLiteral("boom"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        client.dismissError();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-stages"), 15000);
+
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        const QString legacyPath = QDir(outboxDir).filePath(QStringLiteral("s-stages.json"));
+        const QString protectedPath =
+            QDir(outboxDir).filePath(QStringLiteral("s-stages.protected"));
+        // The failed attempt's own End is answered by the fake's default 200 and retires it.
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(legacyPath) && !QFile::exists(protectedPath),
+                                 10000);
+
+        // Exactly what an earlier run saved for this session: a failed pre-stream report with the
+        // real port-test field. Written after sign-in, so only the pre-Play path can send it.
+        {
+            QJsonObject portTest;
+            portTest.insert(QStringLiteral("outcome"), QStringLiteral("failed"));
+            portTest.insert(QStringLiteral("failed_mask"), 16);
+            QJsonObject report;
+            report.insert(QStringLiteral("stage"), QStringLiteral("connecting"));
+            report.insert(QStringLiteral("attempt_step"), QStringLiteral("engine_connect"));
+            report.insert(QStringLiteral("port_test"), portTest);
+            QJsonObject object;
+            object.insert(QStringLiteral("account_id"),
+                          QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e"));
+            object.insert(QStringLiteral("session_id"), QStringLiteral("s-stages"));
+            object.insert(QStringLiteral("failed"), true);
+            object.insert(QStringLiteral("report"), report);
+            QFile file(legacyPath);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+        }
+        const auto readBytes = [legacyPath]() {
+            QFile file(legacyPath);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        const QByteArray savedBytes = readBytes();
+        QVERIFY(!savedBytes.isEmpty());
+
+        m_fake->setEndProbe([]() { return true; });  // resets the End request count
+        m_fake->holdEndOccurrence(1);
+        const int endsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/end"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")),
+                                  endsBefore + 1, 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        QCOMPARE(QByteArray(m_fake->bodyFor(QStringLiteral("/api/sessions/s-stages/end"))),
+                 QByteArray("{\"attempt_step\":\"engine_connect\",\"failed\":true,"
+                            "\"port_test\":{\"failed_mask\":16,\"outcome\":\"failed\"},"
+                            "\"stage\":\"connecting\"}"));
+        QCOMPARE(readBytes(), savedBytes);
+
+        m_fake->releaseHeldEndAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(legacyPath), 10000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), endsBefore + 1);
     }
 
     void anUnwritableEndOutboxKeepsTheEndUnconfirmedAndBlocksPlay()
@@ -10903,10 +12338,71 @@ private slots:
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), playsBefore);
     }
 
+    void tryAgainNeverSendsASecondEndWhileTheFirstIsUnresolved()
+    {
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString path = QStringLiteral("/api/sessions/s-stages");
+        const QString endPath = path + QStringLiteral("/end-before-stream");
+        const QString playsPath = QStringLiteral("/api/sessions");
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                  QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(session, QStringLiteral("ACTIVE"));
+        client.teardown()->setVerifyIntervalMs(1);
+        client.teardown()->setTeardownGraceMs(1);
+        client.beginSession(session);
+        emit engine->displayLaunchError(QStringLiteral("boom"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        client.dismissError();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(client.attachedSessionId(), session);
+
+        const QString blocker = QDir(m_dir->path()).filePath(QStringLiteral("blocked"));
+        QFile file(blocker);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write("not a directory");
+        file.close();
+        client.setEndOutboxDirectory(QDir(blocker).filePath(QStringLiteral("end-outbox")));
+        m_fake->answerEnd(0);
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+
+        // The launch-error teardown above already sent its own End; the blocked Play's lost End is
+        // the next request. Hold the drain that follows, whatever those two counted to.
+        m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+        m_fake->answerEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        m_fake->answerSession(session, QStringLiteral("COMPLETED"));
+        QVERIFY(QMetaObject::invokeMethod(&client, "onNetworkBack"));
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 1, 20000);
+        const int plays = m_fake->countOfPathEndingWith(playsPath);
+        const int endsOnWire = m_fake->countOfPathEndingWith(endPath);
+        client.retry();
+        QTest::qWait(150);
+        QCOMPARE(m_fake->countOfPathEndingWith(endPath), endsOnWire);
+        QVERIFY(client.retryBusy());
+
+        // The observation the drain starts is a fresh attempt: give its verify read a real window
+        // (the first teardown's 1 ms grace was for failing fast, not for completing). The
+        // controller's own terminal result is what releases Try again's Play; the drain's redundant
+        // read does not hold it.
+        client.teardown()->setTeardownGraceMs(5000);
+        m_fake->releaseHeldEndAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(playsPath), plays + 1, 5000);
+        QCOMPARE(m_fake->countOfPathEndingWith(endPath), endsOnWire);
+    }
+
     void anEndAnswerOnlyClearsTheRecordItAnswers()
     {
         // The acknowledgement is scoped to the session it names: a late answer for another session
         // (or another account's record) must not clear the End this account is still waiting on.
+        LogLineCapture log;
         SeatHubClient client;
         client.setReconnectJitterProvider([]() { return 0.0; });
         reachHome(client, 90);
@@ -10932,15 +12428,31 @@ private slots:
 
         // An answer for a different session leaves this account's record and Home alone.
         QMetaObject::invokeMethod(&client, "handleTeardownEndAnswered",
-                                  Q_ARG(QString, QStringLiteral("s-other")), Q_ARG(int, 200));
+                                  Q_ARG(QString, QStringLiteral("s-other")), Q_ARG(quint64, quint64(1)),
+                                  Q_ARG(int, 200),
+                                  Q_ARG(int, static_cast<int>(EndAnswerKind::Accepted)),
+                                  Q_ARG(QString, QStringLiteral("CANCELLED")));
         QVERIFY(client.hasSavedEnd());
         QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
 
-        // The answer for this session is the one that finishes it. Home's own return to ready is the
-        // teardown's confirmation of the session's end, which this direct ack does not stand in for.
-        QMetaObject::invokeMethod(&client, "handleTeardownEndAnswered",
-                                  Q_ARG(QString, QStringLiteral("s-live")), Q_ARG(int, 200));
-        QVERIFY(!client.hasSavedEnd());
+        // The real drain owns the sent entry: a 200 answer for s-live retires exactly that record.
+        // Wait on the outbox's own kept line for the first transport failure, not a fixed delay, so
+        // a missed second wake can never pass on timing; then require the retry's own POST before
+        // asserting retirement.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            log.texts(QStringLiteral("seathub.end_outbox"))
+                .contains(QStringLiteral(
+                    "end_outbox event=kept answer=transport session=s-live count=1")),
+            10000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live/end")), 1);
+        m_fake->answerEnd(200);
+        const int endsBefore =
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live/end"));
+        QMetaObject::invokeMethod(&client, "onNetworkBack");
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live/end")) > endsBefore,
+            10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 10000);
     }
 
     void anUnwritableEndOutboxOnAStreamedSessionKeepsPlayBlocked()
@@ -13177,7 +14689,7 @@ private slots:
         QVERIFY(lines.contains(
             QStringLiteral("end_outbox event=kept answer=transport session=s-stages count=1")));
         QVERIFY(lines.contains(
-            QStringLiteral("end_outbox event=dropped answer=404 session=s-stages count=1")));
+            QStringLiteral("end_outbox event=kept answer=404 session=s-stages count=1")));
 
         // Unchanged: every attempt carried the identical payload, and a finished End is never re-sent.
         const QList<QByteArray> bodies = m_fake->bodiesFor(endPath);
@@ -13189,6 +14701,742 @@ private slots:
         QTest::qWait(3000);
         QCOMPARE(m_fake->bodiesFor(endPath).size(), sends);
         QCOMPARE(log.texts(QStringLiteral("seathub.end_outbox")).size(), lineCount);
+    }
+
+    /// G1 (Slice 3): a reply that resolved an End whose bytes the disk will not remove is never
+    /// sent twice. Cleanup retries on the drain pace, Home stays ending until it succeeds, and the
+    /// End POST count stays one.
+    void aResolvedEndWhoseSiblingCleanupFailsIsNotSentTwiceAndRecovers()
+    {
+        const QString account = accountAId();
+        const QString session = QStringLiteral("s-g1");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QDir().mkpath(outboxDir);
+        const QString rootPath = QDir(outboxDir).filePath(session + QStringLiteral(".json"));
+        const QString protectedPath =
+            QDir(outboxDir).filePath(session + QStringLiteral(".protected"));
+        {
+            QFile root(rootPath);
+            QVERIFY(root.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            root.write(QStringLiteral(
+                           "{\"account_id\":\"%1\",\"session_id\":\"%2\",\"failed\":false}")
+                           .arg(account, session)
+                           .toUtf8());
+        }
+        {
+            QFile guarded(protectedPath);
+            QVERIFY(guarded.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            guarded.write(
+                QStringLiteral("{\"account_id\":\"%1\",\"session_id\":\"%2\",\"failed\":false,"
+                               "\"delivery\":\"protected\",\"report\":{\"hold\":false}}")
+                    .arg(account, session)
+                    .toUtf8());
+        }
+        // Windows refuses this sibling's deletion while it is open, so the cleanup genuinely fails.
+        QFile heldSibling(rootPath);
+        QVERIFY(heldSibling.open(QIODevice::ReadOnly));
+
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        const QString endPath = QStringLiteral("/api/sessions/s-g1/end-before-stream");
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() == 1, 20000);
+        QTest::qWait(300);
+        QVERIFY2(QFile::exists(protectedPath), "a failed sibling cleanup keeps the winner");
+        QVERIFY(QFile::exists(rootPath));
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        QVERIFY(client.hasSavedEnd());
+
+        // One wake, no new answer: the resolved intent is cleaned up, never POSTed again.
+        heldSibling.close();
+        QVERIFY(QMetaObject::invokeMethod(&client, "onNetworkBack"));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(protectedPath) && !QFile::exists(rootPath), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QVERIFY(!client.hasSavedEnd());
+        QCOMPARE(m_fake->bodiesFor(endPath).size(), 1);
+    }
+
+    // CR-06/B3: a verify 404 keeps a newer End; a completed verify holds Home and Try again until
+    // the newer record resolves. Both share one attached never-streamed setup.
+    void attachNeverStreamedStagesForANewerEnd(SeatHubClient& client, FakeEngineSession*& engine)
+    {
+        engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("ACTIVE"));
+        client.teardown()->setVerifyIntervalMs(1);
+        client.teardown()->setTeardownGraceMs(1);
+        client.beginSession(QStringLiteral("s-stages"));
+        emit engine->displayLaunchError(QStringLiteral("boom"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        client.dismissError();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-stages"), 15000);
+        // The 1 ms grace only forces the setup's own teardown to time out; once attached, the
+        // verify below is held, so let the controller wait on it (LEARNINGS: a second verify
+        // attempt needs a real grace).
+        client.teardown()->setTeardownGraceMs(5000);
+    }
+
+    void aVerify404KeepsANewerEndAndShowsNoError()
+    {
+        const QString protectedPath =
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.protected"));
+        SeatHubClient client;
+        FakeEngineSession* engine = nullptr;
+        attachNeverStreamedStagesForANewerEnd(client, engine);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerEnd(
+            200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("COMPLETED"));
+        m_fake->answerSessionBody(canonicalErrorBody(404, QStringLiteral("SH-0000A1")));
+        m_fake->answerSessionReadStatus(404);
+        m_fake->holdNextSessionGet();
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 15000);
+
+        QByteArray replacementBytes;
+        {
+            EndOutbox writer(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")));
+            EndReport report;
+            report.hasHold = true;
+            report.hold = true;
+            EndOutbox::Entry saved;
+            QVERIFY(writer.put(QStringLiteral("s-stages"), accountAId(), false, report,
+                               EndDelivery::Protected, &saved));
+            QFile writtenFile(protectedPath);
+            QVERIFY(writtenFile.open(QIODevice::ReadOnly));
+            replacementBytes = writtenFile.readAll();
+        }
+        m_fake->answerEnd(0);
+
+        const int playsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions"));
+        m_fake->releaseHeldSessionGetAt(0);
+        QTest::qWait(500);
+        QFile replacement(protectedPath);
+        QVERIFY2(replacement.open(QIODevice::ReadOnly), "the newer record must survive the 404");
+        QCOMPARE(replacement.readAll(), replacementBytes);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        QVERIFY2(client.appState() != QStringLiteral("error"),
+                 "a stale verify 404 must not raise the error screen");
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), playsBefore);
+
+        engine->deleteLater();
+    }
+
+    void aVerifiedEndDoesNotPlayPastANewerUnresolvedEnd()
+    {
+        const QString protectedPath =
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.protected"));
+        SeatHubClient client;
+        FakeEngineSession* engine = nullptr;
+        attachNeverStreamedStagesForANewerEnd(client, engine);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerEnd(
+            200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("COMPLETED"));
+        m_fake->holdNextSessionGet();
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 15000);
+
+        QByteArray replacementBytes;
+        {
+            EndOutbox writer(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")));
+            EndReport report;
+            report.hasHold = true;
+            report.hold = true;
+            EndOutbox::Entry saved;
+            QVERIFY(writer.put(QStringLiteral("s-stages"), accountAId(), false, report,
+                               EndDelivery::Protected, &saved));
+            QFile writtenFile(protectedPath);
+            QVERIFY(writtenFile.open(QIODevice::ReadOnly));
+            replacementBytes = writtenFile.readAll();
+        }
+        m_fake->answerEnd(0);
+
+        const int playsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions"));
+        m_fake->releaseHeldSessionGetAt(0);
+        QTest::qWait(500);
+        QByteArray survived;
+        {
+            QFile replacement(protectedPath);
+            QVERIFY2(replacement.open(QIODevice::ReadOnly),
+                     "a completed verify must not delete a newer End");
+            survived = replacement.readAll();
+        }
+        QCOMPARE(survived, replacementBytes);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        QVERIFY2(client.retryBusy(), "Try again must keep waiting on the newer record");
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), playsBefore);
+
+        // The newer record's own drain answer resolves it; the wait then continues with one Play.
+        m_fake->answerEnd(
+            200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        QVERIFY(QMetaObject::invokeMethod(&client, "onNetworkBack"));
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")),
+                                  playsBefore + 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(protectedPath), 15000);
+
+        engine->deleteLater();
+    }
+
+    void aResolvedEndWhoseSiblingCleanupFailsRecoversOnTheTimer()
+    {
+        const QString account = accountAId();
+        const QString session = QStringLiteral("s-g1");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QDir().mkpath(outboxDir);
+        const QString rootPath = QDir(outboxDir).filePath(session + QStringLiteral(".json"));
+        const QString protectedPath =
+            QDir(outboxDir).filePath(session + QStringLiteral(".protected"));
+        {
+            QFile root(rootPath);
+            QVERIFY(root.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            root.write(QStringLiteral(
+                           "{\"account_id\":\"%1\",\"session_id\":\"%2\",\"failed\":false}")
+                           .arg(account, session)
+                           .toUtf8());
+        }
+        {
+            QFile guarded(protectedPath);
+            QVERIFY(guarded.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            guarded.write(
+                QStringLiteral("{\"account_id\":\"%1\",\"session_id\":\"%2\",\"failed\":false,"
+                               "\"delivery\":\"protected\",\"report\":{\"hold\":false}}")
+                    .arg(account, session)
+                    .toUtf8());
+        }
+        QFile heldSibling(rootPath);
+        QVERIFY(heldSibling.open(QIODevice::ReadOnly));
+
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        const QString endPath = QStringLiteral("/api/sessions/s-g1/end-before-stream");
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() == 1, 20000);
+        QTest::qWait(300);
+        QVERIFY2(QFile::exists(protectedPath), "a failed sibling cleanup keeps the winner");
+        QVERIFY(QFile::exists(rootPath));
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+
+        // CR-07: no manual wake. The pending cleanup must arm its own paced retry.
+        heldSibling.close();
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(protectedPath) && !QFile::exists(rootPath),
+                                 25000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QVERIFY(!client.hasSavedEnd());
+        QCOMPARE(m_fake->bodiesFor(endPath).size(), 1);
+    }
+
+    void aProtectedRecordWithAStrayMarkerReplaysOnTheGuardedRoute()
+    {
+        // CR-08 post-code pin (LEARNINGS 107): the reader decides the route from `delivery`, never
+        // from stray legacy markers. A `.protected` record with only report markers must replay on
+        // the guarded route with a clean body.
+        const QString session = QStringLiteral("s-pin");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QDir().mkpath(outboxDir);
+        QJsonObject report;
+        report.insert(QStringLiteral("hold"), false);
+        report.insert(QStringLiteral("active_end_confirmed"), true);
+        report.insert(QStringLiteral("hold_minimum_disclosed"), true);
+        QJsonObject entry;
+        entry.insert(QStringLiteral("account_id"), accountAId());
+        entry.insert(QStringLiteral("session_id"), session);
+        entry.insert(QStringLiteral("failed"), false);
+        entry.insert(QStringLiteral("report"), report);
+        const QString path = QDir(outboxDir).filePath(session + QStringLiteral(".protected"));
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(entry).toJson(QJsonDocument::Compact));
+        }
+
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerEnd(
+            200, QByteArrayLiteral("{\"id\":\"s-pin\",\"state\":\"CANCELLED\"}"));
+        client.retryNow();
+        const QString protectedPath =
+            QStringLiteral("/api/sessions/s-pin/end-before-stream");
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(protectedPath), 1, 20000);
+        const QByteArray body = QByteArray(m_fake->bodyFor(protectedPath));
+        QVERIFY2(!body.contains(QByteArrayLiteral("active_end_confirmed")),
+                 "a stray marker must not reach the guarded body");
+        QVERIFY2(!body.contains(QByteArrayLiteral("hold_minimum_disclosed")),
+                 "a stray marker must not reach the guarded body");
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-pin/end")), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(path), 15000);
+    }
+
+    /// E-01 (Slice 3): an attached pre-stream End whose save fails is remembered and retried byte
+    /// for byte through the same route, with the outbox's own dropped line at both attempts and the
+    /// predecessor's bytes untouched.
+    void anAttachedPreStreamEndThatCannotBeSavedIsRememberedAndRetried()
+    {
+        LogLineCapture log;
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QDir().mkpath(outboxDir);
+        const QString predecessor = QDir(outboxDir).filePath(session + QStringLiteral(".json"));
+        const QByteArray predecessorBytes =
+            QStringLiteral("{\"account_id\":\"%1\",\"session_id\":\"%2\",\"failed\":true,"
+                           "\"report\":{\"stage\":\"older-record\"}}")
+                .arg(accountAId(), session)
+                .toUtf8();
+        {
+            QFile seed(predecessor);
+            QVERIFY(seed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            seed.write(predecessorBytes);
+        }
+        // Held without share-delete for the duration, so every save attempt for this session fails.
+        QFile held(predecessor);
+        QVERIFY(held.open(QIODevice::ReadOnly));
+
+        m_fake->answerEnd(0); // a transport failure: the first attempt is kept and paced
+        client.interrupt();
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() >= 2, 30000);
+
+        const QString dropped =
+            QStringLiteral("end_outbox event=dropped answer=none session=s-stages count=1");
+        const QStringList lines = log.texts(QStringLiteral("seathub.end_outbox"));
+        QVERIFY2(lines.contains(dropped), "each failed save attempt logs its own dropped line");
+        QCOMPARE(lines.count(dropped), 2);
+
+        // The predecessor is untouched and the retry carries exactly the first body.
+        {
+            QFile after(predecessor);
+            QVERIFY(after.open(QIODevice::ReadOnly));
+            QCOMPARE(after.readAll(), predecessorBytes);
+        }
+        const QList<QByteArray> bodies = m_fake->bodiesFor(endPath);
+        QCOMPARE(bodies.size(), 2);
+        QCOMPARE(bodies.at(1), bodies.at(0));
+        QVERIFY2(!bodies.at(1).contains(QByteArrayLiteral("older-record")),
+                 "the retry must carry the new intent, never the older record");
+        held.close();
+    }
+
+    /// CR-05 (r3 B2): a volatile intent accepted by its POST proves nothing about the durable
+    /// record it shadowed. Only the authenticated owned read may retire that exact predecessor,
+    /// and it must stay the capture's subject on later drains - never become a POST again.
+    void anAcceptedVolatileEndRetiresOnlyItsCapturedPredecessor()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QDir().mkpath(outboxDir);
+        const QString predecessor = QDir(outboxDir).filePath(session + QStringLiteral(".json"));
+        const QByteArray predecessorBytes =
+            QStringLiteral("{\"account_id\":\"%1\",\"session_id\":\"%2\",\"failed\":true,"
+                           "\"report\":{\"stage\":\"older-record\"}}")
+                .arg(accountAId(), session)
+                .toUtf8();
+        {
+            QFile seed(predecessor);
+            QVERIFY(seed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            seed.write(predecessorBytes);
+        }
+        QFile held(predecessor);
+        QVERIFY(held.open(QIODevice::ReadOnly));
+
+        // The first send fails at transport level; the retry then gets a matching ENDING answer,
+        // so the volatile intent is accepted while its save is still blocked by the held file.
+        m_fake->answerEnd(0);
+        client.interrupt();
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() >= 1, 30000);
+        m_fake->queueEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        m_fake->answerSession(session, QStringLiteral("ACTIVE"));
+        m_fake->holdNextSessionGet();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 30000);
+        QCOMPARE(m_fake->heldSessionGetPath(0), QStringLiteral("/api/sessions/s-stages"));
+
+        const int bodiesAtAcceptance = m_fake->bodiesFor(endPath).size();
+        for (const QByteArray& body : m_fake->bodiesFor(endPath)) {
+            QVERIFY2(!body.contains(QByteArrayLiteral("older-record")),
+                     "the predecessor is never this run's POST");
+        }
+
+        // The read is inconclusive (ACTIVE). The capture stays and the next drain does a
+        // cleanup-only owned read for it - no POST of the predecessor.
+        m_fake->holdNextSessionGet();
+        m_fake->releaseHeldSessionGetAt(0);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 2, 30000);
+        QCOMPARE(m_fake->bodiesFor(endPath).size(), bodiesAtAcceptance);
+        {
+            QFile after(predecessor);
+            QVERIFY(after.open(QIODevice::ReadOnly));
+            QCOMPARE(after.readAll(), predecessorBytes);
+        }
+
+        // The conclusive read retires exactly the captured predecessor, and Home recovers.
+        held.close();
+        m_fake->answerSession(session, QStringLiteral("COMPLETED"));
+        m_fake->releaseHeldSessionGetAt(1);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(predecessor), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QVERIFY(!client.hasSavedEnd());
+        QCOMPARE(m_fake->bodiesFor(endPath).size(), bodiesAtAcceptance);
+    }
+
+    /// CR-05 (r3 B2): while the volatile intent's owned read is held, a replacement is written at
+    /// the same path with different bytes and no live owner. The old proof may not rescan and
+    /// retire the replacement.
+    void aHeldVolatileProofNeverRetiresAReplacedPredecessor()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QDir().mkpath(outboxDir);
+        const QString predecessor = QDir(outboxDir).filePath(session + QStringLiteral(".json"));
+        const QByteArray predecessorBytes =
+            QStringLiteral("{\"account_id\":\"%1\",\"session_id\":\"%2\",\"failed\":true,"
+                           "\"report\":{\"stage\":\"older-record\"}}")
+                .arg(accountAId(), session)
+                .toUtf8();
+        {
+            QFile seed(predecessor);
+            QVERIFY(seed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            seed.write(predecessorBytes);
+        }
+        QFile held(predecessor);
+        QVERIFY(held.open(QIODevice::ReadOnly));
+
+        m_fake->answerEnd(0);
+        client.interrupt();
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() >= 1, 30000);
+        m_fake->queueEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        m_fake->answerSessionReadStatus(404);
+        m_fake->answerSessionBody(canonicalErrorBody(404, QStringLiteral("SH-0000A1")));
+        m_fake->holdNextSessionGet();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 30000);
+        QCOMPARE(m_fake->heldSessionGetPath(0), QStringLiteral("/api/sessions/s-stages"));
+        QCOMPARE(m_fake->heldSessionGetStatus(0), 404);
+
+        // A replacement appears at the same path while the proof is in flight: different bytes,
+        // no live owner (the direct writer never registers an intent).
+        held.close();
+        EndOutbox outbox(outboxDir);
+        EndReport replacementReport;
+        replacementReport.stage = QStringLiteral("replacement");
+        EndOutbox::Entry written;
+        QVERIFY(outbox.put(session, accountAId(), false, replacementReport, EndDelivery::Legacy,
+                           &written));
+        QByteArray replacementBytes;
+        {
+            QFile replacement(predecessor);
+            QVERIFY(replacement.open(QIODevice::ReadOnly));
+            replacementBytes = replacement.readAll();
+        }
+        QVERIFY(!replacementBytes.isEmpty());
+        QVERIFY(replacementBytes != predecessorBytes);
+
+        m_fake->releaseHeldSessionGetAt(0);
+        QTest::qWait(600);
+        QVERIFY2(QFile::exists(predecessor), "a replacement must survive the old proof");
+        {
+            QFile after(predecessor);
+            QVERIFY(after.open(QIODevice::ReadOnly));
+            QCOMPARE(after.readAll(), replacementBytes);
+        }
+    }
+
+    /// CR-07 (r3 B2): the winner's acceptance must skip a same-byte sibling whose path owner
+    /// changed since the send. The pre-engine Legacy write rewrites the root byte-identically
+    /// under a new intent, which is exactly what a byte-only cleanup cannot see.
+    void aSameByteSiblingRewrittenUnderANewOwnerSurvivesTheOldAcceptance()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString rootPath =
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.json"));
+        const QString winnerPath =
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.protected"));
+        QDir().mkpath(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")));
+
+        // The pre-engine Legacy writer's own report for this attempt.
+        EndReport report;
+        report.customerQuit = true;
+        EndOutbox outbox(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")));
+        QVERIFY(outbox.put(session, accountAId(), false, report, EndDelivery::Legacy));
+        QVERIFY(outbox.put(session, accountAId(), false, report, EndDelivery::Protected));
+        QByteArray rootBytes;
+        {
+            QFile root(rootPath);
+            QVERIFY(root.open(QIODevice::ReadOnly));
+            rootBytes = root.readAll();
+        }
+        QVERIFY(!rootBytes.isEmpty());
+
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end-before-stream");
+        const int first = m_fake->endRequestCount() + 1;
+        m_fake->holdEndOccurrence(first);
+        m_fake->holdEndOccurrence(first + 1);
+        // Occurrence 1 (detached winner) is accepted; occurrence 2 (the root) stays pending.
+        m_fake->queueEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"CANCELLED\"}"));
+        m_fake->queueEnd(200, QByteArrayLiteral("{\"status\":true}"));
+
+        client.retryNow();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 1, 20000);
+
+        // The pre-engine quit writes the same root bytes again under a new owner and sends it.
+        client.interrupt();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 2, 20000);
+        {
+            QFile root(rootPath);
+            QVERIFY(root.open(QIODevice::ReadOnly));
+            QCOMPARE(root.readAll(), rootBytes);
+        }
+
+        // The old winner's acceptance retires only the winner; the root's owner changed since the
+        // send, so the sibling skip leaves it alone for its own intent.
+        m_fake->releaseHeldEndAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(winnerPath), 15000);
+        QVERIFY2(QFile::exists(rootPath), "a sibling rewritten under a new owner must survive");
+        {
+            QFile root(rootPath);
+            QVERIFY(root.open(QIODevice::ReadOnly));
+            QCOMPARE(root.readAll(), rootBytes);
+        }
+        m_fake->releaseHeldEndAt(1);
+    }
+
+    /// Final review Blocker 1: the captured-predecessor cleanup read may not run while the
+    /// volatile End is unsent or in flight. The volatile POST itself fails, is retried, and only
+    /// its own acceptance may start the cleanup read for the record it shadows.
+    void aFailedVolatileEndIsRetriedBeforeItsCapturedPredecessorIsRead()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QDir().mkpath(outboxDir);
+        const QString predecessor = QDir(outboxDir).filePath(session + QStringLiteral(".json"));
+        const QByteArray predecessorBytes =
+            QStringLiteral("{\"account_id\":\"%1\",\"session_id\":\"%2\",\"failed\":true,"
+                           "\"report\":{\"stage\":\"older-record\"}}")
+                .arg(accountAId(), session)
+                .toUtf8();
+        {
+            QFile seed(predecessor);
+            QVERIFY(seed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            seed.write(predecessorBytes);
+        }
+        // The held handle makes this run's own save fail, so its End is volatile; the durable
+        // record it shadows is exactly the capture this test is about.
+        QFile held(predecessor);
+        QVERIFY(held.open(QIODevice::ReadOnly));
+
+        // The volatile End's own POST fails at transport level. The drain must retry that POST
+        // before it issues any session read: a cleanup read here would retire the very bytes the
+        // retry still needs and would hide the retry behind a GET. The pairing poll's own read
+        // (taken before the End exists) is the baseline.
+        m_fake->answerEnd(0);
+        const int sessionReadsBefore =
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-stages"));
+        client.interrupt();
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() >= 2, 30000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-stages")),
+                 sessionReadsBefore);
+
+        // Accept the retry. That acceptance is the first event allowed to start the cleanup read,
+        // and the read is held so the wire order is provable: the End POST, then the session GET.
+        m_fake->answerEnd(200,
+                          QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        m_fake->answerSession(session, QStringLiteral("COMPLETED"));
+        m_fake->holdNextSessionGet();
+        QVERIFY(QMetaObject::invokeMethod(&client, "onNetworkBack"));
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() == 3
+                                     || m_fake->heldSessionGetCount() > 0,
+                                 15000);
+        QVERIFY2(m_fake->bodiesFor(endPath).size() == 3,
+                 "the captured predecessor was read before the volatile End was retried");
+        for (const QByteArray& body : m_fake->bodiesFor(endPath)) {
+            QVERIFY2(!body.contains(QByteArrayLiteral("older-record")),
+                     "the predecessor is never this run's POST");
+        }
+
+        // The accepted retry's own cleanup read is the held GET. Close the held handle first so
+        // its Windows removal can succeed, then prove the shadowed record retires.
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 15000);
+        held.close();
+        m_fake->releaseHeldSessionGetAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(predecessor), 15000);
+    }
+
+    /// Final review Blocker 2: a sign-out ends the process's ownership of every End intent it
+    /// held. The saved record is still replayed after signing back in, with no stale token.
+    void aSavedEndSurvivesASignOutAndReSignIn()
+    {
+        SeatHubClient client;
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end");
+        const QString outboxFile =
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.json"));
+        m_fake->answerEnd(0);
+        client.interrupt();
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(outboxFile), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size(), 1, 15000);
+
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+
+        // The same account signs back in; its own record is still owed.
+        m_fake->answerMe(200, accountBody());
+        m_fake->answerWallet(200, walletBody(90));
+        m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_for_a_again\"}"));
+        m_fake->answerEnd(200,
+                          QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"CANCELLED\"}"));
+        client.signInWithPassword(QStringLiteral("lina@example.com"), QStringLiteral("irrelevant"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QVERIFY(QMetaObject::invokeMethod(&client, "onNetworkBack"));
+
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(outboxFile), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size(), 2, 15000);
+    }
+
+    /// Final review Blocker 4: the route saved with the intent is the one its confirmation must
+    /// clear. A Protected volatile End confirmed by the server must stop being unconfirmed, even
+    /// though the facade's generic `m_endDelivery` default is Legacy.
+    void anUnwritablePreStreamEndClearsAfterTheEndIsConfirmed()
+    {
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        client.session()->attachSession(engine);
+
+        const QString session = QStringLiteral("s-stages");
+        const QString endPath = QStringLiteral("/api/sessions/s-stages/end-before-stream");
+        const QString blocker = QDir(m_dir->path()).filePath(QStringLiteral("blocked"));
+        {
+            QFile blockerFile(blocker);
+            QVERIFY(blockerFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            blockerFile.write("not a directory");
+        }
+        client.setEndOutboxDirectory(QDir(blocker).filePath(QStringLiteral("end-outbox")));
+
+        m_fake->answerEnd(200,
+                          QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"ENDING\"}"));
+        m_fake->answerSession(session, QStringLiteral("CANCELLED"));
+        client.teardown()->setVerifyIntervalMs(1);
+        client.teardown()->setTeardownGraceMs(5000);
+
+        // Blocker 4: the pre-Play End is captured with its own Protected delivery, but
+        // `endAttachedSessionBeforePlay()` never sets `m_endDelivery`, so every clear site using
+        // the member compares the confirmed intent against the attempt's default (Legacy) and
+        // leaves the volatile record in place. A fresh Play must not stay blocked after the server
+        // confirmed this End.
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->endRequestCount(), 1, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasUnconfirmedEndForAccount(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(endPath), 1);
+        endStreaming(client, engine);
+    }
+
+    /// Final review Major 7: the detached 404 owned read retires the winner and its superseded
+    /// siblings only while the sibling still maps to the owner snapshot taken when the intent was
+    /// sent. A sibling rewritten under a new owner must survive.
+    void aDetached404ReadKeepsASiblingRewrittenUnderANewOwner()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString session = QStringLiteral("s-stages");
+        const QString rootPath =
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.json"));
+        const QString winnerPath =
+            QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-stages.protected"));
+        QDir().mkpath(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")));
+
+        EndReport report;
+        report.customerQuit = true;
+        EndOutbox outbox(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")));
+        QVERIFY(outbox.put(session, accountAId(), false, report, EndDelivery::Legacy));
+        QVERIFY(outbox.put(session, accountAId(), false, report, EndDelivery::Protected));
+        QByteArray rootBytes;
+        {
+            QFile root(rootPath);
+            QVERIFY(root.open(QIODevice::ReadOnly));
+            rootBytes = root.readAll();
+        }
+        QVERIFY(!rootBytes.isEmpty());
+
+        // The detached winner's POST is answered 404, so its reconcile read is the only proof.
+        m_fake->answerEnd(404);
+        m_fake->answerSessionReadStatus(404);
+        m_fake->answerSessionBody(canonicalErrorBody(404, QStringLiteral("SH-0000A1")));
+        m_fake->holdNextSessionGet();
+        client.retryNow();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldSessionGetCount(), 1, 20000);
+        QCOMPARE(m_fake->heldSessionGetPath(0), QStringLiteral("/api/sessions/s-stages"));
+
+        // While the read is held, the pre-engine quit rewrites the root byte-identically under a
+        // new owner. Its own End stays held so it cannot resolve first.
+        m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+        client.interrupt();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 1, 20000);
+        {
+            QFile root(rootPath);
+            QVERIFY(root.open(QIODevice::ReadOnly));
+            QCOMPARE(root.readAll(), rootBytes);
+        }
+
+        m_fake->releaseHeldSessionGetAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(winnerPath), 15000);
+        QVERIFY2(QFile::exists(rootPath), "a sibling rewritten under a new owner must survive");
+        {
+            QFile root(rootPath);
+            QVERIFY(root.open(QIODevice::ReadOnly));
+            QCOMPARE(root.readAll(), rootBytes);
+        }
+        m_fake->releaseHeldEndAt(0);
     }
 
     void theEndOutboxLogsDeliveredAndAnUnreadableFileAsClosedLines()

@@ -131,7 +131,7 @@ bool TeardownController::advanceTo(TeardownStage stage)
 }
 
 void TeardownController::teardown(const QString& sessionId, const QString& clientUuid, bool failed,
-                                  const EndReport& report)
+                                  const EndReport& report, EndDelivery delivery, quint64 token)
 {
     if (!onOwnThread()) {
         // HR-01: `m_verifyTimer` is a child of this object, and this object is moved to the
@@ -143,8 +143,8 @@ void TeardownController::teardown(const QString& sessionId, const QString& clien
         // silently re-derive the parameterless defaults on the owning thread, telling the server
         // "customer ended" (or leaving out what it knew) for what was actually a connect failure
         // (D-05/D-23).
-        QMetaObject::invokeMethod(this, [this, sessionId, clientUuid, failed, report]() {
-            teardown(sessionId, clientUuid, failed, report);
+        QMetaObject::invokeMethod(this, [this, sessionId, clientUuid, failed, report, delivery, token]() {
+            teardown(sessionId, clientUuid, failed, report, delivery, token);
         }, Qt::QueuedConnection);
         return;
     }
@@ -163,6 +163,8 @@ void TeardownController::teardown(const QString& sessionId, const QString& clien
 
     m_sessionId = sessionId;
     m_clientUuid = clientUuid;
+    m_delivery = delivery;
+    m_token = token;
     m_finished = false;
     m_cleared = false;
     m_stage = TeardownStage::Idle;
@@ -179,13 +181,16 @@ void TeardownController::teardown(const QString& sessionId, const QString& clien
         return;
     }
 
-    // Step 1 on the rig, requested through the only route this client has. `POST /end` is
-    // idempotent, so pressing End twice is not an error.
+    // Step 1 on the rig, requested through the only route this client has. The route is the
+    // immutable delivery saved with the intent: a guarded connecting End goes to the protected
+    // route and never falls back to `/end`; a fresh active answer carries the one marker `/end`
+    // accepts (contract 3.60.2). Both are idempotent, so pressing End twice is not an error.
     const quint64 attempt = m_attempt;
-    m_client->endSession(sessionId, failed, report, [this, attempt](const ControlPlaneResult& result) {
-        handleEndResult(attempt, result);
-    });
-    emit endDispatched(sessionId);
+    m_client->endSessionWithDelivery(sessionId, failed, report, delivery,
+                                     [this, attempt, token](const ControlPlaneResult& result) {
+                                         handleEndResult(attempt, token, result);
+                                     });
+    emit endDispatched(sessionId, token);
 }
 
 void TeardownController::cancel()
@@ -205,7 +210,46 @@ void TeardownController::cancel()
     setState(QString::fromLatin1(kStateIdle));
 }
 
-void TeardownController::handleEndResult(quint64 attempt, const ControlPlaneResult& result)
+void TeardownController::observe(const QString& sessionId, quint64 token)
+{
+    if (!onOwnThread()) {
+        QMetaObject::invokeMethod(this, [this, sessionId, token]() { observe(sessionId, token); },
+                                  Qt::QueuedConnection);
+        return;
+    }
+
+    if (sessionId.isEmpty()) {
+        return;
+    }
+
+    // A new observation attempt: a reply or verify tick of an earlier teardown no longer belongs
+    // here. The accepted POST is already on the wire, so only the reset block of `teardown()` runs,
+    // then the same Accepted tail `handleEndResult` uses.
+    ++m_attempt;
+    m_verifyTimer->stop();
+    m_sessionId = sessionId;
+    m_token = token;
+    m_finished = false;
+    m_cleared = false;
+    m_stage = TeardownStage::Idle;
+    m_clock.start();
+
+    qCInfo(seathubTeardown) << "observing accepted End for session" << sessionId;
+
+    if (!advanceTo(TeardownStage::Disable)) {
+        return;
+    }
+    if (!advanceTo(TeardownStage::Unpair)) {
+        return;
+    }
+    if (!advanceTo(TeardownStage::Verify)) {
+        return;
+    }
+    scheduleVerify();
+}
+
+void TeardownController::handleEndResult(quint64 attempt, quint64 token,
+                                         const ControlPlaneResult& result)
 {
     // An end reply of an earlier teardown must not advance this one to waiting on the session: this
     // one's own `POST /end` has not been answered.
@@ -213,28 +257,52 @@ void TeardownController::handleEndResult(quint64 attempt, const ControlPlaneResu
         return;
     }
 
-    // V-OUTBOX (L06): the End POST itself has now been answered. The facade drops its durable
-    // record on 2xx (confirmed) or 404 (the session is already gone) and keeps it on 0/401/5xx.
-    // This is the acknowledgement of the HTTP call only - the teardown still observes the
-    // session's own progress below, and a terminal read is still the only proof the session ended.
-    emit endAnswered(m_sessionId, result.statusCode);
+    // V-OUTBOX (L06), contract 3.60.2: the answer is judged by mode and content, never by status
+    // alone. Only a matching `200 Session` already ENDING or terminal accepts the intent; a
+    // matching pre-ACTIVE/ACTIVE 200, a wrong id or a malformed body stays pending and keeps the
+    // durable record. A canonical 200 Error is a refusal. 404 is not proof on its own: the facade
+    // reconciles it through the authenticated owned-session read.
+    const EndAnswer answer = ControlPlaneClient::classifyEndAnswer(m_sessionId, result);
+    emit endAnswered(m_sessionId, token, result.statusCode, static_cast<int>(answer.kind),
+                     answer.state);
+
+    if (answer.kind == EndAnswerKind::Accepted) {
+        // The rig is now disabling the client and removing the pairing record. Those are steps 2
+        // and 3, and this client's only way to see them is the session's own progress, so it moves
+        // to observing them rather than performing them.
+        if (!advanceTo(TeardownStage::Unpair)) {
+            return;
+        }
+        if (!advanceTo(TeardownStage::Verify)) {
+            return;
+        }
+        scheduleVerify();
+        return;
+    }
+
+    if (answer.kind == EndAnswerKind::Pending) {
+        // The server answered but the session is unchanged. Do not advance, do not fail: the
+        // outbox keeps the exact intent and retries at its existing pace.
+        m_finished = true;
+        m_clock.invalidate();
+        return;
+    }
+
+    if (answer.kind == EndAnswerKind::Conflict || answer.kind == EndAnswerKind::NotFound) {
+        // The intent is refused (ACTIVE terms) or cannot be proven to exist yet. Resolve only the
+        // intent; the facade owns the re-ask/reconcile and must not treat this as a session end.
+        m_finished = true;
+        m_clock.invalidate();
+        return;
+    }
 
     if (!result.ok) {
         fail(result.toFailure());
         return;
     }
 
-    // The rig is now disabling the client and removing the pairing record. Those are steps 2
-    // and 3, and this client's only way to see them is the session's own progress, so it moves
-    // to observing them rather than performing them.
-    if (!advanceTo(TeardownStage::Unpair)) {
-        return;
-    }
-    if (!advanceTo(TeardownStage::Verify)) {
-        return;
-    }
-
-    scheduleVerify();
+    m_finished = true;
+    m_clock.invalidate();
 }
 
 void TeardownController::scheduleVerify()
@@ -285,24 +353,18 @@ void TeardownController::handleVerifyResult(quint64 attempt, const QString& sess
     }
 
     if (!result.ok) {
-        if (result.statusCode == 0) {
-            // Unreachable control plane. Keep waiting inside the grace window rather than
-            // declaring a result this client cannot actually know.
-            scheduleVerify();
+        const bool needsCanonicalError = result.statusCode == 200 || result.statusCode == 404;
+        if (result.statusCode != 0
+                && (!needsCanonicalError || ControlPlaneClient::isCanonicalError(result))) {
+            fail(result.toFailure());
             return;
         }
-        fail(result.toFailure());
-        return;
     }
 
     SessionInfo info;
-    if (!SessionInfo::parse(result.body, &info)) {
-        fail(SeatHubFailure::local(QString::fromLatin1(kTeardownFailedSentence)));
-        return;
-    }
-
-    if (!info.isTerminal()) {
-        // Still ENDING: the rig side has not finished. Wait.
+    if (!result.ok || result.statusCode != 200 || !SessionInfo::parse(result.body, &info)
+            || info.id != sessionId || !info.isTerminal()) {
+        // A reply without terminal proof for this session leaves verification pending.
         scheduleVerify();
         return;
     }
@@ -336,7 +398,7 @@ void TeardownController::handleVerifyResult(quint64 attempt, const QString& sess
     }
 
     qCInfo(seathubTeardown) << "teardown complete for session" << sessionId;
-    emit teardownCompleted(info, sessionId);
+    emit teardownCompleted(info, sessionId, m_token);
 }
 
 void TeardownController::fail(const SeatHubFailure& failure, const QString& failureCode)
@@ -354,5 +416,5 @@ void TeardownController::fail(const SeatHubFailure& failure, const QString& fail
     qCWarning(seathubTeardown) << "teardown failed; reference" << reported.reference
                                << "failure" << reported.failure;
 
-    emit teardownFailed(reported, m_sessionId);
+    emit teardownFailed(reported, m_sessionId, m_token);
 }

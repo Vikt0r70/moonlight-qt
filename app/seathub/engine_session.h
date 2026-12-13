@@ -48,6 +48,16 @@ public:
 
 using PairedHostPtr = std::shared_ptr<PairedHost>;
 
+/// H13 / Slice 2: the customer's answer, captured immutably at the moment the question produced it.
+/// A later label change can never rewrite what the customer saw or chose, and the facade no longer
+/// has to read mutable dialog state at answer time.
+struct EndChoiceAnswer
+{
+    bool hold = false;
+    int holdMinutes = -1;      // 10/30/60, 0 = no limit, -1 = no length read
+    bool activeTerms = false;  // the active cost line was on screen for this answer
+};
+
 /// One streaming session, as `SessionLifecycle` drives it.
 class EngineSession : public QObject
 {
@@ -80,6 +90,15 @@ public:
     {
         Q_UNUSED(owner);
         return false;
+    }
+
+    /// 08-09 (H11, ADR-0203 AM-5): the same one question when the server has already confirmed this
+    /// session ACTIVE while the client is still connecting (`CancelLostToActive`). The question then
+    /// draws the active-stream cost line, because the charge is real even though no frame has
+    /// arrived locally. The default keeps every fake and every other adapter on the plain route.
+    virtual bool requestEndChoiceConfirmedActive(QWindow* owner = nullptr)
+    {
+        return requestEndChoice(owner);
     }
 
     /// CUST-22 / ADR-0176: stop the local stream once its End has been persisted and the first
@@ -125,10 +144,10 @@ signals:
     void sessionFinished(int portTestResult);
     void readyForDeletion();
 
-    /// CUST-22 / ADR-0176: the customer answered the one end question. `hold` is exactly the
-    /// boolean the End carries (`SessionEndRequest.hold`); it is emitted once per answer and never
-    /// for a dismissal. Emitted on the Qt thread.
-    void endChoiceAnswered(bool hold);
+    /// CUST-22 / ADR-0176: the customer answered the one end question. The answer carries its own
+    /// immutable choice, length and drawn terms (H13); it is emitted once per answer and never for a
+    /// dismissal. Emitted on the Qt thread.
+    void endChoiceAnswered(const EndChoiceAnswer& answer);
 };
 
 Q_DECLARE_METATYPE(PairedHostPtr)
@@ -164,8 +183,11 @@ inline char specialComboLetterForCommand(const QString& kind)
 /// exists yet. Declared here (the seam the facade may call) and defined in
 /// `moonlight_engine_session.cpp`, so the dialog's Windows code stays inside the adapter and the
 /// facade never includes it. Returns true when the question is open; `answered` runs once, on the
-/// Qt thread, only for a real answer (never a dismissal).
-bool showEndChoiceOnQtOwner(QWindow* owner, const std::function<void(bool)>& answered);
+/// Qt thread, only for a real answer (never a dismissal). 08-09 (H11): `activeStream` is the
+/// caller's confirmed-stream context, and it selects the cost line the question draws. The answer
+/// carries that context back immutably (H13).
+bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
+                            const std::function<void(const EndChoiceAnswer&)>& answered);
 
 /// Close any open question without an answer (CUST-22 / ADR-0176, R4 F13). Inert when none is open
 /// and on non-Windows builds. Called when an attempt ends or a new one starts, so a stale question

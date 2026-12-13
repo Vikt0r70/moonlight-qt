@@ -1136,11 +1136,31 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // O01: whether the customer quit, and whether the engine named a failure, are facts about one
     // attempt. A quit or a failure of the attempt before this one never colours this one's end.
     m_customerQuit = false;
+    // H13: the server's ACTIVE conflict, the saved route and any re-ask belong to this attempt.
+    m_activeTermsLatched = false;
+    m_endDelivery = EndDelivery::Legacy;
+    m_endReaskScheduled = false;
+    m_hasSentEndEntry = false;
+    m_sentEndSessionId.clear();
+    m_sentEndAccountId.clear();
+    m_sentEndAuthEpoch = 0;
+    // A reply to the previous attempt's End must not resolve against this one. Its send-time token
+    // no longer matches any live intent, so it is dropped.
+    m_sentEndToken = 0;
+    // This attachment generation owns no earlier End record: a drain already in flight can no
+    // longer retire its path, even when the new attempt writes the same account, route and bytes.
+    m_endRecordOwners.clear();
     // ADR-0176: an answer belongs to exactly one stream, like the quit above. A dismissal writes
     // nothing, so an unanswered attempt ends up with no `hold` on the wire.
     m_endChoiceHas = false;
     m_endChoiceHold = false;
     m_endChoiceHoldMinutes = -1;
+    m_endChoiceHoldDisclosed = false;
+    m_endChoiceActiveTerms = false;
+    // 08-09 (H11): the dialog's own record of its last answer (length and drawn cost line) belongs to
+    // the attempt that answered it. Cleared here so an answer with no dialog behind it - a later
+    // attempt's engine signal, a test double - can never read the previous attempt's disclosure.
+    seathub::EndChoiceDialog::forgetLastAnswer();
     m_endDispatchedForAttempt = false;
     m_endStopRequested = false;
     m_engineFailed = false;
@@ -1291,6 +1311,11 @@ void SeatHubClient::setSignedIn(bool signedIn)
         return;
     }
     m_signedIn = signedIn;
+    if (!signedIn) {
+        // H13: an ACTIVE latch belongs to the account and attempt whose server word set it.
+        m_activeTermsLatched = false;
+        m_endReaskScheduled = false;
+    }
     emit signedInChanged();
     updateDiagnosticsNotice();
 }
@@ -1328,6 +1353,9 @@ void SeatHubClient::setAttachedSession(const QString& sessionId)
         m_sessionEnded = false;
         // 04-29 (D1): with no session attached there is no cancelled attempt for Play to skip.
         m_attemptEndedByCancel = false;
+        // H13: the ACTIVE terms belonged to that attached attempt.
+        m_activeTermsLatched = false;
+        m_endReaskScheduled = false;
     }
 }
 
@@ -1359,11 +1387,15 @@ EndReport SeatHubClient::newEndReport() const
         // did not come from the real dialog (a test double, an engine answer with no length), and
         // then the body carries only `hold`.
         report.holdMinutes = m_endChoiceHold ? m_endChoiceHoldMinutes : -1;
+        // 08-09 (H11, ADR-0203 AM-3): `true` only for the Hold that confirmed the active-stream cost
+        // line in that same dialog. A generic Hold, an older answer and a dismissal never carry it.
+        report.holdMinimumDisclosed = m_endChoiceHold && m_endChoiceHoldDisclosed;
+        report.activeTerms = m_endChoiceActiveTerms;
     }
     return report;
 }
 
-void SeatHubClient::adoptEndChoice(bool hold)
+void SeatHubClient::adoptEndChoice(const EndChoiceAnswer& answer)
 {
     // One answer per attempt: a second signal from the same stream cannot overwrite the first, and
     // `beginSession()` clears both fields for the next stream.
@@ -1371,8 +1403,12 @@ void SeatHubClient::adoptEndChoice(bool hold)
         return;
     }
     m_endChoiceHas = true;
-    m_endChoiceHold = hold;
-    m_endChoiceHoldMinutes = hold ? seathub::EndChoiceDialog::chosenHoldMinutes() : -1;
+    m_endChoiceHold = answer.hold;
+    // H13: the answer arrives with its own length and drawn terms, captured where the question was
+    // answered. Nothing here re-reads mutable dialog state, so a later relabel cannot rewrite it.
+    m_endChoiceHoldMinutes = answer.hold ? answer.holdMinutes : -1;
+    m_endChoiceHoldDisclosed = answer.hold && answer.activeTerms;
+    m_endChoiceActiveTerms = answer.activeTerms;
 }
 
 void SeatHubClient::onUpstreamSessionChanged()
@@ -1396,7 +1432,7 @@ void SeatHubClient::markCustomerDeliberateEnd()
     m_manualEndObserved.store(true);
 }
 
-void SeatHubClient::handleEndChoiceAnswered(bool hold)
+void SeatHubClient::handleEndChoiceAnswered(const EndChoiceAnswer& answer)
 {
     // CUST-22 / ADR-0176 (R4 F12, R6): drop a late answer before adopting it. Either this attempt's
     // End is already on the wire (an independent end, a retry, a stop), or the session guard was
@@ -1406,7 +1442,7 @@ void SeatHubClient::handleEndChoiceAnswered(bool hold)
         qCInfo(seathubClient) << "end answer dropped: this attempt's End is already on the wire";
         return;
     }
-    adoptEndChoice(hold);
+    adoptEndChoice(answer);
     dispatchCustomerEnd();
     if (m_endStopRequested) {
         return;
@@ -1428,7 +1464,13 @@ void SeatHubClient::dispatchCustomerEnd()
         return;
     }
     m_endDispatchedForAttempt = true;
-    markCustomerDeliberateEnd();
+    m_endDelivery = m_endChoiceActiveTerms ? EndDelivery::Active : EndDelivery::Protected;
+    if (m_endDelivery != EndDelivery::Protected) {
+        // Only a fresh active answer (or the legacy in-stream path) is a deliberate quit at
+        // dispatch. A guarded connecting End is classified as a quit only once the server accepts
+        // it (contract 3.60.2).
+        markCustomerDeliberateEnd();
+    }
     if (!inControlPlaneSession()) {
         // The tracer and other token-less paths have no server End to carry the choice; the local
         // stream still ends once.
@@ -1438,22 +1480,41 @@ void SeatHubClient::dispatchCustomerEnd()
     // R4 F12: the duplicate End claim was made by `handleEndChoiceAnswered()` before this call, in
     // the same order as every other End. The outbox writes the answer with that one claim.
     EndReport report = newEndReport();
-    const bool durable = m_endOutbox.put(m_sessionId, m_accountId, false, report);
+    EndOutbox::Entry written;
+    const bool durable = m_endOutbox.put(m_sessionId, m_accountId, false, report, m_endDelivery,
+                                         &written);
+    captureSentEndIntent(m_sessionId, m_endDelivery, durable ? &written : nullptr);
     if (!durable) {
         qCWarning(seathubClient)
             << "end outbox write failed - this End has no durable record:" << m_sessionId;
-        rememberUnconfirmedEnd(m_sessionId, false, report);
+        // CR-04: a failed save binds the reply to the volatile intent only; never to an older
+        // same-mode file the rescan happened to find.
+        m_hasSentEndEntry = false;
+        rememberUnconfirmedEnd(m_sessionId, false, report, m_endDelivery);
     }
     setHomeStatus(QString::fromLatin1(kHomeEnding));
-    m_teardown->teardown(m_sessionId, m_clientUuid, false, report);
+    m_teardown->teardown(m_sessionId, m_clientUuid, false, report, m_endDelivery,
+                         m_sentEndToken);
 }
 
-void SeatHubClient::handleEndDispatched(const QString& sessionId)
+void SeatHubClient::handleEndDispatched(const QString& sessionId, quint64 token)
 {
     // Only the customer's answered question stops anything. Every other teardown (a pairing
     // failure, a pre-stream End, cleanup) owns its own state transition; this signal is the
     // dialog's post-dispatch handoff and nothing else.
     if (!m_endChoiceHas || sessionId != m_sessionId || m_endStopRequested) {
+        return;
+    }
+    // The notice carries the identity of the send that produced it. A notice with no token, or
+    // from a send this facade has already left behind, is not this attempt's answer and must not
+    // stop the live engine.
+    if (token == 0 || token != m_sentEndToken || sessionId != m_sentEndSessionId
+        || m_accountId != m_sentEndAccountId || m_authEpoch != m_sentEndAuthEpoch) {
+        return;
+    }
+    if (m_endDelivery == EndDelivery::Protected) {
+        // H13: the guarded End is on the wire, but nothing irreversible happens until the server
+        // accepts it. The engine may already have started; the acceptance handler stops it.
         return;
     }
     m_endStopRequested = true;
@@ -1525,21 +1586,45 @@ void SeatHubClient::endAttachedSessionBeforeStream(bool failed)
         return;
     }
     setAttachedSessionEnded(true);
+    // CR-04 / B3: one End intent owns this session's end. `interrupt()` also runs after an
+    // accepted End to finish the attempt locally; by then this attempt's End is already on the
+    // wire or resolved, and minting a second one would leave a fresh unconfirmed Legacy record
+    // whose route never starts the controller's observation. A waiting Try again would then never
+    // be released: the second acceptance clears the volatile, but the teardown completion already
+    // saw an End owed and left Home "ending" with Play still busy. `m_endStopRequested` is this
+    // attempt's "End dispatched or accepted" marker; `beginSession()` and the Conflict re-ask
+    // reset it.
+    if (m_endStopRequested) {
+        return;
+    }
     if (m_teardownGuard.markStarted()) {
         // V-OUTBOX (L06): the End is written to disk before the first POST, tagged to the account
         // that pressed it, so a crash or restart mid-teardown still re-sends it until the server
         // confirms. `put` never carries a credential - only the account id.
-        const bool durable = m_endOutbox.put(m_sessionId, m_accountId, failed, newEndReport());
+        EndOutbox::Entry written;
+        const bool durable = m_endOutbox.put(m_sessionId, m_accountId, failed, newEndReport(),
+                                             EndDelivery::Legacy, &written);
+        captureSentEndIntent(m_sessionId, EndDelivery::Legacy, durable ? &written : nullptr);
         if (!durable) {
             // The record could not be written. The End is still attempted, but nothing durable
             // backs it: a restart cannot re-send it and Home must not claim it was saved.
             qCWarning(seathubClient)
                 << "end outbox write failed - this End has no durable record:" << m_sessionId;
+            // CR-04: bind the reply to the volatile intent only, never to an older same-mode file.
+            m_hasSentEndEntry = false;
+            // E-01: the End is still remembered for this run, so the paced drain retries it exactly
+            // as it retries a saved record. The report is the one this POST carries, so the retry's
+            // bytes are identical to the first send.
+            // E-01: the End is still remembered for this run, so the paced drain retries it exactly
+            // as it retries a saved record. The report is the one this POST carries, so the retry's
+            // bytes are identical to the first send.
+            rememberUnconfirmedEnd(m_sessionId, failed, EndReport());
         }
         // C-ENDING (screens.md §23): the End is unconfirmed either way, so Home shows the ending
         // state and Play stays disabled until the server confirms it - never ready before then.
         setHomeStatus(QString::fromLatin1(kHomeEnding));
-        m_teardown->teardown(m_sessionId, m_clientUuid, failed);
+        m_teardown->teardown(m_sessionId, m_clientUuid, failed, EndReport(), EndDelivery::Legacy,
+                             m_sentEndToken);
     }
     // else: this session's teardown was already claimed - by `handleReadyForDeletion()` or by an
     // earlier call here for the same session - and is already running. A second failure while it
@@ -1567,14 +1652,18 @@ void SeatHubClient::endPreStreamSessionWithReport(const EndReport& report)
         // earlier call here for the same session - and is already running (T-06.6-50).
         return;
     }
-    const bool durable = m_endOutbox.put(m_sessionId, m_accountId, true, report);
+    EndOutbox::Entry written;
+    const bool durable = m_endOutbox.put(m_sessionId, m_accountId, true, report,
+                                         EndDelivery::Legacy, &written);
+    captureSentEndIntent(m_sessionId, EndDelivery::Legacy, durable ? &written : nullptr);
     if (!durable) {
         qCWarning(seathubClient)
             << "end outbox write failed - this End has no durable record:" << m_sessionId;
         rememberUnconfirmedEnd(m_sessionId, true, report);
     }
     setHomeStatus(QString::fromLatin1(kHomeEnding));
-    m_teardown->teardown(m_sessionId, m_clientUuid, true, report);
+    m_teardown->teardown(m_sessionId, m_clientUuid, true, report, EndDelivery::Legacy,
+                         m_sentEndToken);
 }
 
 // ---------------------------------------------------------------------------
@@ -1651,25 +1740,153 @@ void SeatHubClient::retryNow()
     }
 }
 
-void SeatHubClient::handleTeardownEndAnswered(const QString& sessionId, int statusCode)
+void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
+                                     const QString& sessionId, EndDelivery delivery,
+                                     EndAnswerKind kind, const QString& state,
+                                     const EndOutbox::Entry* sentEntry,
+                                     const SessionInfo* finalSession,
+                                     const QHash<QString, quint64>* siblingOwners)
 {
-    // V-OUTBOX (L06): a real answer to the End POST. 2xx confirms the end and 404 means the server
-    // holds no such session, so both finish the durable record. Any other answer (0, 401, 5xx)
-    // keeps it: the outbox re-sends it until one of those two arrives.
-    const bool answered = (statusCode >= 200 && statusCode < 300) || statusCode == 404;
-    if (!answered || sessionId.isEmpty()) {
+    Q_UNUSED(state)
+    if (sessionId.isEmpty()) {
         return;
     }
-    m_endOutbox.remove(sessionId);
-    // The in-memory intent (write failed) answers to the same two statuses and nothing else.
-    clearUnconfirmedEnd(sessionId);
-    // Home's own transition out of the ending state belongs to the paths that already own it: the
-    // terminal teardown result (`handleTeardownCompleted`) and an outbox drain's own answer. This
-    // acknowledgement only drops the durable record, so it can never race those writers.
+    // The delayed answer belongs to the exact intent/account/attempt that sent it. The send-time
+    // token is allocated once per intent; a reply that does not match it is from an older send (or
+    // no send of ours) and must not touch the disk or re-ask. Token 0 is a record this process does
+    // not own (a restart replay): its bytes may be retired, but it never drives attached effects.
+    const bool live = token != 0 && token == m_sentEndToken
+        && sessionId == m_sentEndSessionId && sessionId == m_sessionId
+        && m_accountId == m_sentEndAccountId && m_authEpoch == m_sentEndAuthEpoch;
+    if (token != 0 && !live) {
+        return;
+    }
+    const EndOutbox::Entry* owned = sentEntry;
+    EndOutbox::Entry fallback;
+    if (!owned && m_hasSentEndEntry) {
+        fallback = m_sentEndEntry;
+        owned = &fallback;
+    }
+    const auto retire = [&]() {
+        if (owned && !owned->path.isEmpty()) {
+            const QHash<QString, quint64>* owners = siblingOwners;
+            if (!owners && live) {
+                owners = &m_sentEndSiblingOwners;
+            }
+            retireOwnedEndEntry(*owned, token, owners);
+        }
+        if (live) {
+            m_hasSentEndEntry = false;
+        }
+    };
+
+    if (kind == EndAnswerKind::Accepted) {
+        // Contract 3.60.2: a matching 200 Session ENDING or terminal accepts this intent. Retire
+        // only the bytes this intent read; the teardown controller observes the rest. A removal
+        // that the disk refuses is retried on the drain pace, never re-sent.
+        retire();
+        if (live) {
+            clearUnconfirmedEndForIntent(sessionId, delivery, m_sentEndAccountId,
+                                         m_sentEndAuthEpoch);
+        }
+        if (live && delivery == EndDelivery::Protected && !m_endStopRequested) {
+            // The irreversible stop and the deliberate-quit classification were held back until
+            // the server accepted the guarded terms.
+            markCustomerDeliberateEnd();
+            m_endStopRequested = true;
+            EngineSession* engine = m_session ? qobject_cast<EngineSession*>(m_session->upstreamSession())
+                                              : nullptr;
+            if (m_streamStarted && engine) {
+                engine->stopAfterEndDispatched();
+            } else if (!m_streamStarted) {
+                interrupt();
+                updateHomeStatusForEndOutbox();
+            }
+        }
+        // B1: the drain answers with no controller observing. On an accepted attached End the
+        // controller starts the same verify the controller's own POST would have. Blocker 3: this
+        // is not limited to the guarded route - a free accepted End leaves the same session to be
+        // confirmed, and a waiting Try again must not turn into a Play before that proof arrives.
+        if (origin == EndAnswerOrigin::Drain && live && m_teardown
+            && delivery == EndDelivery::Protected) {
+            m_teardown->observe(sessionId, token);
+        }
+        // B2: the drain's owned read is the proof for an intent this facade still owns. An ENDING
+        // body continues in the controller's verify; a terminal body - or the canonical missing
+        // answer, which passes no session - ends the attached attempt exactly as the controller's
+        // own accepted completion does.
+        if (origin == EndAnswerOrigin::OwnedRead && live && m_teardown) {
+            if (finalSession != nullptr && !finalSession->isTerminal()) {
+                m_teardown->observe(sessionId, token);
+            } else {
+                handleTeardownCompleted(finalSession ? *finalSession : SessionInfo(),
+                                        sessionId);
+            }
+        }
+        return;
+    }
+    if (kind == EndAnswerKind::Conflict) {
+        // The guarded route refused because this attached attempt is locked ACTIVE. Resolve only
+        // the sent intent while its bytes still match on disk; a newer active record stays.
+        retire();
+        if (!live) {
+            return;
+        }
+        clearUnconfirmedEndForIntent(sessionId, delivery, m_sentEndAccountId, m_sentEndAuthEpoch);
+        // Blocker 1: the refused End is gone, so the durable predecessor it shadowed is no longer
+        // suppressed by it. With the capture dropped, the next drain may send it as an ordinary
+        // candidate instead of letting it rot behind an intent that no longer exists.
+        if (m_capturedEndPredecessor.valid
+            && m_capturedEndPredecessor.entry.sessionId == sessionId) {
+            m_capturedEndPredecessor = CapturedEndPredecessor();
+        }
+
+        bool newerActive = false;
+        for (const EndOutbox::Entry& entry : m_endOutbox.entriesForAccount(m_accountId)) {
+            if (entry.sessionId == sessionId && entry.delivery == EndDelivery::Active) {
+                newerActive = true;
+                break;
+            }
+        }
+        m_activeTermsLatched = true;
+        // The refused intent is not this attempt's answer: a fresh second answer is.
+        m_endChoiceHas = false;
+        m_endChoiceHold = false;
+        m_endChoiceHoldMinutes = -1;
+        m_endChoiceHoldDisclosed = false;
+        m_endChoiceActiveTerms = false;
+        // A refused guarded End is not the attempt's end: Try again's wait ends here, and a fresh
+        // answer may claim the same attempt again.
+        m_teardownGuard.reset();
+        m_endDispatchedForAttempt = false;
+        setRetryBusy(false);
+        if (!newerActive) {
+            scheduleEndReask();
+        }
+        return;
+    }
+    if (kind == EndAnswerKind::NotFound) {
+        // A bare 404 is not proof. Keep the record; the drain reconciles it through the
+        // authenticated owned-session read.
+        scheduleEndOutboxRetry();
+        return;
+    }
+    // Pending (matching pre-ACTIVE/ACTIVE 200, wrong id, malformed), auth, retryable or refused:
+    // the exact request is kept and retried at the existing pace. Home stays ending. A failed
+    // report after the engine already failed never restarts it or manufactures a stop.
+    scheduleEndOutboxRetry();
+}
+
+void SeatHubClient::handleTeardownEndAnswered(const QString& sessionId, quint64 token,
+                                              int statusCode, int kind, const QString& state)
+{
+    Q_UNUSED(statusCode)
+    resolveEndAnswer(EndAnswerOrigin::Controller, token, sessionId, m_sentEndDelivery,
+                     static_cast<EndAnswerKind>(kind), state, nullptr);
 }
 
 void SeatHubClient::rememberUnconfirmedEnd(const QString& sessionId, bool failed,
-                                           const EndReport& report)
+                                           const EndReport& report, EndDelivery delivery)
 {
     // V-OUTBOX: the disk record could not be written. The End still has to hold Play back for this
     // run - the server still holds the session - but it is not crash-durable, and nothing may tell
@@ -1678,6 +1895,41 @@ void SeatHubClient::rememberUnconfirmedEnd(const QString& sessionId, bool failed
     m_unconfirmedEndAccountId = m_accountId;
     m_unconfirmedEndFailed = failed;
     m_unconfirmedEndReport = report;
+    m_unconfirmedEndDelivery = delivery;
+}
+
+void SeatHubClient::captureSentEndIntent(const QString& sessionId, EndDelivery delivery,
+                                         const EndOutbox::Entry* exact)
+{
+    // Blocker 4: the intent's own delivery travels with it. The clear sites must not read
+    // `m_endDelivery`, which the attempt's `beginSession()` resets to Legacy and a later dispatch
+    // overwrites.
+    m_sentEndDelivery = delivery;
+    m_sentEndSessionId = sessionId;
+    m_sentEndAccountId = m_accountId;
+    m_sentEndAuthEpoch = m_authEpoch;
+    // A new intent gets a new identity. It is preserved across a retry or a memory-to-disk
+    // promotion, and it is never written to the wire or to disk.
+    m_sentEndToken = ++m_intentTokenSeq;
+    m_hasSentEndEntry = false;
+    m_sentEndSiblingOwners.clear();
+    if (sessionId.isEmpty() || m_accountId.isEmpty() || exact == nullptr
+        || exact->path.isEmpty()) {
+        // A failed save (or a caller with no durable record) binds only the volatile intent.
+        return;
+    }
+    // The exact record just written or selected for replay; never a rescan by mode.
+    m_sentEndEntry = *exact;
+    m_hasSentEndEntry = true;
+    // This intent now owns that exact path. A drain reply sent for an earlier intent at the same
+    // path - even one whose bytes are identical - may not retire it.
+    m_endRecordOwners.insert(exact->path, m_sentEndToken);
+    // CR-07: a sibling's bytes alone cannot tell two in-process intents apart. Snapshot each
+    // sibling's owning token now, so a reply for this intent may retire a sibling only while it
+    // still belongs to the same owner.
+    for (const QString& sibling : exact->supersededPaths) {
+        m_sentEndSiblingOwners.insert(sibling, m_endRecordOwners.value(sibling, 0));
+    }
 }
 
 bool SeatHubClient::persistUnconfirmedEnd()
@@ -1687,8 +1939,18 @@ bool SeatHubClient::persistUnconfirmedEnd()
     }
     // A repaired directory (the customer freed space, a policy allowed the write) or a later launch
     // can still make this End durable. Only then does it stop being an in-memory intent.
+    EndOutbox::Entry written;
     if (m_endOutbox.put(m_unconfirmedEndSessionId, m_unconfirmedEndAccountId,
-                        m_unconfirmedEndFailed, m_unconfirmedEndReport)) {
+                        m_unconfirmedEndFailed, m_unconfirmedEndReport,
+                        m_unconfirmedEndDelivery, &written)) {
+        // Promotion keeps the intent's identity: the token that has been retrying the in-memory
+        // intent now owns the bytes it was promoted to, so its own reply retires them.
+        if (m_sentEndToken != 0 && m_unconfirmedEndSessionId == m_sentEndSessionId
+            && !written.path.isEmpty()) {
+            m_sentEndEntry = written;
+            m_hasSentEndEntry = true;
+            m_endRecordOwners.insert(written.path, m_sentEndToken);
+        }
         m_unconfirmedEndSessionId.clear();
         m_unconfirmedEndAccountId.clear();
         return true;
@@ -1702,6 +1964,174 @@ void SeatHubClient::clearUnconfirmedEnd(const QString& sessionId)
         m_unconfirmedEndSessionId.clear();
         m_unconfirmedEndAccountId.clear();
     }
+}
+
+void SeatHubClient::clearUnconfirmedEndForIntent(const QString& sessionId, EndDelivery delivery,
+                                                 const QString& accountId, quint64 authEpoch)
+{
+    // Reply-driven clear: only the exact volatile intent this answer resolves may be released, so
+    // a newer unsaved answer on a different route, account or auth generation survives.
+    if (!sessionId.isEmpty() && m_unconfirmedEndSessionId == sessionId
+        && m_unconfirmedEndDelivery == delivery
+        && (accountId.isEmpty() || m_unconfirmedEndAccountId == accountId)
+        && (authEpoch == 0 || m_authEpoch == authEpoch)) {
+        m_unconfirmedEndSessionId.clear();
+        m_unconfirmedEndAccountId.clear();
+    }
+}
+
+quint64 SeatHubClient::endOutboxSendToken(const EndOutbox::Entry& entry) const
+{
+    if (!entry.path.isEmpty()) {
+        return m_endRecordOwners.value(entry.path, 0);
+    }
+    // A volatile (unsaved) intent has no path: the live token is its only identity.
+    if (!entry.sessionId.isEmpty() && entry.sessionId == m_sentEndSessionId) {
+        return m_sentEndToken;
+    }
+    return 0;
+}
+
+bool SeatHubClient::endOutboxReplyOwnsEntry(const EndOutbox::Entry& entry,
+                                            quint64 sendToken) const
+{
+    if (sendToken == 0) {
+        // Detached: this process holds no live owner for the path, so its exact bytes may be
+        // retired - byte identity is all a recovered record has. A live owner (a newer intent that
+        // has not been answered yet) keeps the bytes; `removeIfMatches` still refuses a replacement.
+        if (!entry.path.isEmpty() && m_endRecordOwners.value(entry.path, 0) != 0) {
+            return false;
+        }
+        return true;
+    }
+    if (!entry.path.isEmpty()) {
+        return m_endRecordOwners.value(entry.path, 0) == sendToken;
+    }
+    return sendToken != 0 && sendToken == m_sentEndToken
+        && entry.sessionId == m_sentEndSessionId;
+}
+
+EndOutbox::Entry SeatHubClient::endEntryWithOwnedSiblings(
+    const EndOutbox::Entry& entry, const QHash<QString, quint64>* siblingOwners) const
+{
+    if (!siblingOwners
+        || (entry.supersededPaths.isEmpty() && entry.supersededFingerprints.isEmpty())) {
+        return entry;
+    }
+    // CR-07: match a sibling by its bytes only while its path still belongs to the owner it had
+    // when this intent was sent. A root rewritten by a newer intent - even byte-identically - is
+    // that intent's to retire, never this reply's.
+    EndOutbox::Entry filtered = entry;
+    filtered.supersededPaths.clear();
+    filtered.supersededFingerprints.clear();
+    for (int i = 0; i < entry.supersededPaths.size(); ++i) {
+        const QString& path = entry.supersededPaths.at(i);
+        const quint64 expected = siblingOwners->value(path, 0);
+        if (m_endRecordOwners.value(path, 0) != expected) {
+            continue;
+        }
+        filtered.supersededPaths.append(path);
+        filtered.supersededFingerprints.append(entry.supersededFingerprints.value(i));
+    }
+    return filtered;
+}
+
+bool SeatHubClient::capturedEndPredecessorMatchesDisk(const QString& accountId)
+{
+    if (!m_capturedEndPredecessor.valid) {
+        return false;
+    }
+    for (const EndOutbox::Entry& entry : m_endOutbox.entriesForAccount(accountId)) {
+        if (entry.path == m_capturedEndPredecessor.entry.path
+            && entry.fingerprint == m_capturedEndPredecessor.entry.fingerprint) {
+            return m_endRecordOwners.value(entry.path, 0)
+                == m_capturedEndPredecessor.owner;
+        }
+    }
+    return false;
+}
+
+bool SeatHubClient::retireOwnedEndEntry(const EndOutbox::Entry& entry, quint64 sendToken,
+                                        const QHash<QString, quint64>* siblingOwners)
+{
+    const EndOutbox::Entry target = endEntryWithOwnedSiblings(entry, siblingOwners);
+    const bool removed = m_endOutbox.removeIfMatches(target);
+    if (!removed) {
+        // A failure is only a cleanup problem when the exact bytes this reply answered are still on
+        // disk (a held or locked file). A different record at the same path is a newer intent's:
+        // this reply must not park it as pending cleanup, which would keep it out of selection.
+        bool replaced = false;
+        if (!target.path.isEmpty()) {
+            QFile current(target.path);
+            if (current.open(QIODevice::ReadOnly)) {
+                replaced = current.readAll() != target.fingerprint;
+            }
+        }
+        if (replaced) {
+            // A newer record at this path is still queued and eligible; the paced drain sends it
+            // under its own intent.
+            scheduleEndOutboxRetry();
+            return false;
+        }
+        // The answer resolved the intent but the disk still holds it (a held sibling, a locked
+        // file). Remember it for cleanup only; it is never sent again.
+        bool known = false;
+        for (const PendingEndCleanup& pending : m_endCleanupPending) {
+            if (pending.entry.path == entry.path
+                && pending.entry.fingerprint == entry.fingerprint
+                && pending.token == sendToken) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            PendingEndCleanup pending;
+            pending.entry = target;
+            pending.token = sendToken;
+            if (siblingOwners) {
+                pending.siblingOwners = *siblingOwners;
+            }
+            m_endCleanupPending.append(pending);
+            // CR-07/W1: a cleanup that could not finish now is retried on the paced drain, so the
+            // resolved record does not wait for an unrelated wake to disappear.
+            scheduleEndOutboxRetry();
+        }
+        return false;
+    }
+    if (!entry.path.isEmpty() && m_endRecordOwners.value(entry.path, 0) == sendToken) {
+        m_endRecordOwners.remove(entry.path);
+    }
+    return true;
+}
+
+bool SeatHubClient::retryPendingEndCleanup()
+{
+    bool removedAny = false;
+    for (int i = m_endCleanupPending.size() - 1; i >= 0; --i) {
+        const PendingEndCleanup pending = m_endCleanupPending.at(i);
+        if (!endOutboxReplyOwnsEntry(pending.entry, pending.token)) {
+            // A newer intent replaced this path: the bytes are not ours to remove.
+            m_endCleanupPending.removeAt(i);
+            continue;
+        }
+        const EndOutbox::Entry target =
+            endEntryWithOwnedSiblings(pending.entry,
+                                      pending.siblingOwners.isEmpty() ? nullptr
+                                                                      : &pending.siblingOwners);
+        if (m_endOutbox.removeIfMatches(target)) {
+            m_endCleanupPending.removeAt(i);
+            if (!pending.entry.path.isEmpty()
+                && m_endRecordOwners.value(pending.entry.path, 0) == pending.token) {
+                m_endRecordOwners.remove(pending.entry.path);
+            }
+            removedAny = true;
+        }
+    }
+    if (!m_endCleanupPending.isEmpty()) {
+        // CR-07: still pending after this pass - keep the paced retry armed until it clears.
+        scheduleEndOutboxRetry();
+    }
+    return removedAny;
 }
 
 bool SeatHubClient::hasUnconfirmedEndForAccount() const
@@ -1799,18 +2229,146 @@ void SeatHubClient::drainEndOutbox()
     // V-OUTBOX: an intent whose write once failed gets another chance to become durable on every
     // drain trigger, so a repaired destination is picked up without any new machinery.
     persistUnconfirmedEnd();
-    QList<EndOutbox::Entry> entries = m_endOutbox.entriesForAccount(accountId);
-    if (hasUnconfirmedEndForAccount() && !m_endOutbox.hasQueued(m_unconfirmedEndSessionId)) {
-        // Still not on disk. It is sent anyway - the rule is that every End is saved before it is
-        // sent, not that an unwritable disk cancels the End - and it stays remembered until an
-        // answer confirms it.
+    // A reply already resolved an intent whose disk removal failed. Retry only the removal, on this
+    // same pace: the bytes are confirmed and must never be POSTed a second time.
+    const bool cleanedUp = retryPendingEndCleanup();
+    QList<EndOutbox::Entry> queued = m_endOutbox.entriesForAccount(accountId);
+    // CR-05: a captured predecessor is never a POST candidate. Validate its snapshot against the
+    // disk and this account: any newer owner or different bytes drops the capture and returns the
+    // record to ordinary selection. While it stands, the next drain is a cleanup-only owned read.
+    if (m_capturedEndPredecessor.valid) {
+        bool stillCaptured = m_capturedEndPredecessor.accountId == accountId
+            && m_capturedEndPredecessor.authEpoch == epoch;
+        if (stillCaptured) {
+            stillCaptured = false;
+            for (const EndOutbox::Entry& candidate : queued) {
+                if (candidate.path == m_capturedEndPredecessor.entry.path
+                    && candidate.fingerprint == m_capturedEndPredecessor.entry.fingerprint) {
+                    stillCaptured = true;
+                    break;
+                }
+            }
+            stillCaptured = stillCaptured
+                && m_endRecordOwners.value(m_capturedEndPredecessor.entry.path, 0)
+                    == m_capturedEndPredecessor.owner;
+        }
+        if (!stillCaptured) {
+            m_capturedEndPredecessor = CapturedEndPredecessor();
+        } else if (!m_endOutboxInFlight && !hasUnconfirmedEndForAccount()) {
+            // Blocker 1: a captured predecessor is only ever shadowed by a volatile End that is
+            // still unsent or in flight. Reading it now would retire a record the very POST about
+            // to be retried still needs, and it would hide the volatile's own retry behind a
+            // cleanup read. The capture waits until the volatile is confirmed or gone.
+            const CapturedEndPredecessor captured = m_capturedEndPredecessor;
+            const QString sessionId = captured.entry.sessionId;
+            ++m_endOutboxPending;
+            m_endOutboxInFlight = true;
+            m_endOutbox.noteEvent(QStringLiteral("drain"), QString(), QStringLiteral("none"), 1);
+            m_controlPlane->fetchSession(
+                sessionId, [this, sessionId, accountId, epoch, captured](
+                               const ControlPlaneResult& read) {
+                    onClientThread(this, [this, sessionId, accountId, epoch, captured, read]() {
+                        if (m_endOutboxPending > 0 && --m_endOutboxPending == 0) {
+                            m_endOutboxInFlight = false;
+                        }
+                        if (accountId != m_accountId || epoch != m_authEpoch) {
+                            return;
+                        }
+                        SessionInfo info;
+                        const bool canonicalMissing = read.statusCode == 404
+                            && ControlPlaneClient::isCanonicalError(read);
+                        const bool terminal =
+                            read.ok && read.statusCode == 200 && SessionInfo::parse(read.body, &info)
+                            && info.id == sessionId
+                            && (info.state == QLatin1String("ENDING") || info.isTerminal());
+                        if (canonicalMissing || terminal) {
+                            // Retire exactly the captured bytes, and only while the disk and the
+                            // path owner still match the capture.
+                            if (m_capturedEndPredecessor.valid
+                                && m_capturedEndPredecessor.entry.path == captured.entry.path
+                                && m_capturedEndPredecessor.entry.fingerprint
+                                    == captured.entry.fingerprint) {
+                                if (capturedEndPredecessorMatchesDisk(accountId)) {
+                                    retireOwnedEndEntry(captured.entry, captured.owner,
+                                                        &captured.siblingOwners);
+                                }
+                                // Proof for the captured bytes (or a replacement that changed
+                                // them) ends the capture; a changed disk is left to ordinary
+                                // selection.
+                                m_capturedEndPredecessor = CapturedEndPredecessor();
+                            }
+                        } else {
+                            // Inconclusive: the capture stays the subject of the next read.
+                            scheduleEndOutboxRetry();
+                        }
+                        continueEndOutboxFollowUp(accountId, epoch);
+                    });
+                });
+            return;
+        }
+    }
+    // A record still waiting for its own cleanup is not a new intent: it is neither sent again nor
+    // allowed to become a second POST.
+    QList<EndOutbox::Entry> entries;
+    for (const EndOutbox::Entry& candidate : queued) {
+        if (m_capturedEndPredecessor.valid
+            && !candidate.path.isEmpty()
+            && candidate.path == m_capturedEndPredecessor.entry.path
+            && candidate.fingerprint == m_capturedEndPredecessor.entry.fingerprint) {
+            continue;
+        }
+        bool resolved = false;
+        for (const PendingEndCleanup& pending : m_endCleanupPending) {
+            // Only the exact resolved intent is excluded. A newer record at the same path with
+            // different bytes (a replacement written while the old reply was in flight) is its own
+            // eligible intent and must never be suppressed by the older cleanup.
+            if (!pending.entry.path.isEmpty() && pending.entry.path == candidate.path
+                && pending.entry.fingerprint == candidate.fingerprint) {
+                resolved = true;
+                break;
+            }
+        }
+        if (!resolved) {
+            entries.append(candidate);
+        }
+    }
+    if (hasUnconfirmedEndForAccount() && !m_unconfirmedEndSessionId.isEmpty()) {
+        // E-01 / Task 2: a newer volatile intent takes precedence over an older durable candidate
+        // for the same session. The older bytes stay on disk (they are not this run's End) but are
+        // never the record this run POSTs, and it is sent even though a file exists.
+        for (int i = entries.size() - 1; i >= 0; --i) {
+            if (entries.at(i).sessionId == m_unconfirmedEndSessionId) {
+                // CR-05: the durable record this volatile intent shadows is captured once. It is
+                // never the POST this run sends; only the authenticated owned read below retires
+                // it, and only while its bytes and path owner still match this snapshot.
+                if (!m_capturedEndPredecessor.valid && !entries.at(i).path.isEmpty()) {
+                    m_capturedEndPredecessor.valid = true;
+                    m_capturedEndPredecessor.entry = entries.at(i);
+                    m_capturedEndPredecessor.owner =
+                        m_endRecordOwners.value(entries.at(i).path, 0);
+                    m_capturedEndPredecessor.accountId = accountId;
+                    m_capturedEndPredecessor.authEpoch = epoch;
+                    for (const QString& sibling : entries.at(i).supersededPaths) {
+                        m_capturedEndPredecessor.siblingOwners.insert(
+                            sibling, m_endRecordOwners.value(sibling, 0));
+                    }
+                }
+                entries.removeAt(i);
+            }
+        }
         EndOutbox::Entry entry;
         entry.sessionId = m_unconfirmedEndSessionId;
         entry.failed = m_unconfirmedEndFailed;
         entry.report = m_unconfirmedEndReport;
+        entry.delivery = m_unconfirmedEndDelivery;
         entries.append(entry);
     }
     if (entries.isEmpty()) {
+        // A cleanup that just succeeded is the only thing that may reveal Home here; otherwise the
+        // ending state has another reason to stand. B3: a waiting Try again continues once.
+        if (cleanedUp) {
+            continueEndOutboxFollowUp(accountId, epoch);
+        }
         return;
     }
     // C-ENDING (screens.md §23): a record this drain is about to send is an End saved but not yet
@@ -1823,40 +2381,189 @@ void SeatHubClient::drainEndOutbox()
                           int(entries.size()));
     for (const EndOutbox::Entry& entry : entries) {
         const QString sessionId = entry.sessionId;
-        m_controlPlane->endSession(sessionId, entry.failed, entry.report,
-                                   [this, sessionId, accountId, epoch](const ControlPlaneResult& result) {
-            onClientThread(this, [this, sessionId, accountId, epoch, result]() {
+        const EndDelivery delivery = entry.delivery;
+        // Who owned this record when the POST left. A reply may retire the bytes only while the
+        // same intent still owns them; a newer intent that rewrote the path - even identical
+        // bytes - outranks it.
+        const quint64 sendToken = endOutboxSendToken(entry);
+        // CR-07: each superseded sibling's owner at this send. The reply may retire a sibling only
+        // while the path still maps to this snapshot; a newer intent - even byte-identical - owns
+        // it after that.
+        QHash<QString, quint64> siblingOwners;
+        for (const QString& sibling : entry.supersededPaths) {
+            siblingOwners.insert(sibling, m_endRecordOwners.value(sibling, 0));
+        }
+        m_controlPlane->endSessionWithDelivery(
+            sessionId, entry.failed, entry.report, delivery,
+            [this, entry, accountId, epoch, sendToken, siblingOwners](const ControlPlaneResult& result) {
+            onClientThread(this, [this, entry, accountId, epoch, sendToken, siblingOwners, result]() {
+                const QString sessionId = entry.sessionId;
                 if (m_endOutboxPending > 0 && --m_endOutboxPending == 0) {
                     m_endOutboxInFlight = false;
                 }
                 const QString answer = EndOutbox::answerToken(result);
-                switch (EndOutbox::classify(result)) {
-                case EndOutbox::Delivered:
+                const EndAnswer judged =
+                    ControlPlaneClient::classifyEndAnswer(sessionId, result);
+                switch (judged.kind) {
+                case EndAnswerKind::Accepted:
                     m_endOutbox.noteEvent(QStringLiteral("delivered"), sessionId, answer, 1);
-                    // 2xx confirms - the record is dropped.
-                    m_endOutbox.remove(sessionId);
-                    clearUnconfirmedEnd(sessionId);
+                    // Only a matching valid 200 Session already ENDING or terminal retires the
+                    // intent. A second End is never sent; teardown/verify observes the rest.
+                    if (!endOutboxReplyOwnsEntry(entry, sendToken)) {
+                        // A newer same-path intent owns these bytes now. This answer is stale: it
+                        // may not retire them, reveal Home or clear the newer volatile intent.
+                        break;
+                    }
+                    // One handler owns the effects: retire, clear the exact volatile intent, and
+                    // for an attached guarded End stop once and start the controller's observation.
+                    resolveEndAnswer(EndAnswerOrigin::Drain, sendToken, sessionId, entry.delivery,
+                                     EndAnswerKind::Accepted, judged.state, &entry, nullptr,
+                                     &siblingOwners);
+                    if (entry.path.isEmpty()) {
+                        // A volatile intent accepted. Any older durable record for the same session
+                        // it shadowed is proved only by the authenticated owned read, never by this
+                        // POST's acknowledgement. CR-05: keep the in-flight reservation through
+                        // that read, and retire only the captured predecessor while its bytes and
+                        // path owner still match.
+                        ++m_endOutboxPending;
+                        m_endOutboxInFlight = true;
+                        m_controlPlane->fetchSession(
+                            sessionId, [this, sessionId, accountId, epoch](
+                                           const ControlPlaneResult& read) {
+                                onClientThread(this, [this, sessionId, accountId, epoch, read]() {
+                                    if (m_endOutboxPending > 0 && --m_endOutboxPending == 0) {
+                                        m_endOutboxInFlight = false;
+                                    }
+                                    if (accountId != m_accountId || epoch != m_authEpoch) {
+                                        return;
+                                    }
+                                    SessionInfo info;
+                                    const bool canonicalMissing =
+                                        read.statusCode == 404
+                                        && ControlPlaneClient::isCanonicalError(read);
+                                    const bool terminal =
+                                        read.ok && read.statusCode == 200
+                                        && SessionInfo::parse(read.body, &info)
+                                        && info.id == sessionId
+                                        && (info.state == QLatin1String("ENDING")
+                                            || info.isTerminal());
+                                    if (canonicalMissing || terminal) {
+                                        if (m_capturedEndPredecessor.valid
+                                            && m_capturedEndPredecessor.accountId == accountId
+                                            && m_capturedEndPredecessor.authEpoch == epoch
+                                            && m_capturedEndPredecessor.entry.sessionId == sessionId) {
+                                            if (capturedEndPredecessorMatchesDisk(accountId)) {
+                                                retireOwnedEndEntry(
+                                                    m_capturedEndPredecessor.entry,
+                                                    m_capturedEndPredecessor.owner,
+                                                    &m_capturedEndPredecessor.siblingOwners);
+                                            }
+                                            m_capturedEndPredecessor =
+                                                CapturedEndPredecessor();
+                                        }
+                                    } else {
+                                        // Inconclusive: keep the capture and let the paced timer
+                                        // send its cleanup-only read on the next pass.
+                                        scheduleEndOutboxRetry();
+                                    }
+                                    continueEndOutboxFollowUp(accountId, epoch);
+                                });
+                            });
+                        // One follow-up owns this exit: the read above, once its proof lands. The
+                        // tail must not run a second, pre-proof follow-up for this acceptance.
+                        return;
+                    }
                     break;
-                case EndOutbox::Refused:
-                    // 404 means the session is already gone - the record is dropped.
+                case EndAnswerKind::Conflict:
+                    // The guarded route refused these terms because the session is ACTIVE. Only
+                    // this intent is resolved; the session did not end.
                     m_endOutbox.noteEvent(QStringLiteral("dropped"), sessionId, answer, 1);
-                    m_endOutbox.remove(sessionId);
-                    clearUnconfirmedEnd(sessionId);
+                    if (!endOutboxReplyOwnsEntry(entry, sendToken)) {
+                        break;
+                    }
+                    // Same handler as the controller's own answer: retire this intent only, keep a
+                    // newer Active, release the claim and busy wait, and re-ask exactly once.
+                    resolveEndAnswer(EndAnswerOrigin::Drain, sendToken, sessionId, entry.delivery,
+                                     EndAnswerKind::Conflict, judged.state, &entry, nullptr,
+                                     &siblingOwners);
                     break;
-                case EndOutbox::AuthFailed:
-                case EndOutbox::Retryable:
-                case EndOutbox::Aborted:
-                    // Any other answer (0/5xx/401) keeps the record and re-sends later.
+                case EndAnswerKind::NotFound:
+                    // A bare 404 is not proof. Retire only when the authenticated owned-session
+                    // read says terminal or missing; otherwise keep the exact request.
+                    m_endOutbox.noteEvent(QStringLiteral("kept"), sessionId, answer, 1);
+                    // CR-03: the read would go out under whatever credential is current when it
+                    // starts. A sign-out/sign-in since this record was sent must leave it on disk
+                    // for its own account, never reconcile it under another account's token.
+                    if (accountId != m_accountId || epoch != m_authEpoch) {
+                        return;
+                    }
+                    // The reconcile read is part of this intent's in-flight lifetime: a wake while
+                    // it is held open must not post the same record a second time. The read's own
+                    // callback releases the extra count on every exit, so a stale read cannot
+                    // wedge the drain.
+                    ++m_endOutboxPending;
+                    m_endOutboxInFlight = true;
+                    m_controlPlane->fetchSession(
+                        sessionId, [this, entry, accountId, epoch, sendToken, siblingOwners](
+                                       const ControlPlaneResult& read) {
+                            onClientThread(this, [this, entry, accountId, epoch, sendToken,
+                                                  siblingOwners, read]() {
+                                if (m_endOutboxPending > 0 && --m_endOutboxPending == 0) {
+                                    m_endOutboxInFlight = false;
+                                }
+                                const QString sessionId = entry.sessionId;
+                                // CR-03: the answer is only about the account whose token sent
+                                // the record. Anything else keeps the file untouched.
+                                if (accountId != m_accountId || epoch != m_authEpoch) {
+                                    return;
+                                }
+                                if (!endOutboxReplyOwnsEntry(entry, sendToken)) {
+                                    // A newer intent owns the record; this read changes nothing.
+                                    return;
+                                }
+                                SessionInfo info;
+                                // E-01 / Slice 3: a bare 404 is not proof. Only the authenticated
+                                // GET's canonical Error, or a valid 200 for this exact session in
+                                // ENDING/terminal, retires the intent.
+                                const bool canonicalMissing =
+                                    read.statusCode == 404
+                                    && ControlPlaneClient::isCanonicalError(read);
+                                const bool terminal =
+                                    read.ok && read.statusCode == 200
+                                    && SessionInfo::parse(read.body, &info)
+                                    && info.id == sessionId
+                                    && (info.state == QLatin1String("ENDING")
+                                        || info.isTerminal());
+                                if (canonicalMissing || terminal) {
+                                    // B2: one handler owns the effects. The proof retires the
+                                    // exact bytes and, on an attached intent, ends the attempt
+                                    // (terminal / canonical missing) or starts the controller's
+                                    // observation (ENDING).
+                                    resolveEndAnswer(EndAnswerOrigin::OwnedRead, sendToken,
+                                                     sessionId, entry.delivery,
+                                                     EndAnswerKind::Accepted,
+                                                     terminal ? info.state : QString(), &entry,
+                                                     terminal ? &info : nullptr, &siblingOwners);
+                                } else {
+                                    scheduleEndOutboxRetry();
+                                }
+                                continueEndOutboxFollowUp(accountId, epoch);
+                            });
+                        });
+                    return;
+                case EndAnswerKind::Pending:
+                case EndAnswerKind::AuthFailed:
+                case EndAnswerKind::Retryable:
+                case EndAnswerKind::Aborted:
+                case EndAnswerKind::Refused:
+                    // Unconfirmed (including a matching pre-ACTIVE/ACTIVE 200): keep the record
+                    // and retry at the existing pace. Home stays ending.
                     m_endOutbox.noteEvent(QStringLiteral("kept"), sessionId, answer, 1);
                     scheduleEndOutboxRetry();
                     break;
                 }
                 if (epoch == m_authEpoch) {
-                    if (!m_endOutbox.hasQueuedForAccount(accountId)
-                        && !hasUnconfirmedEndForAccount()
-                        && m_homeStatus == QLatin1String(kHomeEnding)) {
-                        setHomeStatus(QString::fromLatin1(kHomeReady));
-                    }
+                    continueEndOutboxFollowUp(accountId, epoch);
                 }
             });
         });
@@ -2524,8 +3231,7 @@ void SeatHubClient::start()
     beginPlayRequest();
 }
 
-bool SeatHubClient::endAttachedSessionBeforePlay()
-{
+bool SeatHubClient::endAttachedSessionBeforePlay(){
     if (m_sessionId.isEmpty() || m_streamStarted) {
         return false;
     }
@@ -2534,40 +3240,60 @@ bool SeatHubClient::endAttachedSessionBeforePlay()
     if (m_attemptEndedByCancel && !m_endOutbox.hasQueued(m_sessionId) && !hasUnconfirmedEnd(m_sessionId)) {
         return false;
     }
+    // CR-04: one live End intent owns this session's end. While its drain POST is on the wire, its
+    // answer is still being observed, or it has no durable record, Try again sends nothing new and
+    // stays busy: `resolveEndAnswer` finishes this intent, and completion starts the Play.
+    const bool liveIntent = m_endOutboxInFlight || hasUnconfirmedEnd(m_sessionId);
+    if (liveIntent) {
+        setRetryBusy(true);
+        updateHomeStatusForEndOutbox();
+        return true;
+    }
     setRetryBusy(true);
     if (m_teardownGuard.markStarted()) {
         // T026 / E20: a pre-stream End already saved for this session is asked again exactly as it
         // was saved (`failed: true` plus its report); `put()` would overwrite it with this
         // Play's own End and change what the server was told.
-        bool savedFailed = false;
-        EndReport savedReport;
+        EndOutbox::Entry savedEntry;
         bool haveSaved = false;
         for (const EndOutbox::Entry& entry : m_endOutbox.entriesForAccount(m_accountId)) {
             if (entry.sessionId == m_sessionId) {
-                savedFailed = entry.failed;
-                savedReport = entry.report;
+                savedEntry = entry;
                 haveSaved = true;
                 break;
             }
         }
         if (haveSaved) {
             setHomeStatus(QString::fromLatin1(kHomeEnding));
-            m_teardown->teardown(m_sessionId, m_clientUuid, savedFailed, savedReport);
+            captureSentEndIntent(m_sessionId, savedEntry.delivery, &savedEntry);
+            m_teardown->teardown(m_sessionId, m_clientUuid, savedEntry.failed, savedEntry.report,
+                                 savedEntry.delivery, m_sentEndToken);
             return true;
         }
         // V-OUTBOX (L06): every first End is saved before it is sent, this pre-Play one included,
-        // so a crash or restart between here and the server's answer still re-sends it.
-        const bool durable = m_endOutbox.put(m_sessionId, m_accountId, false, newEndReport());
+        // so a crash or restart between here and the server's answer still re-sends it. It is a
+        // free pre-stream end (this branch never runs once a stream started), so it uses the
+        // guarded route rather than the charge-capable one.
+        // Freeze one report for both the durable record and the wire body: a replay must send
+        // exactly what was saved, never an empty or differently built report.
+        const EndReport report = newEndReport();
+        EndOutbox::Entry written;
+        const bool durable = m_endOutbox.put(m_sessionId, m_accountId, false, report,
+                                             EndDelivery::Protected, &written);
+        captureSentEndIntent(m_sessionId, EndDelivery::Protected, durable ? &written : nullptr);
         if (!durable) {
             // Nothing durable backs this End. It is still sent, but Home must not claim it was
             // saved, and Play stays blocked: the ending state here, or the failure screen the
             // teardown raises when the send fails, never a ready Home with this session un-ended.
-            rememberUnconfirmedEnd(m_sessionId, false, newEndReport());
+            // CR-04: bind the reply to the volatile intent only, never to an older same-mode file.
+            m_hasSentEndEntry = false;
+            rememberUnconfirmedEnd(m_sessionId, false, report, EndDelivery::Protected);
             qCWarning(seathubClient)
                 << "end outbox write failed - this End has no durable record:" << m_sessionId;
         }
         setHomeStatus(QString::fromLatin1(kHomeEnding));
-        m_teardown->teardown(m_sessionId, m_clientUuid, false);
+        m_teardown->teardown(m_sessionId, m_clientUuid, false, report,
+                             EndDelivery::Protected, m_sentEndToken);
     }
     // else: this session's end was already claimed - C2's own pre-stream failure path, or an
     // earlier call here for the same session - and is already running; just wait for it.
@@ -2883,6 +3609,11 @@ void SeatHubClient::interrupt()
 
 bool SeatHubClient::requestEndChoice(QWindow* owner)
 {
+    return askEndChoice(owner, false);
+}
+
+bool SeatHubClient::askEndChoice(QWindow* owner, bool serverConfirmedActive)
+{
     // CUST-22: the one route for every deliberate exit. Before a control-plane session exists (the
     // local tracer) there is no End to carry a choice, so the plain local end is correct. While
     // connecting or streaming, the question is asked; a failed prompt is not turned into a
@@ -2891,6 +3622,7 @@ bool SeatHubClient::requestEndChoice(QWindow* owner)
         interrupt();
         return false;
     }
+    const bool activeTerms = serverConfirmedActive || m_activeTermsLatched;
     if (m_endChoiceHas) {
         // One attempt, one question: a second Q or X while the answer is being handled must not
         // open a second prompt or send a second End.
@@ -2899,14 +3631,56 @@ bool SeatHubClient::requestEndChoice(QWindow* owner)
     EngineSession* engine = m_session ? qobject_cast<EngineSession*>(m_session->upstreamSession())
                                       : nullptr;
     QWindow* window = owner ? owner : m_hostWindow;
-    if (engine && engine->requestEndChoice(window)) {
-        return true;
+    if (engine) {
+        // 08-09 (H11): the adapter picks the cost line from its own run-start fact; the server's
+        // own ACTIVE word (CancelLostToActive, or a guarded 409 latched for this attempt) overrides
+        // it, because then the stream's minimum really does apply even while this client is still
+        // connecting.
+        const bool asked = activeTerms ? engine->requestEndChoiceConfirmedActive(window)
+                                       : engine->requestEndChoice(window);
+        if (asked) {
+            return true;
+        }
     }
     // The engine adapter does not exist yet (pairing/prep) or cannot ask: the same dialog, owned by
     // the visible Qt window. Its definition still lives in the adapter.
-    return seathub::showEndChoiceOnQtOwner(window, [this](bool hold) {
-        handleEndChoiceAnswered(hold);
+    return seathub::showEndChoiceOnQtOwner(window, m_streamStarted || activeTerms,
+                                           [this](const EndChoiceAnswer& answer) {
+                                               handleEndChoiceAnswered(answer);
+                                           });
+}
+
+void SeatHubClient::scheduleEndReask()
+{
+    // H13: exactly one re-ask for the attached attempt, after `WM_NCDESTROY` has cleared the
+    // native dialog's state. A synchronous re-open from the answer sink would find a closed State
+    // and could report `Opened` without a usable question.
+    if (m_endReaskScheduled || !m_activeTermsLatched) {
+        return;
+    }
+    m_endReaskScheduled = true;
+    QTimer::singleShot(0, this, [this]() {
+        m_endReaskScheduled = false;
+        requestDeferredEndReask();
     });
+}
+
+void SeatHubClient::requestDeferredEndReask()
+{
+    if (!m_activeTermsLatched || !inControlPlaneSession() || m_sessionId.isEmpty()) {
+        return;
+    }
+    // The conflict resolved the refused intent on the same attached attempt. A fresh answer is a
+    // new intent, so it gets a fresh claim; the attempt itself, its session and its owner do not
+    // change.
+    if (m_endChoiceHas) {
+        return;
+    }
+    m_endDispatchedForAttempt = false;
+    m_endStopRequested = false;
+    m_endDelivery = EndDelivery::Active;
+    m_teardownGuard.reset();
+    askEndChoice(m_hostWindow, true);
 }
 
 bool SeatHubClient::requestShellClose(QWindow* owner)
@@ -3147,7 +3921,13 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                     // CR-01: the server says a session is ACTIVE, so this is no longer a strict
                     // cancel; the customer's own answer on the End question takes over.
                     m_cancelRequested = false;
-                    requestEndChoice(owner);
+                    // H13: the server's ACTIVE word is latched for this attached attempt, so every
+                    // later manual or native open draws active terms too.
+                    m_activeTermsLatched = true;
+                    // 08-09 (H11): the server confirmed an ACTIVE stream, so this dialog must draw the
+                    // stream's cost line and a Hold answered here is a disclosed Hold. This is the one
+                    // route that does not wait for its own connectionStarted.
+                    askEndChoice(owner, true);
                     return;
                 }
                 if (outcome == ControlPlaneClient::CancelOutcome::Unconfirmed) {
@@ -3782,6 +4562,22 @@ void SeatHubClient::signOut()
     // goes with it (the on-disk record stays tagged and is re-sent if that account signs in again).
     m_unconfirmedEndSessionId.clear();
     m_unconfirmedEndAccountId.clear();
+    // Blocker 2 (final review): the intent identity and every record-ownership snapshot belong to
+    // the account and epoch that are about to end. Left behind, a stale token made a later
+    // sign-in's own saved End look like this process's live intent (an answer could "own" and
+    // retire it) and a replayed capture could target the previous customer's records. The durable
+    // records stay on disk, tagged; only this process's bookkeeping goes.
+    m_hasSentEndEntry = false;
+    m_sentEndEntry = EndOutbox::Entry();
+    m_sentEndSessionId.clear();
+    m_sentEndAccountId.clear();
+    m_sentEndAuthEpoch = 0;
+    m_sentEndToken = 0;
+    m_sentEndDelivery = EndDelivery::Legacy;
+    m_sentEndSiblingOwners.clear();
+    m_endRecordOwners.clear();
+    m_capturedEndPredecessor = CapturedEndPredecessor();
+    m_endCleanupPending.clear();
 
     // WR-06: an untagged report (parsed before `m_accountId` was ever resolved this epoch) can
     // never be tagged now - the epoch it was held for is about to be over, and dropping it here,
@@ -4680,7 +5476,10 @@ void SeatHubClient::handleReadyForDeletion()
         // V-OUTBOX (L06): every End caller saves the End to disk before the first POST, tagged to
         // the account that pressed it. This is the ordinary in-stream quit path; the pre-engine
         // path (`endAttachedSessionBeforeStream()`) saves the same record.
-        const bool durable = m_endOutbox.put(m_sessionId, m_accountId, failed, report);
+        EndOutbox::Entry written;
+        const bool durable = m_endOutbox.put(m_sessionId, m_accountId, failed, report,
+                                             EndDelivery::Legacy, &written);
+        captureSentEndIntent(m_sessionId, EndDelivery::Legacy, durable ? &written : nullptr);
         if (!durable) {
             // V-OUTBOX: the disk record failed, so this End is remembered for this run instead.
             // Play stays blocked and Home keeps the ending state until an answer confirms it; it is
@@ -4690,7 +5489,8 @@ void SeatHubClient::handleReadyForDeletion()
                 << "end outbox write failed - this End has no durable record:" << m_sessionId;
         }
         setHomeStatus(QString::fromLatin1(kHomeEnding));
-        m_teardown->teardown(m_sessionId, m_clientUuid, failed, report);
+        m_teardown->teardown(m_sessionId, m_clientUuid, failed, report, EndDelivery::Legacy,
+                             m_sentEndToken);
     }
 
     // The engine session is finished with - the signal that arrived here was its own. Released
@@ -5040,6 +5840,9 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     }
 
     if (session.isTerminal()) {
+        // H13: the ACTIVE latch belongs to a live attempt; a terminal answer clears it.
+        m_activeTermsLatched = false;
+        m_endReaskScheduled = false;
         const bool wasAlreadyEnded = m_sessionEnded;
         // D-18 (08-04): a window that was still waiting and is ended by the customer's own newer Play
         // (`REPLACED_BY_PLAY`) or converted into a return hold (`SEAT_HELD`) goes Home quietly - no
@@ -6156,8 +6959,30 @@ void SeatHubClient::flushUntaggedQualityReports()
     m_untaggedQualityReports.clear();
 }
 
+void SeatHubClient::continueEndOutboxFollowUp(const QString& accountId, quint64 epoch)
+{
+    if (accountId != m_accountId || epoch != m_authEpoch) {
+        return;
+    }
+    if (hasSavedEnd() || hasUnconfirmedEndForAccount()) {
+        return;
+    }
+    if (m_homeStatus == QLatin1String(kHomeEnding)) {
+        setHomeStatus(QString::fromLatin1(kHomeReady));
+    }
+    // B3: a Try again that was held by a newer End continues here once when the last record
+    // resolved. An intent that still owns an attached attempt is finished by `finishAttachedEnd()`,
+    // which detaches it before starting the Play; releasing it here would post a fresh Play while
+    // the old session is still attached (A-03 / final review Blocker 3). The attempt's own
+    // controller result is what releases its Play.
+    if (m_retryBusy && m_sessionId.isEmpty()) {
+        setRetryBusy(false);
+        beginPlayRequest();
+    }
+}
+
 void SeatHubClient::handleTeardownCompleted(const SessionInfo& finalSession,
-                                            const QString& sessionId)
+                                            const QString& sessionId, quint64 token)
 {
     // R06: a teardown that finishes after a newer session was attached is a late step of a session
     // that has ended. It must not stop that session's liveness, detach it, clear its teardown claim
@@ -6171,7 +6996,19 @@ void SeatHubClient::handleTeardownCompleted(const SessionInfo& finalSession,
         postOrStoreQualityReport(sessionId);
         return;
     }
+    // CR-06: this terminal result answers the exact intent the controller observed. Only a live
+    // token resolves it; token 0 (a direct signal that owns no in-process intent) never retires a
+    // live-owned record - the drain's owned read is the only path for those.
+    if (token != 0) {
+        resolveEndAnswer(EndAnswerOrigin::Controller, token, sessionId, m_sentEndDelivery,
+                         EndAnswerKind::Accepted, finalSession.state, nullptr, &finalSession);
+    }
+    finishAttachedEnd(finalSession, sessionId, token);
+}
 
+void SeatHubClient::finishAttachedEnd(const SessionInfo& finalSession, const QString& sessionId,
+                                      quint64 token)
+{
     noteStepOutcome(QStringLiteral("teardown"), QStringLiteral("ok"), QStringLiteral("ok"),
                     m_playElapsed.isValid() ? m_playElapsed.elapsed() : -1);
     postOrStoreQualityReport();
@@ -6253,29 +7090,35 @@ void SeatHubClient::handleTeardownCompleted(const SessionInfo& finalSession,
     // clearing it here keeps "no session" and "no claim" the same state, which is what the guard
     // documents.
     m_teardownGuard.reset();
-    // V-OUTBOX (L06): the server confirmed the End - the durable record goes and Home may be ready
-    // again. Only the ending state this outbox wrote is cleared; a server refusal or an error screen
-    // is left exactly as that answer put it.
-    m_endOutbox.remove(sessionId);
-    // The in-memory intent ends the same way: this session's terminal result is proof enough.
-    clearUnconfirmedEnd(sessionId);
-    // C-ENDING: teardown completing is the server confirming this session is over, so Home is ready
-    // again here. The ending state itself is raised by `updateHomeStatusForEndOutbox()` wherever an
-    // unconfirmed End is found or sent, and this is the point that clears it once the session is
-    // proven over; a refusal or error screen raised by a later Play is untouched.
-    setHomeStatus(QString::fromLatin1(kHomeReady));
+    // CR-06: only the exact intent this terminal result answers may end its volatile state. The
+    // record itself was retired by `resolveEndAnswer`; a saved record that outlives this session is
+    // its own intent and must not be deleted by a session-wide sweep.
+    if (token != 0 && token == m_sentEndToken) {
+        clearUnconfirmedEndForIntent(sessionId, m_sentEndDelivery, m_sentEndAccountId,
+                                     m_sentEndAuthEpoch);
+    }
+    // C-ENDING: teardown completing is the server confirming this session is over. Home is ready
+    // only when nothing is still owed; a newer saved or unconfirmed End keeps the ending state and
+    // the drain continues it (B3).
+    const bool endOwed = hasSavedEnd() || hasUnconfirmedEndForAccount();
+    if (endOwed) {
+        updateHomeStatusForEndOutbox();
+    } else {
+        setHomeStatus(QString::fromLatin1(kHomeReady));
+    }
     m_billing.clear();
     m_sessionWarning.clear();
     emit billingChanged();
     emit sessionWarningChanged();
 
     // D-05/C4: `retry()`'s own end-then-fresh-Play sequence was waiting on exactly this teardown -
-    // the old session is gone, so the fresh Play goes out now, instead of the ordinary "land back
-    // on Home" handling below (which would otherwise treat this the way an ordinary finished
-    // session is treated, when the customer never actually watched one happen). This must run
-    // after every clear above (trace id, telemetry session, the attached session itself) so the
-    // fresh Play's own trace id is not the one wiped.
+    // the old session is gone, so the fresh Play goes out now. B3: while an End is still owed, the
+    // wait stays and the drain's own resolution continues it exactly once.
     if (m_retryBusy) {
+        if (endOwed) {
+            scheduleEndOutboxRetry();
+            return;
+        }
         setRetryBusy(false);
         beginPlayRequest();
         return;
@@ -6289,8 +7132,10 @@ void SeatHubClient::handleTeardownCompleted(const SessionInfo& finalSession,
     }
 }
 
-void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QString& sessionId)
+void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QString& sessionId,
+                                         quint64 token)
 {
+    Q_UNUSED(token)
     // R06: see `handleTeardownCompleted()`. A failure to finish an ended session's teardown says
     // nothing about the session now attached, so it neither raises an error over it nor releases
     // its teardown claim.
@@ -6350,16 +7195,14 @@ void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QS
     m_teardownGuard.reset();
     setRetryBusy(false);
 
-    // V-OUTBOX (V42/L06): what the End answered decides whether the record is done. A 404 is a
-    // confirmation (the session is already gone) and drops it; status 0, 5xx and 401 keep it, so
-    // Home shows the ending state and the outbox re-sends on its own pace instead of telling the
-    // customer the session is over. Anything else with no record is surfaced below.
+    // V-OUTBOX (V42/L06): what the End answered decides whether the record is done. A canonical 404
+    // from the teardown POST is not proof the session is gone; only the drain's authenticated owned
+    // read retires on 404 (client.md:30). Every failure keeps the record, so Home shows the ending
+    // state and the outbox re-sends on its own pace instead of telling the customer the session is
+    // over. Anything else with no record is surfaced below.
     const bool hasRecord = !m_accountId.isEmpty()
         && m_endOutbox.hasQueuedForAccount(m_accountId);
-    if (failure.kind == FailureKind::Api && failure.statusCode == 404) {
-        m_endOutbox.remove(sessionId);
-        clearUnconfirmedEnd(sessionId);
-    } else if (hasRecord) {
+    if (hasRecord) {
         updateHomeStatusForEndOutbox();
         setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
                                 : QString::fromLatin1(kStateHome));
