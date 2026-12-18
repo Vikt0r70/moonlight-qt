@@ -166,6 +166,13 @@ struct EndReport
     /// about what was shown, never a price and never permission to overdraw - the server's own floor
     /// and the balance still decide the charge.
     bool holdMinimumDisclosed = false;
+    /// Contract 3.65.0 (08-17, B7): this pre-ACTIVE Hold release was confirmed on the boot Cancel
+    /// warning shown for this exact boot attempt, so `/end` carries
+    /// `boot_cancel_minimum_disclosed: true` beside `hold: true` and the server charges the
+    /// disclosed five-minute boot Cancel minimum when the session started on `boot`. Written only
+    /// by a matched boot confirmation; a Stop, a queue or failure shape and every older record
+    /// leave it false and omit the key.
+    bool bootCancelMinimumDisclosed = false;
     /// Contract 3.60.2 (H13/H14): this answer was given while the server's ACTIVE word applied,
     /// so the fresh `/end` carries `active_end_confirmed: true`. It is the immutable delivery mode
     /// of a second answer, persisted with the durable intent and replayed unchanged. It is never
@@ -775,8 +782,8 @@ public:
     /// The guarded route alone (`Protected`). Public for tests; the facade uses the mode overload.
     void endBeforeStream(const QString& sessionId, bool failed, const EndReport& report,
                          Callback callback);
-    /// The guarded body: exactly `buildEndRequest`, minus the legacy hold disclosure bit (and the
-    /// active marker, which that builder never writes).
+    /// The guarded body: exactly `buildEndRequest`, minus the legacy hold disclosure and boot
+    /// Cancel disclosure bits (and the active marker, which that builder never writes).
     static QByteArray buildProtectedEndRequest(bool failed, const EndReport& report);
     /// The `/end` body plus `active_end_confirmed: true` on a fresh active answer.
     static QByteArray buildActiveEndRequest(bool failed, const EndReport& report);
@@ -798,8 +805,13 @@ public:
     /// bare/malformed 409, is `Unconfirmed` and the strict journal keeps the record. Never `/end`.
     enum class CancelOutcome { Confirmed, Unconfirmed, CancelLostToActive };
     using CancelCallback = std::function<void(CancelOutcome)>;
-    /// `POST /api/sessions/{session_id}/cancel`.
-    void cancelSession(const QString& sessionId, CancelCallback callback);
+    /// `POST /api/sessions/{session_id}/cancel`. Contract 3.65.0 (08-17, B7): the body is empty for
+    /// every ordinary Cancel; only an explicit `bootCancelMinimumDisclosed` (a strict Cancel
+    /// confirmed after the boot Cancel warning was shown for this exact boot attempt) posts
+    /// `{"boot_cancel_minimum_disclosed":true}` so the server charges the disclosed five-minute
+    /// boot minimum when the request moved a `start_path` boot session.
+    void cancelSession(const QString& sessionId, CancelCallback callback,
+                       bool bootCancelMinimumDisclosed = false);
 
     /// 3.53.0 / ADR-0187 AD-2: the customer hold controls. `Ended` is 204; `NotFound` is 404;
     /// `Busy` is any 409 `hold_busy` and carries the server's sentence and reference; anything else

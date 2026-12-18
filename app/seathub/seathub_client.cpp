@@ -1343,12 +1343,17 @@ void SeatHubClient::acknowledgeDiagnosticsNotice()
 void SeatHubClient::setAttachedSession(const QString& sessionId)
 {
     // C1: a genuinely new session id starts with no stream yet.
-    if (sessionId != m_sessionId) {
+    const bool sessionChanged = sessionId != m_sessionId;
+    if (sessionChanged) {
         m_streamStarted = false;
         // T073: the stream-start facts belong to one Play; a replacement starts with none.
         m_streamStart = StreamStartContext();
     }
     m_sessionId = sessionId;
+    if (sessionChanged) {
+        // 08-17 / B7: the screen snapshots the attempt it was opened for from this property.
+        emit sessionIdChanged();
+    }
     if (sessionId.isEmpty()) {
         m_sessionEnded = false;
         // 04-29 (D1): with no session attached there is no cancelled attempt for Play to skip.
@@ -2200,7 +2205,8 @@ void SeatHubClient::drainCancelOutbox()
                         m_cancelOutboxInFlight = false;
                     }
                 });
-            });
+            },
+            entry.bootCancelMinimumDisclosed);
     }
 }
 
@@ -3823,15 +3829,29 @@ void SeatHubClient::applyHeldWaitRead(const QString& liveSessionId,
     }
 }
 
-void SeatHubClient::releaseHeldWait()
+void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
+                                    int shownMinutes, bool shownNoLimit,
+                                    const QString& shownBillingFrom)
 {
     // H12 / ADR-0203 AM-4 / B3: the one pre-READY release. A boot seat bills from the press and a
     // queue place is free, so leaving a recovered wait with no way to end it would let a boot hold
-    // accrue with no customer stop.
+    // accrue with no customer stop. 08-17 / B7: the popup hands back the snapshot it showed; a
+    // snapshot that no longer names the waiting seat, its path, length, no-limit or billing origin
+    // changes nothing and sends nothing (a converted wait belongs to Home).
     if (m_heldWaitSessionId.isEmpty() || !m_controlPlane) {
         return;
     }
+    if (shownSessionId.isEmpty() || shownSessionId != m_heldWaitSessionId
+        || !m_heldWait.value(QStringLiteral("active")).toBool()) {
+        return;
+    }
     if (m_heldWait.value(QStringLiteral("busy")).toBool()) {
+        return;
+    }
+    if (shownStartPath != m_heldWait.value(QStringLiteral("startPath")).toString()
+        || shownMinutes != m_heldWait.value(QStringLiteral("minutes")).toInt()
+        || shownNoLimit != m_heldWait.value(QStringLiteral("noLimit")).toBool()
+        || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()) {
         return;
     }
     setHeldWait(true, m_heldWaitSessionId, m_heldWait.value(QStringLiteral("minutes")).toInt(),
@@ -3849,6 +3869,8 @@ void SeatHubClient::releaseHeldWait()
     report.hasHold = true;
     report.hold = true;
     report.holdMinutes = -1;
+    // 08-17 / B7: only the matched boot wait carries the disclosed fee marker; a queue wait is free.
+    report.bootCancelMinimumDisclosed = shownStartPath == QLatin1String("boot");
     m_controlPlane->endSession(
         sessionId, false, report, [this, sessionId](const ControlPlaneResult& result) {
             onClientThread(this, [this, sessionId, result]() {
@@ -3898,14 +3920,47 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
         interrupt();
         return;
     }
+    sendStrictCancel(owner, sessionId, false);
+}
+
+void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessionId)
+{
+    // 08-17 / B7: the boot warning's confirmation belongs to the attempt and start path it showed.
+    // Anything else returns before changing state, journalling or sending a request.
+    if (shownSessionId.isEmpty() || shownSessionId != m_sessionId
+        || m_startPath != QLatin1String("boot")) {
+        return;
+    }
+    if (!inControlPlaneSession()) {
+        interrupt();
+        return;
+    }
+    if (m_session && m_session->active()) {
+        requestEndChoice(owner);
+        return;
+    }
+    if (!m_cancelRequested) {
+        m_cancelRequested = true;
+    }
+    const QString sessionId = m_sessionId;
+    if (sessionId.isEmpty()) {
+        interrupt();
+        return;
+    }
+    sendStrictCancel(owner, sessionId, true);
+}
+
+void SeatHubClient::sendStrictCancel(QWindow* owner, const QString& sessionId,
+                                     bool bootCancelMinimumDisclosed)
+{
     const QString accountId = m_accountId;
     if (m_cancelUnconfirmed) {
         m_cancelUnconfirmed = false;
         emit cancelUnconfirmedChanged();
     }
     // Written before the POST, like the End record (V-OUTBOX): a crash between the tap and the
-    // answer leaves a record the next launch replays through `/cancel`.
-    m_endOutbox.putCancel(sessionId, accountId);
+    // answer leaves a record the next launch replays through `/cancel`, with the same marker.
+    m_endOutbox.putCancel(sessionId, accountId, bootCancelMinimumDisclosed);
     m_controlPlane->cancelSession(
         sessionId, [this, sessionId, accountId, owner](ControlPlaneClient::CancelOutcome outcome) {
             onClientThread(this, [this, sessionId, accountId, owner, outcome]() {
@@ -3962,7 +4017,8 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
                 setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
                                         : QString::fromLatin1(kStateHome));
             });
-        });
+        },
+        bootCancelMinimumDisclosed);
 }
 
 // 3.59.0/ADR-0203 AD-8: `Hold my seat`. The three lengths the contract carries, plus the deck's

@@ -391,6 +391,8 @@ Item {
             // once (ADR-0203 AD-8, copy.md § Play flow).
             onClicked: {
                 if (root.startPath === "boot") {
+                    bootCancelWarning.shownSessionId = root.client.sessionId
+                                                       ? String(root.client.sessionId) : "";
                     bootCancelWarning.open();
                 } else {
                     root.client.cancelConnecting(Window.window);
@@ -412,7 +414,20 @@ Item {
             busy: root.waitingSeatBusy
             text: qsTr("End hold")
 
-            onClicked: endHeldWaitPopup.open()
+            onClicked: {
+                // 08-17 / B7: capture the waiting seat the popup shows, so the confirmation hands
+                // the facade the same snapshot instead of reading terms back later.
+                endHeldWaitPopup.shownSessionId = root.waitingSeat.sessionId
+                                                  ? String(root.waitingSeat.sessionId) : "";
+                endHeldWaitPopup.shownStartPath = root.waitingSeat.startPath
+                                                  ? String(root.waitingSeat.startPath) : "";
+                endHeldWaitPopup.shownMinutes = root.waitingSeat.minutes
+                                                ? Number(root.waitingSeat.minutes) : 0;
+                endHeldWaitPopup.shownNoLimit = root.waitingSeat.noLimit === true;
+                endHeldWaitPopup.shownBillingFrom = root.waitingSeat.billingFrom
+                                                    ? String(root.waitingSeat.billingFrom) : "";
+                endHeldWaitPopup.open();
+            }
         }
 
         // A release the server has not confirmed keeps the seat on screen with its own sentence and
@@ -536,6 +551,9 @@ Item {
     Popup {
         id: bootCancelWarning
         objectName: "bootCancelWarning"
+        // 08-17 / B7: the attempt the warning was opened for; only a confirmation that still
+        // matches this attempt and the `boot` path sends.
+        property string shownSessionId: ""
         parent: Overlay.overlay
         modal: true
         focus: true
@@ -570,7 +588,7 @@ Item {
             Text {
                 objectName: "bootCancelWarningLine"
                 width: parent.width
-                text: qsTr("Your seat will be lost.")
+                text: qsTr("Your seat will be lost. Cancelling charges 5 wallet minutes, limited to your balance, and Play is locked for 60 seconds; a second Cancel within 10 minutes locks it for 10 minutes.")
                 wrapMode: Text.Wrap
                 color: Tokens.foregroundDefault
                 font.family: Tokens.fontSansDefault
@@ -581,7 +599,7 @@ Item {
             Text {
                 objectName: "bootCancelWarningLineArabic"
                 width: parent.width
-                text: qsTr("ستفقد مقعدك.")
+                text: qsTr("ستفقد مقعدك. سيتم خصم 5 دقائق من رصيدك، في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق يغلقه لمدة 10 دقائق.")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignLeft
@@ -596,11 +614,11 @@ Item {
                 objectName: "bootCancelConfirmButton"
                 width: parent.width
                 variant: "destructive"
-                text: qsTr("Cancel the Play")
+                text: qsTr("Cancel this Play (5 minutes)")
 
                 onClicked: {
                     bootCancelWarning.close();
-                    root.client.cancelConnecting(Window.window);
+                    root.client.confirmBootCancel(Window.window, bootCancelWarning.shownSessionId);
                 }
             }
 
@@ -621,6 +639,12 @@ Item {
     Popup {
         id: endHeldWaitPopup
         objectName: "endHeldWaitPopup"
+        // 08-17 / B7: the waiting seat this popup showed; the confirmation hands it back unchanged.
+        property string shownSessionId: ""
+        property string shownStartPath: ""
+        property int shownMinutes: 0
+        property bool shownNoLimit: false
+        property string shownBillingFrom: ""
         parent: Overlay.overlay
         modal: true
         focus: true
@@ -655,9 +679,9 @@ Item {
             Text {
                 objectName: "endHeldWaitBody"
                 width: parent.width
-                text: root.waitingSeat.startPath === "queue"
+                text: endHeldWaitPopup.shownStartPath === "queue"
                       ? qsTr("Ending it gives up your place in line.")
-                      : qsTr("Ending it stops the hold now. You pay only for the whole minutes held since you asked, as far as your balance covers them.")
+                      : qsTr("Ending it gives up your seat and stops the hold now. Cancelling charges 5 wallet minutes, limited to your balance, and Play is locked for 60 seconds; a second Cancel within 10 minutes locks it for 10 minutes.")
                 wrapMode: Text.WordWrap
                 color: Tokens.foregroundMutedDefault
                 font.family: Tokens.fontSansDefault
@@ -668,9 +692,9 @@ Item {
             Text {
                 objectName: "endHeldWaitBodyArabic"
                 width: parent.width
-                text: root.waitingSeat.startPath === "queue"
+                text: endHeldWaitPopup.shownStartPath === "queue"
                       ? qsTr("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار.")
-                      : qsTr("إنهاء الحجز يوقفه الآن. ولا تُحسب عليك إلا الدقائق الكاملة التي مضت منذ طلبك في حدود ما يغطيه رصيدك.")
+                      : qsTr("إنهاء الحجز يعني التخلي عن مقعدك وإيقافه الآن. سيتم خصم 5 دقائق من رصيدك، في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق يغلقه لمدة 10 دقائق.")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignLeft
@@ -685,11 +709,13 @@ Item {
                 objectName: "endHeldWaitConfirmButton"
                 width: parent.width
                 variant: "destructive"
-                text: qsTr("End hold")
+                text: endHeldWaitPopup.shownStartPath === "queue"
+                      ? qsTr("End hold")
+                      : qsTr("End hold (5 minutes)")
 
                 onClicked: {
                     endHeldWaitPopup.close();
-                    root.client.releaseHeldWait();
+                    root.client.releaseHeldWait(endHeldWaitPopup.shownSessionId, endHeldWaitPopup.shownStartPath, endHeldWaitPopup.shownMinutes, endHeldWaitPopup.shownNoLimit, endHeldWaitPopup.shownBillingFrom);
                 }
             }
 
@@ -752,12 +778,40 @@ Item {
             }
 
             Text {
+                objectName: "seatHoldBodyArabic"
+                width: parent.width
+                text: qsTr("يمكننا الاحتفاظ بمقعدك حتى تعود. سيتم تشغيل جهاز كمبيوتر وينتظرك.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
                 objectName: "seatHoldNote"
                 width: parent.width
-                text: qsTr("The wait is drawn from your balance.")
+                text: qsTr("Waiting is free. The time you choose is a limit, not an advance charge: billing starts when your PC is ready, up to that time or until your balance runs out.")
                 wrapMode: Text.Wrap
                 color: Tokens.foregroundMutedDefault
                 font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontSm
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "seatHoldNoteArabic"
+                width: parent.width
+                text: qsTr("الانتظار مجاني. المدة التي تختارها حدّ أقصى لا يُخصم مقدّمًا: يبدأ الخصم من رصيدك عندما يصبح جهازك جاهزًا، إلى حدّ تلك المدة أو حتى ينفد رصيدك.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundMutedDefault
+                font.family: Tokens.fontArabicDefault
                 font.pixelSize: Metrics.fontSm
                 lineHeight: 1.4
             }
@@ -808,6 +862,15 @@ Item {
                     seatHoldPopup.close();
                     root.client.requestSeatHoldNoLimit();
                 }
+            }
+
+            SeatHubButton {
+                objectName: "seatHoldKeepButton"
+                width: parent.width
+                variant: "ghost"
+                text: qsTr("Keep waiting")
+
+                onClicked: seatHoldPopup.close()
             }
         }
     }

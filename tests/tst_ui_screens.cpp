@@ -407,6 +407,10 @@ class FakeShellClient : public QObject
     // session read lands) and the seat it keeps. Connecting decides its controls from these two.
     Q_PROPERTY(QString startPath READ startPath NOTIFY startPathChanged)
     Q_PROPERTY(QVariantMap seatHold READ seatHold NOTIFY seatHoldChanged)
+    // 08-17 / B7: the attempt the screen shows, and a recovered wait's own map, as the real facade
+    // reports them. Every confirmation popup snapshots what it showed and hands it back on confirm.
+    Q_PROPERTY(QString sessionId READ sessionId NOTIFY sessionIdChanged)
+    Q_PROPERTY(QVariantMap heldWait READ heldWait NOTIFY heldWaitChanged)
     Q_PROPERTY(QObject* sessionHistory READ sessionHistory CONSTANT)
     Q_PROPERTY(QObject* creditHistory READ creditHistory CONSTANT)
     Q_PROPERTY(QObject* topupHistory READ topupHistory CONSTANT)
@@ -468,6 +472,70 @@ public:
     // the QML click happened, and what it asked for went through.
     Q_INVOKABLE void cancelConnecting(QWindow*) { ++m_cancelCalls; }
     int cancelCalls() const { return m_cancelCalls; }
+    QString sessionId() const { return m_sessionId; }
+    void setSessionId(const QString& id)
+    {
+        if (m_sessionId == id) {
+            return;
+        }
+        m_sessionId = id;
+        emit sessionIdChanged();
+    }
+    QVariantMap heldWait() const { return m_heldWait; }
+    /// The map the real facade publishes for a recovered wait, always all keys present.
+    void setHeldWaitState(bool active, const QString& sessionId, const QString& startPath,
+                          int minutes, bool noLimit, const QString& billingFrom,
+                          bool busy = false)
+    {
+        m_heldWait.clear();
+        m_heldWait.insert(QStringLiteral("active"), active);
+        m_heldWait.insert(QStringLiteral("sessionId"), sessionId);
+        m_heldWait.insert(QStringLiteral("minutes"), minutes);
+        m_heldWait.insert(QStringLiteral("noLimit"), noLimit);
+        m_heldWait.insert(QStringLiteral("billingFrom"), billingFrom);
+        m_heldWait.insert(QStringLiteral("startPath"), startPath);
+        m_heldWait.insert(QStringLiteral("text"),
+                          minutes > 0 ? QStringLiteral("%1 minutes").arg(minutes) : QString());
+        m_heldWait.insert(QStringLiteral("textArabic"), QString());
+        m_heldWait.insert(QStringLiteral("heldText"),
+                          active ? QStringLiteral("Your seat is held.") : QString());
+        m_heldWait.insert(QStringLiteral("heldTextArabic"),
+                          active ? QString::fromUtf8("تم الاحتفاظ بمقعدك.") : QString());
+        m_heldWait.insert(QStringLiteral("busy"), busy);
+        m_heldWait.insert(QStringLiteral("error"), QString());
+        m_heldWait.insert(QStringLiteral("reference"), QString());
+        emit heldWaitChanged();
+    }
+    // 08-17 / B7: only a boot Cancel confirmation whose shown attempt is still the one on screen
+    // and whose shown start path is still `boot` sends. The facade's rule, modelled at the seam.
+    Q_INVOKABLE void confirmBootCancel(QWindow*, const QString& shownSessionId)
+    {
+        if (shownSessionId.isEmpty() || shownSessionId != m_sessionId
+            || m_startPath != QLatin1String("boot")) {
+            return;
+        }
+        ++m_confirmBootCancelCalls;
+    }
+    int confirmBootCancelCalls() const { return m_confirmBootCancelCalls; }
+    // 08-17 / B7 (reopened wait): the snapshot must name the seat on screen, its path, its length,
+    // whether it is no-limit and its billing origin; a stale or mismatched confirmation sends nothing.
+    Q_INVOKABLE void releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
+                                     int shownMinutes, bool shownNoLimit,
+                                     const QString& shownBillingFrom)
+    {
+        if (shownSessionId.isEmpty() || !m_heldWait.value(QStringLiteral("active")).toBool()
+            || shownSessionId != m_heldWait.value(QStringLiteral("sessionId")).toString()
+            || shownStartPath != m_heldWait.value(QStringLiteral("startPath")).toString()
+            || shownMinutes != m_heldWait.value(QStringLiteral("minutes")).toInt()
+            || shownNoLimit != m_heldWait.value(QStringLiteral("noLimit")).toBool()
+            || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()) {
+            return;
+        }
+        ++m_releaseHeldWaitCalls;
+        m_releaseHeldWaitStartPaths.append(shownStartPath);
+    }
+    int releaseHeldWaitCalls() const { return m_releaseHeldWaitCalls; }
+    QStringList releaseHeldWaitStartPaths() const { return m_releaseHeldWaitStartPaths; }
     Q_INVOKABLE void requestSeatHold(int minutes) { m_seatHoldRequests.append(minutes); }
     Q_INVOKABLE void requestSeatHoldNoLimit() { m_seatHoldRequests.append(0); }
     QList<int> seatHoldRequests() const { return m_seatHoldRequests; }
@@ -638,6 +706,8 @@ signals:
     void queuePlaceTextChanged();
     void startPathChanged();
     void seatHoldChanged();
+    void sessionIdChanged();
+    void heldWaitChanged();
 public:
 
     // Home offline countdown and `Try now`.
@@ -875,7 +945,12 @@ private:
     bool m_connectingFromHold = false;
     QString m_startPath;
     QVariantMap m_seatHold;
+    QString m_sessionId;
+    QVariantMap m_heldWait;
     int m_cancelCalls = 0;
+    int m_confirmBootCancelCalls = 0;
+    int m_releaseHeldWaitCalls = 0;
+    QStringList m_releaseHeldWaitStartPaths;
     QList<int> m_seatHoldRequests;
     QString m_accountError;
     QString m_accountErrorReference;
@@ -1052,7 +1127,9 @@ private slots:
     // seat-hold popup and its four lengths, the busy and error states, and the held seat.
     void connectingShowsExactlyTheControlsItsStartPathAllows();
     void connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed();
+    void staleBootCancelConfirmationSendsNothing();
     void connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePressed();
+    void recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms();
     void connectingSeatHoldBusyDisablesCancelAndHold();
     void connectingSeatHeldReadsTheChosenLengthInBothLanguages();
     void connectingSeatHoldRefusalShowsTheServersSentenceAndStaysPut();
@@ -2270,6 +2347,7 @@ void TstUiScreens::connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed()
     FakeShellClient client;
     client.setConnectStage(1);
     client.setStartPath(QStringLiteral("boot"));
+    client.setSessionId(QStringLiteral("s-boot"));
     QString error;
     QQuickWindow window;
     QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
@@ -2281,6 +2359,7 @@ void TstUiScreens::connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed()
 
     QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
     QCOMPARE(client.cancelCalls(), 0);
+    QCOMPARE(client.confirmBootCancelCalls(), 0);
 
     QObject* warning = screen->findChild<QObject*>(QStringLiteral("bootCancelWarning"));
     QVERIFY2(warning, "a boot Cancel asks first");
@@ -2290,33 +2369,93 @@ void TstUiScreens::connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed()
     QObject* warningLine = itemNamed(warningContent, QStringLiteral("bootCancelWarningLine"));
     QVERIFY(warningLine);
     QTRY_COMPARE(warningLine->property("text").toString(),
-                 QStringLiteral("Your seat will be lost."));
+                 QStringLiteral("Your seat will be lost. Cancelling charges 5 wallet minutes, "
+                                "limited to your balance, and Play is locked for 60 seconds; a "
+                                "second Cancel within 10 minutes locks it for 10 minutes."));
     QObject* warningLineArabic =
         itemNamed(warningContent, QStringLiteral("bootCancelWarningLineArabic"));
-    QVERIFY2(warningLineArabic, "the warning states the seat loss in Arabic too");
-    QCOMPARE(warningLineArabic->property("text").toString(), QStringLiteral("ستفقد مقعدك."));
+    QVERIFY2(warningLineArabic, "the warning states the fee and the lock in Arabic too");
+    QCOMPARE(warningLineArabic->property("text").toString(),
+             QString::fromUtf8("ستفقد مقعدك. سيتم خصم 5 دقائق من رصيدك، في حدود رصيدك المتاح، "
+                               "وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق "
+                               "يغلقه لمدة 10 دقائق."));
+    QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
+    QVERIFY(confirm);
+    QCOMPARE(confirm->property("text").toString(),
+             QStringLiteral("Cancel this Play (5 minutes)"));
 
     // Keep waiting dismisses it and sends nothing.
     QObject* keep = buttonNamed(warningContent, QStringLiteral("bootCancelKeepButton"));
     QVERIFY(keep);
+    QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep waiting"));
     QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
     QTRY_COMPARE(warning->property("visible").toBool(), false);
     QCOMPARE(client.cancelCalls(), 0);
+    QCOMPARE(client.confirmBootCancelCalls(), 0);
 
-    // Confirming the warning is what cancels, once.
+    // Confirming the warning sends the marked boot cancel, once, through its own entry point.
     QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
     QTRY_COMPARE(warning->property("visible").toBool(), true);
-    QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
-    QVERIFY(confirm);
     QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QCOMPARE(client.cancelCalls(), 1);
+    QCOMPARE(client.confirmBootCancelCalls(), 1);
+    QCOMPARE(client.cancelCalls(), 0);
     QTRY_COMPARE(warning->property("visible").toBool(), false);
 
-    // A queue start cancels at once: no warning, nothing asked.
+    // A queue start cancels at once and unmarked: no warning, nothing asked.
     client.setStartPath(QStringLiteral("queue"));
+    client.setSessionId(QStringLiteral("s-queue"));
     QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
-    QCOMPARE(client.cancelCalls(), 2);
+    QCOMPARE(client.cancelCalls(), 1);
+    QCOMPARE(client.confirmBootCancelCalls(), 1);
     QCOMPARE(warning->property("visible").toBool(), false);
+}
+
+void TstUiScreens::staleBootCancelConfirmationSendsNothing()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // B7: the confirmation belongs to the attempt and start path the warning was opened for. Once
+    // the attempt is replaced (a new session id) or the path is no longer `boot`, the same press
+    // sends nothing and writes no journal.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    client.setSessionId(QStringLiteral("s-boot"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    QObject* warning = screen->findChild<QObject*>(QStringLiteral("bootCancelWarning"));
+    QVERIFY(warning);
+    QQuickItem* warningContent = popupContent(screen.data(), QStringLiteral("bootCancelWarning"));
+    QVERIFY(warningContent);
+    QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
+    QVERIFY(confirm);
+
+    // The dialog showed `s-boot`; a new attempt named `s-next` is now on screen.
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), true);
+    client.setSessionId(QStringLiteral("s-next"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), false);
+    QCOMPARE(client.confirmBootCancelCalls(), 0);
+    QCOMPARE(client.cancelCalls(), 0);
+
+    // The dialog showed `boot`; the start path has changed since it opened.
+    client.setSessionId(QStringLiteral("s-boot"));
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), true);
+    client.setStartPath(QStringLiteral("queue"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), false);
+    QCOMPARE(client.confirmBootCancelCalls(), 0);
+    QCOMPARE(client.cancelCalls(), 0);
 }
 
 void TstUiScreens::connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePressed()
@@ -2346,17 +2485,28 @@ void TstUiScreens::connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePres
     QVERIFY2(popup, "Hold my seat opens one popup");
     QTRY_COMPARE(popup->property("visible").toBool(), true);
 
-    QObject* body = itemNamed(popupContent(screen.data(), QStringLiteral("seatHoldPopup")),
-                              QStringLiteral("seatHoldBody"));
+    QQuickItem* holdLines = popupContent(screen.data(), QStringLiteral("seatHoldPopup"));
+    QObject* body = itemNamed(holdLines, QStringLiteral("seatHoldBody"));
     QVERIFY(body);
     QTRY_COMPARE(body->property("text").toString(),
                  QStringLiteral("We can hold your seat until you come back. A PC will be switched "
                                 "on and wait for you."));
-    QObject* note = itemNamed(popupContent(screen.data(), QStringLiteral("seatHoldPopup")),
-                              QStringLiteral("seatHoldNote"));
+    QObject* bodyArabic = itemNamed(holdLines, QStringLiteral("seatHoldBodyArabic"));
+    QVERIFY2(bodyArabic, "the hold popup states its offer in Arabic too");
+    QCOMPARE(bodyArabic->property("text").toString(),
+             QString::fromUtf8("يمكننا الاحتفاظ بمقعدك حتى تعود. سيتم تشغيل جهاز كمبيوتر وينتظرك."));
+    QObject* note = itemNamed(holdLines, QStringLiteral("seatHoldNote"));
     QVERIFY(note);
     QCOMPARE(note->property("text").toString(),
-             QStringLiteral("The wait is drawn from your balance."));
+             QStringLiteral("Waiting is free. The time you choose is a limit, not an advance "
+                            "charge: billing starts when your PC is ready, up to that time or "
+                            "until your balance runs out."));
+    QObject* noteArabic = itemNamed(holdLines, QStringLiteral("seatHoldNoteArabic"));
+    QVERIFY2(noteArabic, "the READY-billing note is shown in Arabic too");
+    QCOMPARE(noteArabic->property("text").toString(),
+             QString::fromUtf8("الانتظار مجاني. المدة التي تختارها حدّ أقصى لا يُخصم مقدّمًا: "
+                               "يبدأ الخصم من رصيدك عندما يصبح جهازك جاهزًا، إلى حدّ تلك المدة أو "
+                               "حتى ينفد رصيدك."));
 
     struct Length
     {
@@ -2370,25 +2520,148 @@ void TstUiScreens::connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePres
         { "seatHold60Button", "1 hour", 60 },
         { "seatHoldNoLimitButton", "No limit", 0 },
     };
-    QQuickItem* popupLines = popupContent(screen.data(), QStringLiteral("seatHoldPopup"));
-    QVERIFY(popupLines);
+    QVERIFY(holdLines);
     for (const Length& one : lengths) {
-        QObject* button = buttonNamed(popupLines, QString::fromLatin1(one.button));
+        QObject* button = buttonNamed(holdLines, QString::fromLatin1(one.button));
         QVERIFY2(button, one.button);
         QTRY_COMPARE(button->property("visible").toBool(), true);
         QCOMPARE(button->property("text").toString(), QString::fromLatin1(one.label));
     }
 
+    // Keep waiting dismisses the popup and asks for no hold.
+    QObject* dismiss = buttonNamed(holdLines, QStringLiteral("seatHoldKeepButton"));
+    QVERIFY2(dismiss, "the hold popup can be dismissed without choosing a length");
+    QCOMPARE(dismiss->property("text").toString(), QStringLiteral("Keep waiting"));
+    QVERIFY(QMetaObject::invokeMethod(dismiss, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QVERIFY(client.seatHoldRequests().isEmpty());
+
+    QVERIFY(QMetaObject::invokeMethod(hold, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
     QVERIFY(QMetaObject::invokeMethod(
-        buttonNamed(popupLines, QStringLiteral("seatHold30Button")), "clicked"));
+        buttonNamed(holdLines, QStringLiteral("seatHold30Button")), "clicked"));
     QCOMPARE(client.seatHoldRequests(), QList<int>{ 30 });
     QTRY_COMPARE(popup->property("visible").toBool(), false);
 
     QVERIFY(QMetaObject::invokeMethod(hold, "clicked"));
     QTRY_COMPARE(popup->property("visible").toBool(), true);
     QVERIFY(QMetaObject::invokeMethod(
-        buttonNamed(popupLines, QStringLiteral("seatHoldNoLimitButton")), "clicked"));
+        buttonNamed(holdLines, QStringLiteral("seatHoldNoLimitButton")), "clicked"));
     QCOMPARE(client.seatHoldRequests(), (QList<int>{ 30, 0 }));
+}
+
+void TstUiScreens::recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // B7 (reopened wait): End hold asks first with the deck's pre-READY body for the path, and
+    // sends the customer's own release only when the snapshot the popup showed still names the
+    // wait on screen (attempt, path, length, no-limit and billing origin). A stale confirmation
+    // sends nothing; the queue wait keeps its free copy.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    client.setSessionId(QStringLiteral("s-wait"));
+    client.setHeldWaitState(true, QStringLiteral("s-wait"), QStringLiteral("boot"), 30, false,
+                            QStringLiteral("ready"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* release = buttonNamed(screen.data(), QStringLiteral("releaseHeldWaitButton"));
+    QVERIFY(release);
+    QTRY_COMPARE(release->property("visible").toBool(), true);
+
+    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHeldWaitPopup"));
+    QVERIFY2(popup, "the recovered wait has its one End hold popup");
+    QQuickItem* popupLines = popupContent(screen.data(), QStringLiteral("endHeldWaitPopup"));
+    QVERIFY(popupLines);
+    QObject* body = itemNamed(popupLines, QStringLiteral("endHeldWaitBody"));
+    QVERIFY(body);
+    QObject* bodyArabic = itemNamed(popupLines, QStringLiteral("endHeldWaitBodyArabic"));
+    QVERIFY(bodyArabic);
+    QObject* confirm = buttonNamed(popupLines, QStringLiteral("endHeldWaitConfirmButton"));
+    QVERIFY(confirm);
+    QObject* keep = buttonNamed(popupLines, QStringLiteral("endHeldWaitKeepButton"));
+    QVERIFY(keep);
+    const QString bootBody = QStringLiteral(
+        "Ending it gives up your seat and stops the hold now. Cancelling charges 5 wallet "
+        "minutes, limited to your balance, and Play is locked for 60 seconds; a second Cancel "
+        "within 10 minutes locks it for 10 minutes.");
+    const QString bootBodyArabic = QString::fromUtf8(
+        "إنهاء الحجز يعني التخلي عن مقعدك وإيقافه الآن. سيتم خصم 5 دقائق من رصيدك، في حدود "
+        "رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق يغلقه "
+        "لمدة 10 دقائق.");
+
+    // A reopened boot wait shows the fee before anything is sent.
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    QTRY_COMPARE(body->property("text").toString(), bootBody);
+    QCOMPARE(bodyArabic->property("text").toString(), bootBodyArabic);
+    QTRY_COMPARE(confirm->property("text").toString(),
+                 QStringLiteral("End hold (5 minutes)"));
+    QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep it"));
+
+    // Keep it dismisses the popup and sends nothing.
+    QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 0);
+
+    // Confirming the unchanged snapshot sends the release once.
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 1);
+    QCOMPARE(client.releaseHeldWaitStartPaths(), QStringList{ QStringLiteral("boot") });
+
+    // The terms change after the popup opened: the same confirmation sends nothing.
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    client.setHeldWaitState(true, QStringLiteral("s-wait"), QStringLiteral("boot"), 60, false,
+                            QStringLiteral("request"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 1);
+
+    // The waiting seat (a different attempt) replaces it: still nothing.
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    client.setHeldWaitState(true, QStringLiteral("s-other"), QStringLiteral("boot"), 60, false,
+                            QStringLiteral("request"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 1);
+
+    // READY converts the wait: it belongs to Home, so the view leaves the held button and a stale
+    // confirmation of the wait that used to be there sends nothing.
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    client.setHeldWaitState(false, QString(), QString(), 0, false, QString());
+    QTRY_COMPARE(release->property("visible").toBool(), false);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 1);
+
+    // A queue wait keeps its free copy and its own unmarked action.
+    client.setHeldWaitState(true, QStringLiteral("s-queue"), QStringLiteral("queue"), 10, false,
+                            QStringLiteral("ready"));
+    QTRY_COMPARE(release->property("visible").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    QTRY_COMPARE(body->property("text").toString(),
+                 QStringLiteral("Ending it gives up your place in line."));
+    QCOMPARE(bodyArabic->property("text").toString(),
+             QString::fromUtf8("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار."));
+    QTRY_COMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 2);
+    QCOMPARE(client.releaseHeldWaitStartPaths(),
+             (QStringList{ QStringLiteral("boot"), QStringLiteral("queue") }));
 }
 
 void TstUiScreens::connectingSeatHoldBusyDisablesCancelAndHold()
@@ -3390,8 +3663,19 @@ void TstUiScreens::everyDeliberateExitAsksTheOneEndQuestion()
     QVERIFY2(!connecting.isEmpty(), "ConnectingScreen.qml must be readable");
     QVERIFY2(connecting.contains(QStringLiteral("root.client.cancelConnecting(Window.window)")),
              "Connecting's Cancel must call cancelConnecting(), not the End question or interrupt()");
+    QVERIFY2(connecting.contains(QStringLiteral(
+                 "root.client.confirmBootCancel(Window.window, bootCancelWarning.shownSessionId)")),
+             "the boot Cancel confirmation must pass the attempt the warning showed, not a bare "
+             "cancel or the current attempt read back from the facade");
     QVERIFY2(!connecting.contains(QStringLiteral("requestEndChoice")),
              "Connecting's Cancel must not open the End dialog (ADR-0187 AD-1)");
+    QVERIFY2(connecting.contains(QStringLiteral(
+                 "Cancel this Play (5 minutes)")),
+             "the boot destructive action names the five-minute fee");
+    QVERIFY2(connecting.contains(QStringLiteral(
+                 "Cancelling charges 5 wallet minutes, limited to your balance, and Play is "
+                 "locked for 60 seconds")),
+             "the boot prompt states the fee and the lock");
 
     QVERIFY2(!source.contains(QStringLiteral("endSessionConfirm")),
              "the old in-window QML confirm is replaced by the native question, not kept alongside it");
@@ -3414,8 +3698,11 @@ void TstUiScreens::aRecoveredWaitingSeatOffersTheOneEndHold()
              "the screen must know when it shows a seat it only recovered");
     QVERIFY2(connecting.contains(QStringLiteral("objectName: \"releaseHeldWaitButton\"")),
              "the recovered wait needs its one action");
-    QVERIFY2(connecting.contains(QStringLiteral("root.client.releaseHeldWait()")),
-             "the action must be the facade's own release, not Cancel or the End question");
+    QVERIFY2(connecting.contains(QStringLiteral(
+                 "root.client.releaseHeldWait(endHeldWaitPopup.shownSessionId, "
+                 "endHeldWaitPopup.shownStartPath, endHeldWaitPopup.shownMinutes, "
+                 "endHeldWaitPopup.shownNoLimit, endHeldWaitPopup.shownBillingFrom)")),
+             "the action must hand the facade the snapshot the popup showed, not read it back");
     QVERIFY2(connecting.contains(QStringLiteral("objectName: \"endHeldWaitPopup\"")),
              "the release asks first (copy.md § End hold before READY)");
     QVERIFY2(connecting.contains(
@@ -3425,9 +3712,17 @@ void TstUiScreens::aRecoveredWaitingSeatOffersTheOneEndHold()
                  QStringLiteral("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار.")),
              "the queue wait states it in Arabic too");
     QVERIFY2(connecting.contains(QStringLiteral(
-                 "Ending it stops the hold now. You pay only for the whole minutes held since you "
-                 "asked, as far as your balance covers them.")),
-             "a boot hold says what ending it costs");
+                 "Ending it gives up your seat and stops the hold now. Cancelling charges 5 "
+                 "wallet minutes, limited to your balance, and Play is locked for 60 seconds; a "
+                 "second Cancel within 10 minutes locks it for 10 minutes.")),
+             "a boot hold says what ending it costs (08-14 copy)");
+    QVERIFY2(connecting.contains(QStringLiteral(
+                 "إنهاء الحجز يعني التخلي عن مقعدك وإيقافه الآن. سيتم خصم 5 دقائق من رصيدك، "
+                 "في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال "
+                 "10 دقائق يغلقه لمدة 10 دقائق.")),
+             "the boot hold states the fee in Arabic too");
+    QVERIFY2(connecting.contains(QStringLiteral("End hold (5 minutes)")),
+             "the boot hold's destructive action names the five-minute fee");
     QVERIFY2(connecting.contains(QStringLiteral("text: qsTr(\"Keep it\")")),
              "the popup can be left alone, keeping the hold");
 

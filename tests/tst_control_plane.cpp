@@ -34,11 +34,13 @@
 #include <QRegularExpression>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QUuid>
 
 #include "seathub/control_plane_client.h"
 #include "seathub/countries.h"
+#include "seathub/end_outbox.h"
 #include "seathub/region.h"
 #include "seathub/reporting_consent.h"
 #include "seathub/seathub_version.h"
@@ -3898,6 +3900,289 @@ private slots:
         QTRY_COMPARE(called, true);
         QVERIFY(!captured.ok);
         QCOMPARE(captured.statusCode, 0);
+    }
+
+    // --- 08-17 (contract 3.65.0, B7): the disclosed boot Cancel marker -----------------------
+
+    // The strict-Cancel journal carries the boot indicator only when it was explicitly recorded:
+    // an old or unmarked record keeps its exact old shape, a marked one replays its own session id
+    // and a real JSON boolean true, and every other stored value reads back unmarked.
+    void cancelJournalKeepsOnlyAnExplicitBooleanBootMarker()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-1");
+
+        QVERIFY(outbox.putCancel(QStringLiteral("s-old"), account));
+        QFile oldFile(QDir(dir.path()).filePath(QStringLiteral("cancel/acct-1/s-old.json")));
+        QVERIFY(oldFile.open(QIODevice::ReadOnly));
+        const QJsonObject oldObject = QJsonDocument::fromJson(oldFile.readAll()).object();
+        QCOMPARE(oldObject.size(), 2);
+        QCOMPARE(oldObject.value(QStringLiteral("account_id")).toString(), account);
+        QCOMPARE(oldObject.value(QStringLiteral("session_id")).toString(), QStringLiteral("s-old"));
+        QVERIFY(!oldObject.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        QVERIFY(outbox.putCancel(QStringLiteral("s-boot"), account, true));
+        QFile bootFile(QDir(dir.path()).filePath(QStringLiteral("cancel/acct-1/s-boot.json")));
+        QVERIFY(bootFile.open(QIODevice::ReadOnly));
+        const QJsonValue stored =
+            QJsonDocument::fromJson(bootFile.readAll()).object()
+                .value(QStringLiteral("boot_cancel_minimum_disclosed"));
+        QVERIFY(stored.isBool());
+        QCOMPARE(stored.toBool(), true);
+
+        const auto findEntry = [](const QList<EndOutbox::CancelEntry>& entries,
+                                  const QString& sessionId) {
+            for (const EndOutbox::CancelEntry& entry : entries) {
+                if (entry.sessionId == sessionId) {
+                    return entry;
+                }
+            }
+            return EndOutbox::CancelEntry();
+        };
+        QList<EndOutbox::CancelEntry> entries = outbox.cancelEntriesForAccount(account);
+        QCOMPARE(entries.size(), 2);
+        const EndOutbox::CancelEntry boot = findEntry(entries, QStringLiteral("s-boot"));
+        QCOMPARE(boot.sessionId, QStringLiteral("s-boot"));
+        QCOMPARE(boot.bootCancelMinimumDisclosed, true);
+        const EndOutbox::CancelEntry old = findEntry(entries, QStringLiteral("s-old"));
+        QCOMPARE(old.sessionId, QStringLiteral("s-old"));
+        QCOMPARE(old.bootCancelMinimumDisclosed, false);
+
+        // A legacy on-disk record (no marker key) and a record carrying any non-boolean value stay
+        // unmarked: only the JSON literal `true` is consent.
+        const QList<QByteArray> nonBoolean = {
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-legacy\"}"),
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-str\","
+                              "\"boot_cancel_minimum_disclosed\":\"true\"}"),
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-num\","
+                              "\"boot_cancel_minimum_disclosed\":1}"),
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-null\","
+                              "\"boot_cancel_minimum_disclosed\":null}"),
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-false\","
+                              "\"boot_cancel_minimum_disclosed\":false}")
+        };
+        for (const QByteArray& bytes : nonBoolean) {
+            const QString id = QJsonDocument::fromJson(bytes).object()
+                                   .value(QStringLiteral("session_id")).toString();
+            QFile record(QDir(dir.path()).filePath(
+                QStringLiteral("cancel/acct-1/%1.json").arg(id)));
+            QVERIFY(record.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(record.write(bytes), bytes.size());
+            record.close();
+        }
+        entries = outbox.cancelEntriesForAccount(account);
+        for (const QString& id : { QStringLiteral("s-legacy"), QStringLiteral("s-str"),
+                                   QStringLiteral("s-num"), QStringLiteral("s-null"),
+                                   QStringLiteral("s-false") }) {
+            const EndOutbox::CancelEntry entry = findEntry(entries, id);
+            QCOMPARE(entry.sessionId, id);
+            QCOMPARE(entry.bootCancelMinimumDisclosed, false);
+        }
+        QCOMPARE(findEntry(entries, QStringLiteral("s-boot")).bootCancelMinimumDisclosed, true);
+    }
+
+    // The End journal stores the boot release marker only on a true Hold, and only a stored JSON
+    // boolean true beside a true Hold reads back as marked.
+    void endJournalKeepsTheBootMarkerOnlyOnATrueHold()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-1");
+
+        EndReport release;
+        release.customerQuit = true;
+        release.hasHold = true;
+        release.hold = true;
+        release.holdMinutes = -1;
+        release.bootCancelMinimumDisclosed = true;
+        QVERIFY(outbox.put(QStringLiteral("s-release"), account, false, release,
+                           EndDelivery::Legacy));
+        QFile releaseFile(QDir(dir.path()).filePath(QStringLiteral("s-release.json")));
+        QVERIFY(releaseFile.open(QIODevice::ReadOnly));
+        const QJsonObject report = QJsonDocument::fromJson(releaseFile.readAll()).object()
+                                       .value(QStringLiteral("report")).toObject();
+        QCOMPARE(report.value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                 QJsonValue(true));
+
+        EndReport plain;
+        plain.customerQuit = true;
+        plain.hasHold = true;
+        plain.hold = true;
+        plain.holdMinutes = -1;
+        QVERIFY(outbox.put(QStringLiteral("s-plain"), account, false, plain,
+                           EndDelivery::Legacy));
+        QFile plainFile(QDir(dir.path()).filePath(QStringLiteral("s-plain.json")));
+        QVERIFY(plainFile.open(QIODevice::ReadOnly));
+        const QJsonObject plainReport = QJsonDocument::fromJson(plainFile.readAll()).object()
+                                            .value(QStringLiteral("report")).toObject();
+        QVERIFY(!plainReport.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        const QList<EndOutbox::Entry> entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 2);
+        bool sawRelease = false;
+        bool sawPlain = false;
+        for (const EndOutbox::Entry& entry : entries) {
+            if (entry.sessionId == QStringLiteral("s-release")) {
+                sawRelease = true;
+                QVERIFY(entry.report.hasHold);
+                QVERIFY(entry.report.hold);
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, true);
+            } else if (entry.sessionId == QStringLiteral("s-plain")) {
+                sawPlain = true;
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, false);
+            }
+        }
+        QVERIFY(sawRelease);
+        QVERIFY(sawPlain);
+
+        // Non-boolean values and a marker stored without a true Hold never read back marked.
+        QFile spoofed(QDir(dir.path()).filePath(QStringLiteral("s-spoofed.json")));
+        QVERIFY(spoofed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        spoofed.write(QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-spoofed\",\"failed\":false,"
+            "\"report\":{\"customer_quit\":true,\"hold\":true,"
+            "\"boot_cancel_minimum_disclosed\":\"true\"}}"));
+        spoofed.close();
+        QFile noHold(QDir(dir.path()).filePath(QStringLiteral("s-nohold.json")));
+        QVERIFY(noHold.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        noHold.write(QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-nohold\",\"failed\":false,"
+            "\"report\":{\"customer_quit\":true,"
+            "\"boot_cancel_minimum_disclosed\":true}}"));
+        noHold.close();
+        for (const EndOutbox::Entry& entry : outbox.entriesForAccount(account)) {
+            if (entry.sessionId == QStringLiteral("s-spoofed")
+                || entry.sessionId == QStringLiteral("s-nohold")) {
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, false);
+            }
+        }
+    }
+
+    // The boot Cancel marker is emitted only on an explicit request, only beside `hold: true` on
+    // the eligible `/end` or strict `/cancel` body: guarded, failed, active, Stop and unmarked
+    // shapes never carry it.
+    void bootCancelMarkerRidesOnlyTheEligibleEndAndCancelBodies()
+    {
+        EndReport release;
+        release.customerQuit = true;
+        release.hasHold = true;
+        release.hold = true;
+        release.holdMinutes = -1;
+        release.bootCancelMinimumDisclosed = true;
+
+        const QJsonObject endBody = QJsonDocument::fromJson(
+            ControlPlaneClient::buildEndRequest(false, release)).object();
+        QCOMPARE(endBody.size(), 2);
+        QCOMPARE(endBody.value(QStringLiteral("hold")).toBool(), true);
+        QCOMPARE(endBody.value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                 QJsonValue(true));
+
+        const QJsonObject protectedBody = QJsonDocument::fromJson(
+            ControlPlaneClient::buildProtectedEndRequest(false, release)).object();
+        QCOMPARE(protectedBody.size(), 1);
+        QCOMPARE(protectedBody.value(QStringLiteral("hold")).toBool(), true);
+        QVERIFY(!protectedBody.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        EndReport active = release;
+        active.activeTerms = true;
+        const QJsonObject activeBody = QJsonDocument::fromJson(
+            ControlPlaneClient::buildActiveEndRequest(false, active)).object();
+        QCOMPARE(activeBody.value(QStringLiteral("active_end_confirmed")).toBool(), true);
+        QVERIFY(!activeBody.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        EndReport failedRelease = release;
+        failedRelease.customerQuit = false;
+        const QJsonObject failedBody = QJsonDocument::fromJson(
+            ControlPlaneClient::buildEndRequest(true, failedRelease)).object();
+        QCOMPARE(failedBody.value(QStringLiteral("failed")).toBool(), true);
+        QVERIFY(!failedBody.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        EndReport stop;
+        stop.customerQuit = true;
+        stop.hasHold = true;
+        stop.hold = false;
+        stop.bootCancelMinimumDisclosed = true;
+        QCOMPARE(ControlPlaneClient::buildEndRequest(false, stop),
+                 QByteArrayLiteral("{\"hold\":false}"));
+
+        EndReport plainHold;
+        plainHold.customerQuit = true;
+        plainHold.hasHold = true;
+        plainHold.hold = true;
+        QCOMPARE(ControlPlaneClient::buildEndRequest(false, plainHold),
+                 QByteArrayLiteral("{\"hold\":true}"));
+
+        // On the wire: `/end` carries it when asked; `/end-before-stream` and Active never do.
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 200;
+        fake->body = okBody();
+
+        bool done = false;
+        client.endSession(QStringLiteral("s-boot"), false, release,
+                          [&done](const ControlPlaneResult&) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-boot/end"));
+        QCOMPARE(QJsonDocument::fromJson(fake->lastBody).object()
+                     .value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                 QJsonValue(true));
+
+        done = false;
+        client.endBeforeStream(QStringLiteral("s-boot"), false, release,
+                               [&done](const ControlPlaneResult&) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-boot/end-before-stream"));
+        QVERIFY(!QJsonDocument::fromJson(fake->lastBody).object()
+                     .contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        done = false;
+        fake->status = 202;
+        client.endSessionWithDelivery(QStringLiteral("s-boot"), false, active,
+                                      EndDelivery::Active,
+                                      [&done](const ControlPlaneResult&) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-boot/end"));
+        const QJsonObject activeWire = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(activeWire.value(QStringLiteral("active_end_confirmed")).toBool(), true);
+        QVERIFY(!activeWire.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+    }
+
+    // The strict Cancel body stays empty for every existing caller and carries the marker only
+    // when the caller explicitly requests it.
+    void cancelSessionCarriesTheBootMarkerOnlyWhenAsked()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 200;
+        fake->body = okBody();
+
+        bool done = false;
+        client.cancelSession(QStringLiteral("s-queue"),
+                             [&done](ControlPlaneClient::CancelOutcome) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-queue/cancel"));
+        QVERIFY(QJsonDocument::fromJson(fake->lastBody).object().isEmpty());
+
+        done = false;
+        client.cancelSession(QStringLiteral("s-boot"),
+                             [&done](ControlPlaneClient::CancelOutcome) { done = true; },
+                             true);
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-boot/cancel"));
+        QCOMPARE(fake->lastBody,
+                 QByteArrayLiteral("{\"boot_cancel_minimum_disclosed\":true}"));
+
+        done = false;
+        client.cancelSession(QStringLiteral("s-free"),
+                             [&done](ControlPlaneClient::CancelOutcome) { done = true; },
+                             false);
+        QTRY_VERIFY(done);
+        QVERIFY(QJsonDocument::fromJson(fake->lastBody).object().isEmpty());
     }
 };
 

@@ -75,6 +75,12 @@ QJsonObject reportToJson(const EndReport& report)
     if (report.hasHold && report.hold && report.holdMinimumDisclosed) {
         object.insert(QStringLiteral("hold_minimum_disclosed"), true);
     }
+    // 08-17 (contract 3.65.0, B7): the boot Cancel disclosure, stored only on a true Hold that
+    // carried it, so a replay after a restart sends the same release intent. A legacy record has
+    // no key and never gains one.
+    if (report.hasHold && report.hold && report.bootCancelMinimumDisclosed) {
+        object.insert(QStringLiteral("boot_cancel_minimum_disclosed"), true);
+    }
     return object;
 }
 
@@ -111,6 +117,11 @@ EndReport reportFromJson(const QJsonObject& object)
     const QJsonValue disclosed = object.value(QStringLiteral("hold_minimum_disclosed"));
     report.holdMinimumDisclosed =
         report.hold && disclosed.isBool() && disclosed.toBool(false);
+    // 08-17 (contract 3.65.0, B7): the same rule for the boot Cancel disclosure - only a JSON
+    // boolean `true` beside a true Hold reads back as marked.
+    const QJsonValue bootDisclosed = object.value(QStringLiteral("boot_cancel_minimum_disclosed"));
+    report.bootCancelMinimumDisclosed =
+        report.hold && bootDisclosed.isBool() && bootDisclosed.toBool(false);
     return report;
 }
 
@@ -215,7 +226,8 @@ QString EndOutbox::cancelPathFor(const QString& sessionId, const QString& accoun
         .filePath(sanitiseForFile(sessionId) + QStringLiteral(".json"));
 }
 
-bool EndOutbox::putCancel(const QString& sessionId, const QString& accountId)
+bool EndOutbox::putCancel(const QString& sessionId, const QString& accountId,
+                          bool bootCancelMinimumDisclosed)
 {
     if (sessionId.isEmpty() || accountId.isEmpty()) {
         return false;
@@ -229,6 +241,11 @@ bool EndOutbox::putCancel(const QString& sessionId, const QString& accountId)
         QJsonObject object;
         object.insert(QStringLiteral("account_id"), accountId);
         object.insert(QStringLiteral("session_id"), sessionId);
+        // Contract 3.65.0 (08-17, B7): an unmarked Cancel keeps the exact old two-key shape; the
+        // marker is written only on a matched boot confirmation.
+        if (bootCancelMinimumDisclosed) {
+            object.insert(QStringLiteral("boot_cancel_minimum_disclosed"), true);
+        }
 
         QSaveFile file(cancelPathFor(sessionId, accountId));
         if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -292,6 +309,10 @@ QList<EndOutbox::CancelEntry> EndOutbox::cancelEntriesForAccount(const QString& 
         }
         CancelEntry entry;
         entry.sessionId = sessionId;
+        // Contract 3.65.0 (08-17, B7): only the JSON literal `true` is consent; a missing key or
+        // any string, number, null or false keeps the replay unmarked.
+        const QJsonValue boot = object.value(QStringLiteral("boot_cancel_minimum_disclosed"));
+        entry.bootCancelMinimumDisclosed = boot.isBool() && boot.toBool(false);
         entries.append(entry);
     }
     locker.unlock();

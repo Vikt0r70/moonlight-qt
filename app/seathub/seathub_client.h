@@ -228,6 +228,10 @@ class SeatHubClient : public QObject
     /// `error` and `reference`. Empty (`active` false) means no waiting seat is shown.
     Q_PROPERTY(QVariantMap heldWait READ heldWait NOTIFY heldWaitChanged)
 
+    /// 08-17 / B7: the attempt the screen is attached to now, so a boot Cancel warning can snapshot
+    /// the attempt it was opened for. Read-only and empty while no attempt is attached.
+    Q_PROPERTY(QString sessionId READ attachedSessionId NOTIFY sessionIdChanged)
+
     /// The last session's end reason as the sentence `docs/spec/copy.md` §Session end reasons
     /// gives it, or empty. Styled text: the minute count in it is wrapped in the mono family,
     /// because every number with a unit is mono (copy.md §5). The bare enum never reaches QML.
@@ -499,6 +503,12 @@ public:
     /// After the engine handoff the route is unchanged: this is the ordinary End question.
     Q_INVOKABLE void cancelConnecting(QWindow* owner = nullptr);
 
+    /// 08-17 / B7: the boot Cancel warning's own confirmation. Sends the same strict `/cancel` as
+    /// `cancelConnecting()` with `boot_cancel_minimum_disclosed: true` only while the attempt the
+    /// warning showed (`shownSessionId`) is still the attached attempt and the start path is still
+    /// `boot`; a stale confirmation returns with no state change, no journal record and no request.
+    Q_INVOKABLE void confirmBootCancel(QWindow* owner, const QString& shownSessionId);
+
     /// True when the last strict Cancel could not be confirmed; the server may still own the
     /// session, so the strict record stays for the next launch. Cleared by the next confirmed
     /// attempt or a new Play.
@@ -534,8 +544,13 @@ public:
     /// own explicit `End hold` before READY. One owned-session End carrying `hold: true` for the
     /// exact recovered session, never a strict Cancel, never a duration and never the H11
     /// disclosure (this ending is the release of a held seat, not a stream's Hold answer). One
-    /// request at a time; an unconfirmed answer never looks successful.
-    Q_INVOKABLE void releaseHeldWait();
+    /// request at a time; an unconfirmed answer never looks successful. 08-17 / B7: the confirmation
+    /// hands back the snapshot the popup showed (`shownSessionId`, `shownStartPath`, `shownMinutes`,
+    /// `shownNoLimit`, `shownBillingFrom`); a snapshot that no longer matches the waiting seat sends
+    /// nothing. A matched boot wait carries `boot_cancel_minimum_disclosed: true`, a queue wait none.
+    Q_INVOKABLE void releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
+                                     int shownMinutes, bool shownNoLimit,
+                                     const QString& shownBillingFrom);
 
     /// V-WAKE (ADR-0083 decision 3): the platform network came back. A wake-up hint only - never a
     /// connectivity gate. Public so a test can drive it without a platform backend.
@@ -737,6 +752,8 @@ signals:
     void liveRetrySecondsChanged();
     // 3.59.0/ADR-0203 AD-8: the route the Play took and the seat the customer kept.
     void startPathChanged();
+    // 08-17 / B7: the attached attempt changed.
+    void sessionIdChanged();
     void seatHoldChanged();
     void heldWaitChanged();
     void inProfileChanged();
@@ -966,6 +983,9 @@ private:
     /// ADR-0187 AD-1: replay the strict-Cancel journal. Called from the same places as the End
     /// drain; only a confirmation or a 409 removes the record, never a hold release and never `/end`.
     void drainCancelOutbox();
+    /// 08-17 / B7: the one strict-Cancel journal-and-send path shared by `cancelConnecting()` and
+    /// `confirmBootCancel()`; only the validated boot confirmation passes the marker as true.
+    void sendStrictCancel(QWindow* owner, const QString& sessionId, bool bootCancelMinimumDisclosed);
     /// ADR-0187: apply one account frame's hold (from SSE or the fallback GET) and emit only on a
     /// change. Empty `holdId` clears the hold, which is how an ended or expired hold leaves Home.
     void applyReturnHold(const ReturnHoldInfo& hold);

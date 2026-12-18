@@ -120,6 +120,10 @@ public:
     /// Cancel asks nothing, so there is nothing to remember beyond "this session was cancelled".
     struct CancelEntry {
         QString sessionId;
+        /// Contract 3.65.0 (08-17, B7): true only when the record was written from a matched boot
+        /// Cancel confirmation and stored the JSON literal `true`. A legacy record, a queue Cancel
+        /// and any non-boolean stored value read back false, so a replay can never invent consent.
+        bool bootCancelMinimumDisclosed = false;
     };
 
     /// Write (or overwrite) the strict-Cancel record for `sessionId` under
@@ -127,7 +131,8 @@ public:
     /// mistaking a Cancel for an End: 0.1.43's drain scans the root for `*.json` and never
     /// recurses. Same `QSaveFile` write as `put()`. Returns false only when the file could not be
     /// written; the caller still sends, and reports the unconfirmed cancel it now cannot prove.
-    bool putCancel(const QString& sessionId, const QString& accountId);
+    bool putCancel(const QString& sessionId, const QString& accountId,
+                   bool bootCancelMinimumDisclosed = false);
 
     /// Remove the strict-Cancel record for `sessionId` under `accountId`.
     void removeCancel(const QString& sessionId, const QString& accountId);

@@ -901,6 +901,12 @@ QByteArray ControlPlaneClient::buildEndRequest(bool failed, const EndReport& rep
         if (report.hold && report.holdMinimumDisclosed) {
             object.insert(QStringLiteral("hold_minimum_disclosed"), true);
         }
+        // 08-17 (contract 3.65.0, B7): the boot Cancel disclosure rides only a true Hold whose
+        // release was confirmed against the boot warning shown for this attempt. A Stop, a queue
+        // release, a generic Hold and an older record omit it.
+        if (report.hold && report.bootCancelMinimumDisclosed) {
+            object.insert(QStringLiteral("boot_cancel_minimum_disclosed"), true);
+        }
         return QJsonDocument(object).toJson(QJsonDocument::Compact);
     }
     QJsonObject object;
@@ -949,6 +955,7 @@ QByteArray ControlPlaneClient::buildProtectedEndRequest(bool failed, const EndRe
     // carries it. An empty body (a free Stop) stays empty.
     EndReport protectedReport = report;
     protectedReport.holdMinimumDisclosed = false;
+    protectedReport.bootCancelMinimumDisclosed = false;
     protectedReport.activeTerms = false;
     return buildEndRequest(failed, protectedReport);
 }
@@ -961,7 +968,11 @@ QByteArray ControlPlaneClient::buildActiveEndRequest(bool failed, const EndRepor
     if (failed && !report.customerQuit) {
         return buildEndRequest(failed, report);
     }
-    const QByteArray base = buildEndRequest(failed, report);
+    // Contract 3.65.0: the boot Cancel marker belongs to the pre-ACTIVE strict routes only, so an
+    // Active answer never carries it either.
+    EndReport freshReport = report;
+    freshReport.bootCancelMinimumDisclosed = false;
+    const QByteArray base = buildEndRequest(failed, freshReport);
     QJsonObject object = base.isEmpty() ? QJsonObject() : QJsonDocument::fromJson(base).object();
     object.insert(QStringLiteral("active_end_confirmed"), true);
     return QJsonDocument(object).toJson(QJsonDocument::Compact);
@@ -1806,14 +1817,23 @@ void ControlPlaneClient::endSessionWithDelivery(const QString& sessionId, bool f
     endSession(sessionId, failed, report, callback);
 }
 
-void ControlPlaneClient::cancelSession(const QString& sessionId, CancelCallback callback)
+void ControlPlaneClient::cancelSession(const QString& sessionId, CancelCallback callback,
+                                       bool bootCancelMinimumDisclosed)
 {
     // ADR-0187 AD-1: a 404 here is not proof the session is over - the old server may not know the
     // route at all - so only the authoritative read may confirm it, and it must show a terminal
     // CANCELLED, or a COMPLETED the customer ended. Anything else keeps the strict record.
     const QString path = QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
                          + QStringLiteral("/cancel");
-    send(QStringLiteral("POST"), path, QByteArray(), true,
+    // Contract 3.65.0 (08-17, B7): every ordinary Cancel posts the same empty body as before; only
+    // an explicitly recorded boot disclosure posts the one-marker object.
+    QByteArray body;
+    if (bootCancelMinimumDisclosed) {
+        QJsonObject marker;
+        marker.insert(QStringLiteral("boot_cancel_minimum_disclosed"), true);
+        body = QJsonDocument(marker).toJson(QJsonDocument::Compact);
+    }
+    send(QStringLiteral("POST"), path, body, true,
          [this, sessionId, callback](const ControlPlaneResult& result) {
              if (!callback) {
                  return;
