@@ -1168,7 +1168,9 @@ private slots:
     // text control must be at least as tall as its own font needs at its own width, so no approved
     // line is clipped. 08-09 (H11, ADR-0203 AM-2/AM-5): both contexts are real - the active-stream
     // deck is the one the customer sees over a run that really started, the pre-stream deck is the
-    // free line - and only the two cost lines differ between them.
+    // free line - and only the two cost lines differ between them. 08-23 (B7, ADR-0203 AM-14): the
+    // active-stream line says only `Cancel my session` carries the five-minute minimum and that
+    // `Hold my seat` bills held time only (docs/spec/copy.md:849-874).
     void everyApprovedStringIsShownInFull()
     {
         struct Context
@@ -1181,15 +1183,16 @@ private slots:
         const Context contexts[] = {
             { true,
               "active stream",
-              QStringLiteral("Either choice costs at least 5 wallet minutes for this stream, "
-                             "limited to your available balance. A longer stream costs only what "
-                             "you used. Hold my seat also costs 1 wallet minute per full minute "
-                             "held, up to your selected time or until your balance runs out."),
+              QStringLiteral("Cancel my session costs at least 5 wallet minutes for this rental, "
+                             "limited to your available balance; a longer rental costs only what "
+                             "you used. Hold my seat costs 1 wallet minute per full minute held, "
+                             "with no five-minute minimum, up to your selected time or until your "
+                             "balance runs out."),
               QString::fromUtf8(
-                  "يُخصم من رصيدك 5 دقائق على الأقل عن هذه الجلسة في أي من الخيارين، في حدود رصيدك "
-                  "المتاح. الجلسة الأطول تُحسب حسب ما استخدمته فقط. ويُخصم عند اختيار «احتفظ بمقعدي» "
-                  "دقيقة واحدة من رصيدك مقابل كل دقيقة كاملة تحتفظ فيها بالجهاز، إلى حد المدة التي "
-                  "تختارها أو حتى ينفد رصيدك.") },
+                  "يُخصم عند اختيار «إلغاء جلستي» 5 دقائق من رصيدك على الأقل عن هذا الإيجار، في حدود رصيدك "
+                  "المتاح؛ والإيجار الأطول يُحسب حسب ما استخدمته فقط. ويُخصم عند اختيار «احتفظ بمقعدي» "
+                  "دقيقة واحدة من رصيدك مقابل كل دقيقة كاملة تحتفظ فيها بالجهاز، دون حد أدنى من خمس دقائق، "
+                  "إلى حد المدة التي تختارها أو حتى ينفد رصيدك.") },
             { false,
               "pre-stream",
               QStringLiteral("Minutes already billed for a hold you asked for stay billed."),

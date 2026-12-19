@@ -1392,9 +1392,10 @@ EndReport SeatHubClient::newEndReport() const
         // did not come from the real dialog (a test double, an engine answer with no length), and
         // then the body carries only `hold`.
         report.holdMinutes = m_endChoiceHold ? m_endChoiceHoldMinutes : -1;
-        // 08-09 (H11, ADR-0203 AM-3): `true` only for the Hold that confirmed the active-stream cost
-        // line in that same dialog. A generic Hold, an older answer and a dismissal never carry it.
-        report.holdMinimumDisclosed = m_endChoiceHold && m_endChoiceHoldDisclosed;
+        // 08-23 (B7, ADR-0203 AM-14): a fresh answer never mints the retired
+        // `hold_minimum_disclosed` marker. A fresh active Hold describes and confirms its terms
+        // with `active_end_confirmed` alone; an older saved record that carries the marker replays
+        // it from the outbox, never from here, so `report.holdMinimumDisclosed` stays false.
         report.activeTerms = m_endChoiceActiveTerms;
     }
     return report;
@@ -1412,7 +1413,9 @@ void SeatHubClient::adoptEndChoice(const EndChoiceAnswer& answer)
     // H13: the answer arrives with its own length and drawn terms, captured where the question was
     // answered. Nothing here re-reads mutable dialog state, so a later relabel cannot rewrite it.
     m_endChoiceHoldMinutes = answer.hold ? answer.holdMinutes : -1;
-    m_endChoiceHoldDisclosed = answer.hold && answer.activeTerms;
+    // 08-23 (B7, ADR-0203 AM-14): a fresh answer no longer claims the retired
+    // `hold_minimum_disclosed` marker; only the persisted delivery mode (`active_end_confirmed`)
+    // is kept for the active route.
     m_endChoiceActiveTerms = answer.activeTerms;
 }
 

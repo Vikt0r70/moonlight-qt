@@ -6511,8 +6511,10 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
         QTRY_VERIFY_WITH_TIMEOUT(m_fake->bodiesFor(endPath).size() >= 2, 30000);
         for (const QByteArray& body : m_fake->bodiesFor(endPath)) {
+            // 08-23 (B7): a fresh active Hold confirms with `active_end_confirmed` alone; the
+            // retired `hold_minimum_disclosed` marker is never minted for a fresh answer.
             QCOMPARE(body, QByteArrayLiteral(
-                "{\"active_end_confirmed\":true,\"hold\":true,\"hold_minimum_disclosed\":true}"));
+                "{\"active_end_confirmed\":true,\"hold\":true}"));
         }
 
         m_fake->answerEnd(200);
@@ -9438,6 +9440,66 @@ private slots:
         }
     }
 
+    // 08-23 (B7, ADR-0203 AM-14): a saved 0.1.50 End record that carries the retired
+    // `hold_minimum_disclosed` marker is replayed unchanged on the active route, marker included,
+    // and its bytes on disk never change while the server holds the reply. A fresh answer no longer
+    // mints that marker; only the stored record keeps it.
+    void aSavedDisclosedHoldRecordReplaysByteForByte()
+    {
+        const QString account = accountAId();
+        const QString session = QStringLiteral("s-saved-0150");
+        const QString outboxDir = QDir(m_dir->path()).filePath(QStringLiteral("end-outbox"));
+        QVERIFY(QDir().mkpath(outboxDir));
+
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject report;
+        report.insert(QStringLiteral("customer_quit"), true);
+        report.insert(QStringLiteral("hold"), true);
+        report.insert(QStringLiteral("hold_minutes"), 20);
+        report.insert(QStringLiteral("hold_minimum_disclosed"), true);
+        QJsonObject object;
+        object.insert(QStringLiteral("account_id"), account);
+        object.insert(QStringLiteral("session_id"), session);
+        object.insert(QStringLiteral("failed"), false);
+        object.insert(QStringLiteral("report"), report);
+        object.insert(QStringLiteral("delivery"), QStringLiteral("active"));
+        object.insert(QStringLiteral("active_end_confirmed"), true);
+        const QString recordPath =
+            QDir(outboxDir).filePath(session + QStringLiteral(".protected"));
+        {
+            QFile file(recordPath);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+        }
+        const auto readBytes = [recordPath]() {
+            QFile file(recordPath);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        const QByteArray savedBytes = readBytes();
+        QVERIFY(!savedBytes.isEmpty());
+
+        m_fake->setEndProbe([]() { return true; });
+        m_fake->holdEndOccurrence(1);
+        const QString endPath = QStringLiteral("/api/sessions/%1/end").arg(session);
+        const int endBefore = m_fake->countOfPathEndingWith(endPath);
+        QMetaObject::invokeMethod(&client, "onNetworkBack");
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(endPath), endBefore + 1, 10000);
+
+        QCOMPARE(QByteArray(m_fake->bodyFor(endPath)),
+                 QByteArrayLiteral("{\"active_end_confirmed\":true,\"hold\":true,"
+                                   "\"hold_minimum_disclosed\":true,\"hold_minutes\":20}"));
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        QCOMPARE(readBytes(), savedBytes);
+
+        m_fake->releaseHeldEnd();
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 10000);
+    }
+
     // 04-26 T2 / ADR-0187 AD-1: Connecting's Cancel is a strict cancel, not the End question. It
     // posts `/cancel` once, never `/end`, never opens the dialog, and returns Home.
     void cancelConnectingBeforeTheEngineCancelsOnceAndReturnsHome()
@@ -9619,9 +9681,11 @@ private slots:
         endStreaming(client, engine);
     }
 
-    // The one Hold that confirms the active-stream line sends the disclosure beside the length the
-    // same dialog read.
-    void aDisclosedHoldSendsTheFlag()
+    // 08-23 (B7, ADR-0203 AM-14): a fresh active Hold given on the active-stream End deck describes
+    // its terms and confirms with `active_end_confirmed` alone. The dialog's retired disclosure
+    // fact stays true, but the facade never turns it into `hold_minimum_disclosed` on a fresh
+    // answer; that marker belongs only to an older saved record replayed unchanged.
+    void aFreshActiveHoldSendsOnlyTheActiveConfirmation()
     {
         const QString endPath = QStringLiteral("/api/sessions/s-live/end");
         SeatHubClient client;
@@ -9640,12 +9704,15 @@ private slots:
         emit engine->endChoiceAnswered(EndChoiceAnswer{true, 20, true});
 
         QTRY_VERIFY_WITH_TIMEOUT(!m_fake->bodiesFor(endPath).isEmpty(), 30000);
-        const QJsonObject sent =
-            QJsonDocument::fromJson(m_fake->bodiesFor(endPath).first()).object();
+        const QByteArray body = m_fake->bodiesFor(endPath).first();
+        const QJsonObject sent = QJsonDocument::fromJson(body).object();
         QCOMPARE(sent.value(QStringLiteral("hold")), QJsonValue(true));
         QCOMPARE(sent.value(QStringLiteral("hold_minutes")).toInt(), 20);
-        QCOMPARE(sent.value(QStringLiteral("hold_minimum_disclosed")), QJsonValue(true));
         QCOMPARE(sent.value(QStringLiteral("active_end_confirmed")), QJsonValue(true));
+        QVERIFY2(!sent.contains(QStringLiteral("hold_minimum_disclosed")),
+                 "a fresh active Hold must not send the retired hold_minimum_disclosed marker");
+        QCOMPARE(QByteArray(body), QByteArrayLiteral(
+            "{\"active_end_confirmed\":true,\"hold\":true,\"hold_minutes\":20}"));
         emit engine->sessionFinished(0);
         emit engine->readyForDeletion();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);

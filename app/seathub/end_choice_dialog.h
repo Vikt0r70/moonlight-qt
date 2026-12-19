@@ -123,8 +123,10 @@ public:
 
     /// 08-09 (H11): true only when the answer that just arrived was a Hold given on the question
     /// that drew the active-stream cost line. Read beside `chosenHoldMinutes()`, inside the same
-    /// result callback: it is the fact the facade turns into `hold_minimum_disclosed`, so a generic
-    /// answer, a dismissal or an involuntary end can never claim the customer was told the cost.
+    /// result callback: a generic answer, a dismissal or an involuntary end can never claim the
+    /// customer was given the active-stream terms. 08-23 (B7, AM-14): this no longer becomes a
+    /// `hold_minimum_disclosed` wire marker for a fresh answer; a fresh active Hold confirms with
+    /// `active_end_confirmed` alone.
     static bool chosenHoldDisclosed();
 
     /// H13: the deck the last answer was taken on, for any answer (Hold or Stop). Used only to build
@@ -1268,19 +1270,21 @@ inline EndChoiceLabels EndChoiceLabels::approved(bool activeStream)
     labels.headingAr = L"إنهاء الجلسة؟";
     labels.bodyEn = L"Unused minutes stay in your account.";
     labels.bodyAr = L"الدقائق غير المستخدمة تبقى في حسابك.";
-    // 08-09 (H11, ADR-0203 AM-2/AM-5, `docs/spec/copy.md`): exactly one of the two frozen cost
-    // lines. A run that is really streaming is told the five-minute stream minimum and the separate
-    // per-minute hold charge; a question asked before the stream starts says the ending is free and
-    // that only a hold already asked for stays billed.
+    // 08-09 (H11, ADR-0203 AM-2/AM-5, `docs/spec/copy.md`; 08-23 B7, AM-14): exactly one of the two
+    // frozen cost lines. A run that is really streaming is told that only "Cancel my session" carries
+    // the five-minute minimum and that "Hold my seat" bills held time only; a question asked before
+    // the stream starts says the ending is free and that only a hold already asked for stays billed.
     if (activeStream) {
-        labels.costEn = L"Either choice costs at least 5 wallet minutes for this stream, "
-                        L"limited to your available balance. A longer stream costs only what you "
-                        L"used. Hold my seat also costs 1 wallet minute per full minute held, up to "
-                        L"your selected time or until your balance runs out.";
-        labels.costAr = L"يُخصم من رصيدك 5 دقائق على الأقل عن هذه الجلسة في أي من الخيارين، في حدود "
-                        L"رصيدك المتاح. الجلسة الأطول تُحسب حسب ما استخدمته فقط. ويُخصم عند اختيار "
-                        L"«احتفظ بمقعدي» دقيقة واحدة من رصيدك مقابل كل دقيقة كاملة تحتفظ فيها بالجهاز، "
-                        L"إلى حد المدة التي تختارها أو حتى ينفد رصيدك.";
+        labels.costEn = L"Cancel my session costs at least 5 wallet minutes for this rental, "
+                        L"limited to your available balance; a longer rental costs only what you "
+                        L"used. Hold my seat costs 1 wallet minute per full minute held, with no "
+                        L"five-minute minimum, up to your selected time or until your balance runs "
+                        L"out.";
+        labels.costAr = L"يُخصم عند اختيار «إلغاء جلستي» 5 دقائق من رصيدك على الأقل عن هذا الإيجار، "
+                        L"في حدود رصيدك المتاح؛ والإيجار الأطول يُحسب حسب ما استخدمته فقط. ويُخصم عند "
+                        L"اختيار «احتفظ بمقعدي» دقيقة واحدة من رصيدك مقابل كل دقيقة كاملة تحتفظ فيها "
+                        L"بالجهاز، دون حد أدنى من خمس دقائق، إلى حد المدة التي تختارها أو حتى ينفد "
+                        L"رصيدك.";
     } else {
         labels.costEn = L"Minutes already billed for a hold you asked for stay billed.";
         labels.costAr = L"الدقائق التي خُصمت بالفعل مقابل حجز طلبته تبقى محسوبة.";
