@@ -29,6 +29,18 @@ Item {
     /// The SeatHubClient facade. The only object this screen may talk to (D-35).
     property var client: null
 
+    // WR-01 (screens.md § 24, *Paid-prompt action labels*): the paid prompts' actions draw two label
+    // lines, so they replace SeatHubButton's one-line label and keep its colour rule exactly.
+    function paidActionColor(button) {
+        if (!button.enabled) {
+            return Tokens.foregroundMutedDefault;
+        }
+        if (button.isDestructive) {
+            return Tokens.destructiveForegroundDefault;
+        }
+        return button.isGhost ? Tokens.foregroundMutedDefault : Tokens.primaryForegroundDefault;
+    }
+
     readonly property bool failed: root.client && root.client.connectFailed === true
     readonly property string stalledStep: root.client && root.client.stalledStepText
                                           ? String(root.client.stalledStepText) : ""
@@ -611,10 +623,43 @@ Item {
             }
 
             SeatHubButton {
+                id: bootCancelConfirmButton
                 objectName: "bootCancelConfirmButton"
                 width: parent.width
                 variant: "destructive"
                 text: qsTr("Cancel this Play (5 minutes)")
+                readonly property string arabicText: qsTr("إلغاء التشغيل (5 دقائق)")
+                implicitHeight: Math.max(Metrics.touchTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "bootCancelConfirmButtonEnglish"
+                        width: parent.width
+                        text: bootCancelConfirmButton.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(bootCancelConfirmButton)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontBody
+                    }
+                    Text {
+                        objectName: "bootCancelConfirmButtonArabic"
+                        width: parent.width
+                        text: bootCancelConfirmButton.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(bootCancelConfirmButton)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontBody
+                    }
+                }
 
                 onClicked: {
                     bootCancelWarning.close();
@@ -623,10 +668,43 @@ Item {
             }
 
             SeatHubButton {
+                id: bootCancelKeepButton
                 objectName: "bootCancelKeepButton"
                 width: parent.width
                 variant: "ghost"
                 text: qsTr("Keep waiting")
+                readonly property string arabicText: qsTr("مواصلة الانتظار")
+                implicitHeight: Math.max(Metrics.pointerTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "bootCancelKeepButtonEnglish"
+                        width: parent.width
+                        text: bootCancelKeepButton.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(bootCancelKeepButton)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                    Text {
+                        objectName: "bootCancelKeepButtonArabic"
+                        width: parent.width
+                        text: bootCancelKeepButton.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(bootCancelKeepButton)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                }
 
                 onClicked: bootCancelWarning.close()
             }
@@ -706,12 +784,47 @@ Item {
             }
 
             SeatHubButton {
+                id: endHeldWaitConfirmButton
                 objectName: "endHeldWaitConfirmButton"
                 width: parent.width
                 variant: "destructive"
                 text: endHeldWaitPopup.shownStartPath === "queue"
                       ? qsTr("End hold")
                       : qsTr("End hold (5 minutes)")
+                readonly property string arabicText: endHeldWaitPopup.shownStartPath === "queue"
+                                                     ? qsTr("إنهاء الحجز")
+                                                     : qsTr("إنهاء الحجز (5 دقائق)")
+                implicitHeight: Math.max(Metrics.touchTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "endHeldWaitConfirmButtonEnglish"
+                        width: parent.width
+                        text: endHeldWaitConfirmButton.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(endHeldWaitConfirmButton)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontBody
+                    }
+                    Text {
+                        objectName: "endHeldWaitConfirmButtonArabic"
+                        width: parent.width
+                        text: endHeldWaitConfirmButton.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(endHeldWaitConfirmButton)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontBody
+                    }
+                }
 
                 onClicked: {
                     endHeldWaitPopup.close();
@@ -720,10 +833,43 @@ Item {
             }
 
             SeatHubButton {
+                id: endHeldWaitKeepButton
                 objectName: "endHeldWaitKeepButton"
                 width: parent.width
                 variant: "ghost"
                 text: qsTr("Keep it")
+                readonly property string arabicText: qsTr("الإبقاء عليه")
+                implicitHeight: Math.max(Metrics.pointerTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "endHeldWaitKeepButtonEnglish"
+                        width: parent.width
+                        text: endHeldWaitKeepButton.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(endHeldWaitKeepButton)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                    Text {
+                        objectName: "endHeldWaitKeepButtonArabic"
+                        width: parent.width
+                        text: endHeldWaitKeepButton.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(endHeldWaitKeepButton)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                }
 
                 onClicked: endHeldWaitPopup.close()
             }
@@ -817,10 +963,43 @@ Item {
             }
 
             SeatHubButton {
+                id: seatHold10Button
                 objectName: "seatHold10Button"
                 width: parent.width
                 variant: "ghost"
                 text: qsTr("10 minutes")
+                readonly property string arabicText: qsTr("10 دقائق")
+                implicitHeight: Math.max(Metrics.pointerTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "seatHold10ButtonEnglish"
+                        width: parent.width
+                        text: seatHold10Button.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHold10Button)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                    Text {
+                        objectName: "seatHold10ButtonArabic"
+                        width: parent.width
+                        text: seatHold10Button.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHold10Button)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                }
 
                 onClicked: {
                     seatHoldPopup.close();
@@ -829,10 +1008,43 @@ Item {
             }
 
             SeatHubButton {
+                id: seatHold30Button
                 objectName: "seatHold30Button"
                 width: parent.width
                 variant: "ghost"
                 text: qsTr("30 minutes")
+                readonly property string arabicText: qsTr("30 دقيقة")
+                implicitHeight: Math.max(Metrics.pointerTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "seatHold30ButtonEnglish"
+                        width: parent.width
+                        text: seatHold30Button.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHold30Button)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                    Text {
+                        objectName: "seatHold30ButtonArabic"
+                        width: parent.width
+                        text: seatHold30Button.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHold30Button)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                }
 
                 onClicked: {
                     seatHoldPopup.close();
@@ -841,10 +1053,43 @@ Item {
             }
 
             SeatHubButton {
+                id: seatHold60Button
                 objectName: "seatHold60Button"
                 width: parent.width
                 variant: "ghost"
                 text: qsTr("1 hour")
+                readonly property string arabicText: qsTr("ساعة واحدة")
+                implicitHeight: Math.max(Metrics.pointerTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "seatHold60ButtonEnglish"
+                        width: parent.width
+                        text: seatHold60Button.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHold60Button)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                    Text {
+                        objectName: "seatHold60ButtonArabic"
+                        width: parent.width
+                        text: seatHold60Button.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHold60Button)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                }
 
                 onClicked: {
                     seatHoldPopup.close();
@@ -853,10 +1098,43 @@ Item {
             }
 
             SeatHubButton {
+                id: seatHoldNoLimitButton
                 objectName: "seatHoldNoLimitButton"
                 width: parent.width
                 variant: "ghost"
                 text: qsTr("No limit")
+                readonly property string arabicText: qsTr("بلا حد")
+                implicitHeight: Math.max(Metrics.pointerTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "seatHoldNoLimitButtonEnglish"
+                        width: parent.width
+                        text: seatHoldNoLimitButton.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHoldNoLimitButton)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                    Text {
+                        objectName: "seatHoldNoLimitButtonArabic"
+                        width: parent.width
+                        text: seatHoldNoLimitButton.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHoldNoLimitButton)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                }
 
                 onClicked: {
                     seatHoldPopup.close();
@@ -865,10 +1143,43 @@ Item {
             }
 
             SeatHubButton {
+                id: seatHoldKeepButton
                 objectName: "seatHoldKeepButton"
                 width: parent.width
                 variant: "ghost"
                 text: qsTr("Keep waiting")
+                readonly property string arabicText: qsTr("مواصلة الانتظار")
+                implicitHeight: Math.max(Metrics.pointerTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                // With the 4px step as padding the two lines fit the existing 40/44px target, so no
+                // popup grows (tst_ui_screens pins the button heights).
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: text + "\n" + arabicText
+                contentItem: Column {
+                    Text {
+                        objectName: "seatHoldKeepButtonEnglish"
+                        width: parent.width
+                        text: seatHoldKeepButton.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHoldKeepButton)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                    Text {
+                        objectName: "seatHoldKeepButtonArabic"
+                        width: parent.width
+                        text: seatHoldKeepButton.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(seatHoldKeepButton)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontCaption
+                    }
+                }
 
                 onClicked: seatHoldPopup.close()
             }

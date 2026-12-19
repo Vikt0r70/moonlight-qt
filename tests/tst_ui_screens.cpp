@@ -2286,6 +2286,58 @@ QObject* openConnecting(QQmlEngine& engine, QQuickWindow& window, FakeShellClien
     return screen;
 }
 
+QString accessibleName(QObject* item);
+
+/// WR-01 (screens.md § 24, *Paid-prompt action labels*): a paid-prompt action shows its copy.md
+/// English label with the copy.md Arabic label as a second line beneath it, the Arabic in the
+/// Arabic face, and its accessible name carries both. Empty when it does; otherwise what is wrong.
+QString bilingualActionProblem(QObject* button, const QString& english, const QString& arabic,
+                               const QString& arabicFamily)
+{
+    if (!button) {
+        return QStringLiteral("no such action");
+    }
+    const QString name = button->objectName();
+    if (button->property("text").toString() != english) {
+        return name + QStringLiteral(": English label is '") + button->property("text").toString()
+               + QStringLiteral("'");
+    }
+    QObject* line = itemNamed(button, name + QStringLiteral("Arabic"));
+    if (!line) {
+        return name + QStringLiteral(": no Arabic label line");
+    }
+    if (line->property("text").toString() != arabic) {
+        return name + QStringLiteral(": Arabic label is '") + line->property("text").toString()
+               + QStringLiteral("'");
+    }
+    if (!line->property("visible").toBool()) {
+        return name + QStringLiteral(": the Arabic label is not shown");
+    }
+    const QString family = qvariant_cast<QFont>(line->property("font")).family();
+    if (family != arabicFamily) {
+        return name + QStringLiteral(": Arabic label face is '") + family + QStringLiteral("'");
+    }
+    QObject* englishLine = itemNamed(button, name + QStringLiteral("English"));
+    auto* englishItem = qobject_cast<QQuickItem*>(englishLine);
+    auto* arabicItem = qobject_cast<QQuickItem*>(line);
+    if (!englishItem || !arabicItem) {
+        return name + QStringLiteral(": no English label line");
+    }
+    if (englishItem->property("text").toString() != english) {
+        return name + QStringLiteral(": the English line reads '")
+               + englishItem->property("text").toString() + QStringLiteral("'");
+    }
+    if (englishItem->mapToScene(QPointF(0, 0)).y() >= arabicItem->mapToScene(QPointF(0, 0)).y()) {
+        return name + QStringLiteral(": English must sit above Arabic");
+    }
+    const QString expectedName = english + QLatin1Char('\n') + arabic;
+    if (accessibleName(button) != expectedName) {
+        return name + QStringLiteral(": accessible name is '") + accessibleName(button)
+               + QStringLiteral("'");
+    }
+    return QString();
+}
+
 }  // namespace
 
 void TstUiScreens::connectingShowsExactlyTheControlsItsStartPathAllows()
@@ -2379,15 +2431,22 @@ void TstUiScreens::connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed()
              QString::fromUtf8("ستفقد مقعدك. سيتم خصم 5 دقائق من رصيدك، في حدود رصيدك المتاح، "
                                "وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق "
                                "يغلقه لمدة 10 دقائق."));
+    // WR-01: both actions carry the deck's English label with its Arabic label beneath it.
+    const QString arabicFamily =
+        qvariant_cast<QFont>(warningLineArabic->property("font")).family();
     QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
     QVERIFY(confirm);
-    QCOMPARE(confirm->property("text").toString(),
-             QStringLiteral("Cancel this Play (5 minutes)"));
+    const QString confirmProblem = bilingualActionProblem(
+        confirm, QStringLiteral("Cancel this Play (5 minutes)"),
+        QString::fromUtf8("إلغاء التشغيل (5 دقائق)"), arabicFamily);
+    QVERIFY2(confirmProblem.isEmpty(), qPrintable(confirmProblem));
 
     // Keep waiting dismisses it and sends nothing.
     QObject* keep = buttonNamed(warningContent, QStringLiteral("bootCancelKeepButton"));
     QVERIFY(keep);
-    QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep waiting"));
+    const QString keepProblem = bilingualActionProblem(
+        keep, QStringLiteral("Keep waiting"), QString::fromUtf8("مواصلة الانتظار"), arabicFamily);
+    QVERIFY2(keepProblem.isEmpty(), qPrintable(keepProblem));
     QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
     QTRY_COMPARE(warning->property("visible").toBool(), false);
     QCOMPARE(client.cancelCalls(), 0);
@@ -2508,30 +2567,46 @@ void TstUiScreens::connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePres
                                "يبدأ الخصم من رصيدك عندما يصبح جهازك جاهزًا، إلى حدّ تلك المدة أو "
                                "حتى ينفد رصيدك."));
 
+    // WR-01: each length and the dismissal carry the deck's English label with its Arabic beneath.
     struct Length
     {
         const char* button;
         const char* label;
+        const char* arabic;
         int minutes;
     };
     const Length lengths[] = {
-        { "seatHold10Button", "10 minutes", 10 },
-        { "seatHold30Button", "30 minutes", 30 },
-        { "seatHold60Button", "1 hour", 60 },
-        { "seatHoldNoLimitButton", "No limit", 0 },
+        { "seatHold10Button", "10 minutes", "10 دقائق", 10 },
+        { "seatHold30Button", "30 minutes", "30 دقيقة", 30 },
+        { "seatHold60Button", "1 hour", "ساعة واحدة", 60 },
+        { "seatHoldNoLimitButton", "No limit", "بلا حد", 0 },
     };
     QVERIFY(holdLines);
+    const QString arabicFamily =
+        qvariant_cast<QFont>(noteArabic->property("font")).family();
     for (const Length& one : lengths) {
         QObject* button = buttonNamed(holdLines, QString::fromLatin1(one.button));
         QVERIFY2(button, one.button);
         QTRY_COMPARE(button->property("visible").toBool(), true);
-        QCOMPARE(button->property("text").toString(), QString::fromLatin1(one.label));
+        const QString problem = bilingualActionProblem(button, QString::fromLatin1(one.label),
+                                                       QString::fromUtf8(one.arabic), arabicFamily);
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
     }
 
     // Keep waiting dismisses the popup and asks for no hold.
     QObject* dismiss = buttonNamed(holdLines, QStringLiteral("seatHoldKeepButton"));
     QVERIFY2(dismiss, "the hold popup can be dismissed without choosing a length");
-    QCOMPARE(dismiss->property("text").toString(), QStringLiteral("Keep waiting"));
+    const QString dismissProblem = bilingualActionProblem(
+        dismiss, QStringLiteral("Keep waiting"), QString::fromUtf8("مواصلة الانتظار"), arabicFamily);
+    QVERIFY2(dismissProblem.isEmpty(), qPrintable(dismissProblem));
+    // The two-line labels fit the existing 40px ghost target, so the popup grows by nothing.
+    for (const char* name : { "seatHold10Button", "seatHold30Button", "seatHold60Button",
+                              "seatHoldNoLimitButton", "seatHoldKeepButton" }) {
+        QObject* button = buttonNamed(holdLines, QString::fromLatin1(name));
+        QVERIFY2(button && button->property("height").toReal() == 40.0,
+                 qPrintable(QString::fromLatin1(name) + QStringLiteral(" is %1px tall")
+                                .arg(button ? button->property("height").toReal() : -1)));
+    }
     QVERIFY(QMetaObject::invokeMethod(dismiss, "clicked"));
     QTRY_COMPARE(popup->property("visible").toBool(), false);
     QVERIFY(client.seatHoldRequests().isEmpty());
@@ -2603,7 +2678,15 @@ void TstUiScreens::recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms()
     QCOMPARE(bodyArabic->property("text").toString(), bootBodyArabic);
     QTRY_COMPARE(confirm->property("text").toString(),
                  QStringLiteral("End hold (5 minutes)"));
-    QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep it"));
+    // WR-01: both actions carry the deck's English label with its Arabic label beneath it.
+    const QString arabicFamily = qvariant_cast<QFont>(bodyArabic->property("font")).family();
+    const QString bootConfirmProblem = bilingualActionProblem(
+        confirm, QStringLiteral("End hold (5 minutes)"),
+        QString::fromUtf8("إنهاء الحجز (5 دقائق)"), arabicFamily);
+    QVERIFY2(bootConfirmProblem.isEmpty(), qPrintable(bootConfirmProblem));
+    const QString keepProblem = bilingualActionProblem(
+        keep, QStringLiteral("Keep it"), QString::fromUtf8("الإبقاء عليه"), arabicFamily);
+    QVERIFY2(keepProblem.isEmpty(), qPrintable(keepProblem));
 
     // Keep it dismisses the popup and sends nothing.
     QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
@@ -2657,6 +2740,9 @@ void TstUiScreens::recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms()
     QCOMPARE(bodyArabic->property("text").toString(),
              QString::fromUtf8("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار."));
     QTRY_COMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
+    const QString queueConfirmProblem = bilingualActionProblem(
+        confirm, QStringLiteral("End hold"), QString::fromUtf8("إنهاء الحجز"), arabicFamily);
+    QVERIFY2(queueConfirmProblem.isEmpty(), qPrintable(queueConfirmProblem));
     QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
     QTRY_COMPARE(popup->property("visible").toBool(), false);
     QCOMPARE(client.releaseHeldWaitCalls(), 2);

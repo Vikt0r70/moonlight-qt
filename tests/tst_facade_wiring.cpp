@@ -9835,6 +9835,57 @@ private slots:
                  QJsonValue(true));
     }
 
+    /// 08-29 T1 (CR-02): a marked boot Cancel whose journal record cannot be saved sends nothing.
+    /// The attempt stays on Connecting with the existing unconfirmed line, so the customer can
+    /// press Cancel again; once the outbox is writable the retry saves first, then sends exactly one
+    /// marked `/cancel`. The failing save is a regular file planted where the real outbox's
+    /// `cancel/<account>` directory must go, so `mkpath` and the save both fail.
+    void confirmBootCancelThatCannotBeSavedSendsNothingAndRetries()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("boot"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(200);
+
+        const QString accountDir =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e"));
+        const QString journal = QDir(accountDir).filePath(QStringLiteral("s-hold.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(accountDir).absolutePath()));
+        {
+            QFile blocker(accountDir);
+            QVERIFY(blocker.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            blocker.write("not a directory");
+        }
+
+        seathub::g_showEndChoiceCalls = 0;
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+
+        QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 5000);
+        QTest::qWait(200);
+        QVERIFY2(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")) == 0,
+                 "a marked Cancel must not POST before its journal record is saved");
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QVERIFY2(!QFile::exists(journal), "no journal record exists after the failed save");
+
+        // The outbox is writable again: the next press saves first, then sends one marked Cancel.
+        QVERIFY(QFile::remove(accountDir));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        const QJsonObject sent =
+            QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-hold/cancel")))
+                .object();
+        QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
+        QCOMPARE(sent.size(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+    }
+
     /// 08-17 / B7: a relaunch replays a marked boot Cancel record with the marker it recorded,
     /// through `/cancel`, and removes it only once the server confirms.
     void aMarkedCancelRecordReplaysWithItsMarkerOnRelaunch()

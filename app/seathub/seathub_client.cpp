@@ -4037,7 +4037,17 @@ void SeatHubClient::sendStrictCancel(QWindow* owner, const QString& sessionId,
     }
     // Written before the POST, like the End record (V-OUTBOX): a crash between the tap and the
     // answer leaves a record the next launch replays through `/cancel`, with the same marker.
-    m_endOutbox.putCancel(sessionId, accountId, bootCancelMinimumDisclosed);
+    const bool saved = m_endOutbox.putCancel(sessionId, accountId, bootCancelMinimumDisclosed);
+    if (bootCancelMinimumDisclosed && !saved) {
+        // 08-29 (CR-02): a marked Cancel is paid, so it is never sent without the record a relaunch
+        // replays. Nothing is posted; the attempt stays on Connecting with the existing unconfirmed
+        // line, exactly like an unconfirmed answer, and the customer can press Cancel again.
+        m_cancelUnconfirmed = true;
+        emit cancelUnconfirmedChanged();
+        cancelPairingBeforeJournalClose(m_pairing);
+        interruptCancelledEngine();
+        return;
+    }
     m_controlPlane->cancelSession(
         sessionId, [this, sessionId, accountId, owner](ControlPlaneClient::CancelOutcome outcome) {
             onClientThread(this, [this, sessionId, accountId, owner, outcome]() {
