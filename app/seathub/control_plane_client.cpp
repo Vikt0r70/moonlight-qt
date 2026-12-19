@@ -1024,10 +1024,13 @@ EndAnswer ControlPlaneClient::classifyEndAnswer(const QString& sessionId,
         return answer;
     }
     if (result.statusCode == 409) {
-        // E-02/CR-02: only the guarded route AND the server's canonical `Error` body is the
-        // locked-ACTIVE conflict. A bare/intermediary 409, a malformed/mismatched envelope, or any
-        // 409 on `/end` is the refusal surface - it never latches active terms or retires an End.
-        answer.kind = (result.delivery == EndDelivery::Protected
+        // E-02/CR-02: only the guarded route or a recovered waiting seat's confirmed release
+        // (`WaitingRelease`) AND the server's canonical `Error` body is the locked-ACTIVE conflict.
+        // A bare/intermediary 409, a malformed/mismatched envelope, or any ordinary `/end`
+        // (`Legacy`/`Active`) 409 is the refusal surface - it never latches active terms or retires
+        // an End.
+        answer.kind = ((result.delivery == EndDelivery::Protected
+                        || result.delivery == EndDelivery::WaitingRelease)
                        && isCanonicalErrorEnvelope(result))
                           ? EndAnswerKind::Conflict
                           : EndAnswerKind::Refused;
@@ -1052,8 +1055,9 @@ EndAnswer ControlPlaneClient::classifyEndAnswer(const QString& sessionId,
             return answer;
         }
         // E-02: acceptance requires the operation's own success status. The guarded route accepts
-        // exactly 200; `/end` accepts the contract's 202 and the recorded deployed 200 drift. Any
-        // other 2xx (201, a stray 202 on the guarded route) is not acceptance and stays pending.
+        // exactly 200; `/end` (Legacy, Active and WaitingRelease) accepts the contract's 202 and the
+        // recorded deployed 200 drift. Any other 2xx (201, a stray 202 on the guarded route) is not
+        // acceptance and stays pending.
         const bool successStatus =
             result.delivery == EndDelivery::Protected
                 ? result.statusCode == 200
@@ -1813,6 +1817,21 @@ void ControlPlaneClient::endSessionWithDelivery(const QString& sessionId, bool f
         return;
     case EndDelivery::Legacy:
         break;
+    case EndDelivery::WaitingRelease:
+        // 08-27 T1 (WR-02): a recovered waiting seat's confirmed End hold posts `buildEndRequest`
+        // to `/end` (never `/end-before-stream`, never `active_end_confirmed`) and stamps the route.
+        send(QStringLiteral("POST"), QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+                 + QStringLiteral("/end"),
+             buildEndRequest(failed, report), true,
+             [callback](const ControlPlaneResult& result) {
+                 if (!callback) {
+                     return;
+                 }
+                 ControlPlaneResult stamped = result;
+                 stamped.delivery = EndDelivery::WaitingRelease;
+                 callback(stamped);
+             });
+        return;
     }
     endSession(sessionId, failed, report, callback);
 }

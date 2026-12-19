@@ -1753,7 +1753,8 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
                                      EndAnswerKind kind, const QString& state,
                                      const EndOutbox::Entry* sentEntry,
                                      const SessionInfo* finalSession,
-                                     const QHash<QString, quint64>* siblingOwners)
+                                     const QHash<QString, quint64>* siblingOwners,
+                                     bool accountCurrent)
 {
     Q_UNUSED(state)
     if (sessionId.isEmpty()) {
@@ -1763,8 +1764,11 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
     // token is allocated once per intent; a reply that does not match it is from an older send (or
     // no send of ours) and must not touch the disk or re-ask. Token 0 is a record this process does
     // not own (a restart replay): its bytes may be retired, but it never drives attached effects.
+    // 08-27 T2 (WR-02): a WaitingRelease record is a recovered waiting seat, not an attached
+    // attempt, so its liveness does not require the session to be the attached one.
+    const bool waitingRelease = delivery == EndDelivery::WaitingRelease;
     const bool live = token != 0 && token == m_sentEndToken
-        && sessionId == m_sentEndSessionId && sessionId == m_sessionId
+        && sessionId == m_sentEndSessionId && (waitingRelease || sessionId == m_sessionId)
         && m_accountId == m_sentEndAccountId && m_authEpoch == m_sentEndAuthEpoch;
     if (token != 0 && !live) {
         return;
@@ -1796,6 +1800,20 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
         if (live) {
             clearUnconfirmedEndForIntent(sessionId, delivery, m_sentEndAccountId,
                                          m_sentEndAuthEpoch);
+        }
+        if (waitingRelease) {
+            // 08-27 T2 (WR-02): a recovered waiting seat's confirmed End hold. There is no
+            // attached attempt to stop or observe: clear the recovered seat only while it still
+            // names this exact session, and refresh account state so a READY conversion that won
+            // first stays visible on Home. A restart replay (token 0) does the same for the
+            // account signed in now, never for a switched account.
+            if (accountCurrent) {
+                if (!m_heldWaitSessionId.isEmpty() && m_heldWaitSessionId == sessionId) {
+                    clearHeldWait();
+                }
+                readAccount();
+            }
+            return;
         }
         if (live && delivery == EndDelivery::Protected && !m_endStopRequested) {
             // The irreversible stop and the deliberate-quit classification were held back until
@@ -1834,10 +1852,31 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
         return;
     }
     if (kind == EndAnswerKind::Conflict) {
-        // The guarded route refused because this attached attempt is locked ACTIVE. Resolve only
-        // the sent intent while its bytes still match on disk; a newer active record stays.
+        // The guarded route (or a waiting seat's release) refused because the session is locked
+        // ACTIVE. Resolve only the sent intent while its bytes still match on disk; a newer active
+        // record stays.
         retire();
-        if (!live) {
+        if (waitingRelease) {
+            if (live) {
+                clearUnconfirmedEndForIntent(sessionId, delivery, m_sentEndAccountId,
+                                             m_sentEndAuthEpoch);
+            }
+            if (!accountCurrent) {
+                return;
+            }
+            // 08-27 T2 (WR-02): the pre-stream waiting-release record is spent (retired above),
+            // never turned into ACTIVE consent. Refresh account state, clear the recovered seat
+            // while it still names this session, and open the active End question only when this
+            // exact session is the currently attached attempt; otherwise no dialog opens.
+            if (!m_heldWaitSessionId.isEmpty() && m_heldWaitSessionId == sessionId) {
+                clearHeldWait();
+            }
+            readAccount();
+            if (m_sessionId.isEmpty() || m_sessionId != sessionId) {
+                return;
+            }
+            // Same attached attempt: fall through to the conflict effects below.
+        } else if (!live) {
             return;
         }
         clearUnconfirmedEndForIntent(sessionId, delivery, m_sentEndAccountId, m_sentEndAuthEpoch);
@@ -1883,6 +1922,30 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
     // the exact request is kept and retried at the existing pace. Home stays ending. A failed
     // report after the engine already failed never restarts it or manufactures a stop.
     scheduleEndOutboxRetry();
+}
+
+void SeatHubClient::showWaitingReleaseUnconfirmed(const QString& sessionId, const QString& error,
+                                                  const QString& reference, bool accountCurrent)
+{
+    if (!accountCurrent || m_heldWaitSessionId != sessionId) {
+        return;
+    }
+    if (!m_heldWait.value(QStringLiteral("active")).toBool()) {
+        return;
+    }
+    // Unconfirmed or refused: the seat stays shown with the server's own sentence and reference;
+    // when the answer carried none, the same local retry sentence this screen already uses. Busy
+    // clears so the customer may press End hold again; the record stays queued for the next retry.
+    const QString sentence =
+        !error.isEmpty()
+            ? error
+            : SeatHubFailure::local(
+                  QStringLiteral("We couldn't end this hold. Try again in a moment.")).error;
+    setHeldWait(true, sessionId, m_heldWait.value(QStringLiteral("minutes")).toInt(),
+                m_heldWait.value(QStringLiteral("noLimit")).toBool(),
+                m_heldWait.value(QStringLiteral("billingFrom")).toString(),
+                m_heldWait.value(QStringLiteral("startPath")).toString(), sentence, reference,
+                false);
 }
 
 void SeatHubClient::handleTeardownEndAnswered(const QString& sessionId, quint64 token,
@@ -2410,6 +2473,7 @@ void SeatHubClient::drainEndOutbox()
                 if (m_endOutboxPending > 0 && --m_endOutboxPending == 0) {
                     m_endOutboxInFlight = false;
                 }
+                const bool accountCurrent = accountId == m_accountId && epoch == m_authEpoch;
                 const QString answer = EndOutbox::answerToken(result);
                 const EndAnswer judged =
                     ControlPlaneClient::classifyEndAnswer(sessionId, result);
@@ -2427,7 +2491,7 @@ void SeatHubClient::drainEndOutbox()
                     // for an attached guarded End stop once and start the controller's observation.
                     resolveEndAnswer(EndAnswerOrigin::Drain, sendToken, sessionId, entry.delivery,
                                      EndAnswerKind::Accepted, judged.state, &entry, nullptr,
-                                     &siblingOwners);
+                                     &siblingOwners, accountCurrent);
                     if (entry.path.isEmpty()) {
                         // A volatile intent accepted. Any older durable record for the same session
                         // it shadowed is proved only by the authenticated owned read, never by this
@@ -2494,7 +2558,7 @@ void SeatHubClient::drainEndOutbox()
                     // newer Active, release the claim and busy wait, and re-ask exactly once.
                     resolveEndAnswer(EndAnswerOrigin::Drain, sendToken, sessionId, entry.delivery,
                                      EndAnswerKind::Conflict, judged.state, &entry, nullptr,
-                                     &siblingOwners);
+                                     &siblingOwners, accountCurrent);
                     break;
                 case EndAnswerKind::NotFound:
                     // A bare 404 is not proof. Retire only when the authenticated owned-session
@@ -2554,6 +2618,13 @@ void SeatHubClient::drainEndOutbox()
                                                      terminal ? info.state : QString(), &entry,
                                                      terminal ? &info : nullptr, &siblingOwners);
                                 } else {
+                                    if (entry.delivery == EndDelivery::WaitingRelease) {
+                                        // 08-27 T2 (WR-02): the read was inconclusive, not proof:
+                                        // the record stays queued and the seat shows the read's own
+                                        // sentence/reference with busy cleared.
+                                        showWaitingReleaseUnconfirmed(sessionId, read.error,
+                                                                      read.reference, true);
+                                    }
                                     scheduleEndOutboxRetry();
                                 }
                                 continueEndOutboxFollowUp(accountId, epoch);
@@ -2568,6 +2639,13 @@ void SeatHubClient::drainEndOutbox()
                     // Unconfirmed (including a matching pre-ACTIVE/ACTIVE 200): keep the record
                     // and retry at the existing pace. Home stays ending.
                     m_endOutbox.noteEvent(QStringLiteral("kept"), sessionId, answer, 1);
+                    if (entry.delivery == EndDelivery::WaitingRelease
+                        && endOutboxReplyOwnsEntry(entry, sendToken)) {
+                        // 08-27 T2 (WR-02): the recovered seat stays shown with this answer's
+                        // sentence and reference (busy cleared); the record stays queued.
+                        showWaitingReleaseUnconfirmed(sessionId, result.error, result.reference,
+                                                      accountCurrent);
+                    }
                     scheduleEndOutboxRetry();
                     break;
                 }
@@ -3857,12 +3935,13 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
         || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()) {
         return;
     }
-    setHeldWait(true, m_heldWaitSessionId, m_heldWait.value(QStringLiteral("minutes")).toInt(),
-                m_heldWait.value(QStringLiteral("noLimit")).toBool(),
-                m_heldWait.value(QStringLiteral("billingFrom")).toString(),
-                m_heldWait.value(QStringLiteral("startPath")).toString(), QString(), QString(),
-                true);
     const QString sessionId = m_heldWaitSessionId;
+    const int minutes = m_heldWait.value(QStringLiteral("minutes")).toInt();
+    const bool noLimit = m_heldWait.value(QStringLiteral("noLimit")).toBool();
+    const QString billingFrom = m_heldWait.value(QStringLiteral("billingFrom")).toString();
+    const QString startPath = m_heldWait.value(QStringLiteral("startPath")).toString();
+    setHeldWait(true, sessionId, minutes, noLimit, billingFrom, startPath, QString(), QString(),
+                true);
     // The customer's own release of a held seat is `/end` with `hold: true` and no length: the
     // server settles the elapsed whole minutes of a boot hold, or gives up a free queue place, and
     // ends the session in that one transaction (`customer.py:1019-1027`). A strict Cancel would
@@ -3874,28 +3953,23 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
     report.holdMinutes = -1;
     // 08-17 / B7: only the matched boot wait carries the disclosed fee marker; a queue wait is free.
     report.bootCancelMinimumDisclosed = shownStartPath == QLatin1String("boot");
-    m_controlPlane->endSession(
-        sessionId, false, report, [this, sessionId](const ControlPlaneResult& result) {
-            onClientThread(this, [this, sessionId, result]() {
-                if (m_heldWaitSessionId != sessionId) {
-                    // The seat converted or another account frame replaced it: this answer is not
-                    // this view's, and a converted hold is never touched by a waiting release.
-                    return;
-                }
-                if (result.ok) {
-                    clearHeldWait();
-                    return;
-                }
-                // Unconfirmed or refused: the seat stays shown, with the server's own sentence and
-                // reference. Nothing may look like a released seat.
-                setHeldWait(true, sessionId,
-                            m_heldWait.value(QStringLiteral("minutes")).toInt(),
-                            m_heldWait.value(QStringLiteral("noLimit")).toBool(),
-                            m_heldWait.value(QStringLiteral("billingFrom")).toString(),
-                            m_heldWait.value(QStringLiteral("startPath")).toString(),
-                            result.error, result.reference, false);
-            });
-        });
+    // 08-27 T2 (WR-02): the exact intent is journalled to disk before the first POST, in its own
+    // `.waiting-release` sibling, so an app exit before the server confirms cannot lose the
+    // customer's confirmed release. The existing serialized, account-fenced drain owns the send
+    // and the replay; this process records the path's owner just like any other durable End.
+    EndOutbox::Entry written;
+    if (!m_endOutbox.put(sessionId, m_accountId, false, report, EndDelivery::WaitingRelease,
+                         &written)) {
+        // A failed save is never an excuse for an unjournaled chargeable POST: keep the seat shown
+        // with the local retry sentence so the customer can press End hold again.
+        const SeatHubFailure failure = SeatHubFailure::local(
+            QStringLiteral("We couldn't end this hold. Try again in a moment."));
+        setHeldWait(true, sessionId, minutes, noLimit, billingFrom, startPath, failure.error,
+                    failure.reference, false);
+        return;
+    }
+    captureSentEndIntent(sessionId, EndDelivery::WaitingRelease, &written);
+    drainEndOutbox();
 }
 
 void SeatHubClient::cancelConnecting(QWindow* owner)

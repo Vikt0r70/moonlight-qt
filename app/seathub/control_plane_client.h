@@ -68,8 +68,10 @@ class QThread;
 
 /// How one End intent is delivered. `Legacy` is the existing `/end` (failure reports and every
 /// pre-3.60.2 path); `Protected` is the guarded `/end-before-stream`; `Active` is `/end` with the
-/// frozen `active_end_confirmed` marker. Persisted with the intent so a replay cannot change it.
-enum class EndDelivery { Legacy, Protected, Active };
+/// frozen `active_end_confirmed` marker; `WaitingRelease` is a recovered waiting seat's confirmed
+/// End hold on `/end` with `hold: true` (never `/end-before-stream` and never `active_end_confirmed`).
+/// Persisted with the intent so a replay cannot change it.
+enum class EndDelivery { Legacy, Protected, Active, WaitingRelease };
 
 /// The outcome of one control-plane call. `ok` is authoritative and is derived from the
 /// response *body*, never from the HTTP status alone (Pitfall 4).

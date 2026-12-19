@@ -548,6 +548,9 @@ public:
     /// hands back the snapshot the popup showed (`shownSessionId`, `shownStartPath`, `shownMinutes`,
     /// `shownNoLimit`, `shownBillingFrom`); a snapshot that no longer matches the waiting seat sends
     /// nothing. A matched boot wait carries `boot_cancel_minimum_disclosed: true`, a queue wait none.
+    /// 08-27 (WR-02): the exact intent is journalled to the durable End outbox
+    /// (`EndDelivery::WaitingRelease`, `<session>.waiting-release`) before the first POST and
+    /// replayed by the account-fenced drain across an app restart until the server confirms it.
     Q_INVOKABLE void releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
                                      int shownMinutes, bool shownNoLimit,
                                      const QString& shownBillingFrom);
@@ -945,12 +948,20 @@ private:
     /// drain owns the answer - starts the controller's observation. Conflict retires, releases the
     /// claim and busy wait, and schedules exactly one same-attempt re-ask. NotFound keeps the record.
     /// `finalSession` is the owned read's own body when it proved the session terminal (or ENDING);
-    /// a null body with Accepted is the canonical missing answer.
+    /// a null body with Accepted is the canonical missing answer. `accountCurrent` is false when
+    /// the drain's captured account/epoch no longer matches the signed-in one: the bytes may still
+    /// retire, but no view or account read follows.
     void resolveEndAnswer(EndAnswerOrigin origin, quint64 token, const QString& sessionId,
                           EndDelivery delivery, EndAnswerKind kind, const QString& state,
                           const EndOutbox::Entry* sentEntry,
                           const SessionInfo* finalSession = nullptr,
-                          const QHash<QString, quint64>* siblingOwners = nullptr);
+                          const QHash<QString, quint64>* siblingOwners = nullptr,
+                          bool accountCurrent = true);
+    /// 08-27 T2 (WR-02): a recovered waiting seat's release answer that is not acceptance keeps
+    /// the `.waiting-release` record queued for retry and shows the seat with its error sentence and
+    /// reference (busy cleared) while it still names `sessionId`.
+    void showWaitingReleaseUnconfirmed(const QString& sessionId, const QString& error,
+                                       const QString& reference, bool accountCurrent);
     /// The process-local owner of one drain entry at the moment it is sent: the intent token that
     /// last wrote or claimed this exact disk path, the live token for a volatile (unsaved) intent,
     /// or 0 for a record this process does not own (a restart replay).

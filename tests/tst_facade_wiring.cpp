@@ -16937,12 +16937,17 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(
             client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
 
+        const QString recordPath = QDir(m_dir->path() + QStringLiteral("/end-outbox"))
+                                       .filePath(QStringLiteral("s-waiting.waiting-release"));
+        m_fake->setEndProbe([recordPath]() { return QFile::exists(recordPath); });
         m_fake->answerEnd(200);
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 60, false,
                                QStringLiteral("request"));
         QTRY_VERIFY_WITH_TIMEOUT(
             m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-waiting/end")), 15000);
 
+        QVERIFY2(m_fake->endOutboxExistedAtFirstEnd(),
+                 "the .waiting-release record must be on disk before the first POST");
         const QJsonObject body =
             QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-waiting/end")))
                 .object();
@@ -16951,12 +16956,15 @@ private slots:
         QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
         QVERIFY(!body.contains(QStringLiteral("length")));
         QVERIFY(!body.contains(QStringLiteral("hold_minimum_disclosed")));
+        QVERIFY(!body.contains(QStringLiteral("active_end_confirmed")));
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1);
 
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);
         QTRY_COMPARE_WITH_TIMEOUT(
             client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
         QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(!client.hasSavedEnd());
     }
 
     /// 08-17/B7 + SOL2-05: a recovered queue wait is released unmarked through the same hold End:
@@ -16983,12 +16991,17 @@ private slots:
         QCOMPARE(client.heldWait().value(QStringLiteral("startPath")).toString(),
                  QStringLiteral("queue"));
 
+        const QString recordPath = QDir(m_dir->path() + QStringLiteral("/end-outbox"))
+                                       .filePath(QStringLiteral("s-queue.waiting-release"));
+        m_fake->setEndProbe([recordPath]() { return QFile::exists(recordPath); });
         m_fake->answerEnd(200);
         client.releaseHeldWait(QStringLiteral("s-queue"), QStringLiteral("queue"), 10, false,
                                QStringLiteral("ready"));
         QTRY_VERIFY_WITH_TIMEOUT(
             m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-queue/end")), 15000);
 
+        QVERIFY2(m_fake->endOutboxExistedAtFirstEnd(),
+                 "the .waiting-release record must be on disk before the first POST");
         const QJsonObject body =
             QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-queue/end")))
                 .object();
@@ -16997,12 +17010,15 @@ private slots:
                  "a free queue release carries no boot Cancel marker");
         QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
         QVERIFY(!body.contains(QStringLiteral("hold_minimum_disclosed")));
+        QVERIFY(!body.contains(QStringLiteral("active_end_confirmed")));
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1);
 
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);
         QTRY_COMPARE_WITH_TIMEOUT(
             client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
         QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(!client.hasSavedEnd());
     }
 
     /// 08-17/B7: a release confirmation whose snapshot does not match the current held wait (wrong
@@ -17075,6 +17091,280 @@ private slots:
         QCOMPARE(client.heldWait().value(QStringLiteral("active")).toBool(), true);
         QVERIFY(!client.heldWait().value(QStringLiteral("error")).toString().isEmpty());
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        // 08-27 T2 (WR-02): the unconfirmed transport failure keeps the exact intent on disk for
+        // retry (and for the next launch) while the seat stays shown with its error sentence.
+        QVERIFY2(QFile::exists(QDir(m_dir->path() + QStringLiteral("/end-outbox"))
+                                   .filePath(QStringLiteral("s-waiting.waiting-release"))),
+                 "an unconfirmed waiting release keeps its .waiting-release record");
+        QVERIFY(client.hasSavedEnd());
+    }
+
+    /// 08-27 T2 (WR-02): the recovered waiting seat's confirmed End hold is crash-durable. The
+    /// record is written before the first POST, survives the app exiting after a transport
+    /// failure, and a relaunched client signed in as the same account replays the identical
+    /// `/end` body once until the server confirms it.
+    void theRecoveredWaitingReleaseSurvivesRelaunchAndReplaysOnce()
+    {
+        const QString sessionId = QStringLiteral("s-waiting");
+        const QString endPath = QStringLiteral("/api/sessions/s-waiting/end");
+        const QString recordPath = QDir(m_dir->path() + QStringLiteral("/end-outbox"))
+                                       .filePath(QStringLiteral("s-waiting.waiting-release"));
+        QByteArray firstBody;
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            QVERIFY(!QTest::currentTestFailed());
+
+            QJsonObject seatHold;
+            seatHold.insert(QStringLiteral("minutes"), 60);
+            seatHold.insert(QStringLiteral("no_limit"), false);
+            seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+            m_fake->answerSessionBody(heldSessionBody(sessionId, seatHold));
+            AccountStateInfo account;
+            account.balanceMinutes = 90;
+            account.liveSessionId = sessionId;
+            emit client.sse()->accountState(account);
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+
+            m_fake->setEndProbe([recordPath]() { return QFile::exists(recordPath); });
+            m_fake->answerEnd(0); // the first POST never reaches the server
+            client.releaseHeldWait(sessionId, QStringLiteral("boot"), 60, false,
+                                   QStringLiteral("request"));
+            QTRY_VERIFY_WITH_TIMEOUT(
+                m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1, 15000);
+            QVERIFY2(m_fake->endOutboxExistedAtFirstEnd(),
+                     "the .waiting-release record is durable before the first POST");
+            QVERIFY(QFile::exists(recordPath));
+            firstBody = m_fake->bodyFor(endPath);
+            const QJsonObject sent = QJsonDocument::fromJson(firstBody).object();
+            QCOMPARE(sent.value(QStringLiteral("hold")).toBool(), true);
+            QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                     QJsonValue(true));
+            QVERIFY(!sent.contains(QStringLiteral("hold_minutes")));
+            QVERIFY(!sent.contains(QStringLiteral("active_end_confirmed")));
+            // The transport failure is shown and the seat stays while the record remains queued.
+            QTRY_COMPARE_WITH_TIMEOUT(client.heldWait().value(QStringLiteral("busy")).toBool(),
+                                      false, 15000);
+            QCOMPARE(client.heldWait().value(QStringLiteral("active")).toBool(), true);
+            QVERIFY(QFile::exists(recordPath));
+        }
+        // The relaunch: a fresh client on the same outbox directory signs in as the same account.
+        // reachHome() arms the restarted client with a fresh fake control plane, so its history
+        // holds only what the replay sent: one identical `/end` request.
+        SeatHubClient restarted;
+        restarted.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(restarted, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);
+        const QList<QByteArray> replayed = m_fake->bodiesFor(endPath);
+        QCOMPARE(replayed.size(), 1);
+        QCOMPARE(replayed.first(), firstBody);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        QVERIFY(!restarted.hasSavedEnd());
+    }
+
+    /// 08-27 T2 (WR-02): a recovered waiting release is retired only on proof. A bare 404 (with an
+    /// owned read that still shows the PREPARING waiting seat) and a malformed 2xx leave the
+    /// record queued; a matching 200 Session in ENDING accepts and retires it.
+    void aRecoveredWaitingReleaseIsNotRetiredByBare404OrMalformed2xx()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+
+        const QString recordPath = QDir(m_dir->path() + QStringLiteral("/end-outbox"))
+                                       .filePath(QStringLiteral("s-waiting.waiting-release"));
+        m_fake->answerEnd(404, QByteArrayLiteral("<html>404</html>"));
+        client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 10, false,
+                               QStringLiteral("request"));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1, 15000);
+        // The bare 404 sends the authenticated owned read; its PREPARING body is not proof.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting")) >= 2, 15000);
+        QTest::qWait(200);
+        QVERIFY2(QFile::exists(recordPath), "a bare 404 must not retire the waiting-release record");
+        QVERIFY(client.hasSavedEnd());
+        QCOMPARE(client.heldWait().value(QStringLiteral("active")).toBool(), true);
+
+        // A malformed matching 2xx (no Session object) stays pending and is queued again. (The
+        // fake's exact `{"status":true}` triggers its default accepted Session body, so a
+        // distinct body is needed to stay malformed.)
+        m_fake->answerEnd(200, QByteArrayLiteral("{\"status\":true,\"note\":\"no session\"}"));
+        const int endsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/end"));
+        client.retryNow();
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")) > endsBefore,
+                                 15000);
+        QTest::qWait(200);
+        QVERIFY2(QFile::exists(recordPath), "a malformed 2xx must not retire the waiting-release record");
+        QVERIFY(client.hasSavedEnd());
+        QCOMPARE(client.heldWait().value(QStringLiteral("active")).toBool(), true);
+
+        // A matching 200 Session already ENDING accepts: the record retires and the seat clears.
+        m_fake->answerEnd(200, QByteArrayLiteral("{\"id\":\"s-waiting\",\"state\":\"ENDING\"}"));
+        client.retryNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(!client.hasSavedEnd());
+    }
+
+    /// 08-27 T2 (WR-02): a bare 404 followed by the authenticated owned read proving the session
+    /// is canonically missing retires the waiting-release record and clears the recovered seat.
+    void aRecoveredWaitingReleaseRetiresOnCertifiedOwnedReadAfterBare404()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+
+        const QString recordPath = QDir(m_dir->path() + QStringLiteral("/end-outbox"))
+                                       .filePath(QStringLiteral("s-waiting.waiting-release"));
+        m_fake->answerSessionBody(canonicalErrorBody(404, QStringLiteral("SH-0000A1")));
+        m_fake->answerSessionReadStatus(404);
+        m_fake->answerEnd(404, QByteArrayLiteral("<html>404</html>"));
+        client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 10, false,
+                               QStringLiteral("request"));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(!client.hasSavedEnd());
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 0);
+    }
+
+    /// 08-27 T2 (WR-02): a canonical 409 ACTIVE refusal on the waiting release retires the
+    /// pre-stream record, never sends `active_end_confirmed`, refreshes account state, and opens
+    /// the active End dialog only when the same session is the currently attached attempt. This
+    /// case is the recovered wait with no attached attempt: no dialog opens.
+    void aRecoveredWaitingReleaseConflictRetiresWithoutAnEndDialog()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+
+        const QString recordPath = QDir(m_dir->path() + QStringLiteral("/end-outbox"))
+                                       .filePath(QStringLiteral("s-waiting.waiting-release"));
+        const int meBefore = m_fake->countOfPathEndingWith(QStringLiteral("/api/me"));
+        seathub::g_showEndChoiceCalls = 0;
+        m_fake->answerEnd(409, playConflictBody(
+                                  QStringLiteral("You already have a session running."),
+                                  QStringLiteral("SH-4K2XQ1")));
+        client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 10, false,
+                               QStringLiteral("request"));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        const QJsonObject sent =
+            QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-waiting/end")))
+                .object();
+        QCOMPARE(sent.value(QStringLiteral("hold")).toBool(), true);
+        QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
+        QVERIFY(!sent.contains(QStringLiteral("active_end_confirmed")));
+        QTest::qWait(200);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")) > meBefore,
+                                 15000);
+        QVERIFY(!client.hasSavedEnd());
+    }
+
+    /// 08-27 T2 (WR-02): the same canonical 409 ACTIVE refusal opens the active End question only
+    /// when the released session is the currently attached attempt (never fabricating consent).
+    void aWaitingReleaseConflictOpensTheActiveEndDialogForTheAttachedSession()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+
+        const QString dirPath = m_dir->path() + QStringLiteral("/end-outbox");
+        QVERIFY(QDir().mkpath(dirPath));
+        const QString recordPath = QDir(dirPath).filePath(QStringLiteral("s-stages.waiting-release"));
+        {
+            QJsonObject report;
+            report.insert(QStringLiteral("customer_quit"), true);
+            report.insert(QStringLiteral("hold"), true);
+            QJsonObject record;
+            record.insert(QStringLiteral("account_id"), accountAId());
+            record.insert(QStringLiteral("session_id"), QStringLiteral("s-stages"));
+            record.insert(QStringLiteral("failed"), false);
+            record.insert(QStringLiteral("delivery"), QStringLiteral("waiting_release"));
+            record.insert(QStringLiteral("report"), report);
+            QFile file(recordPath);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(record).toJson(QJsonDocument::Compact));
+        }
+
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = false;
+        m_fake->answerEnd(409, playConflictBody(
+                                  QStringLiteral("You already have a session running."),
+                                  QStringLiteral("SH-4K2XQ1")));
+        client.retryNow();
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+        QVERIFY2(seathub::g_showEndChoiceActive,
+                 "the 409 ACTIVE refusal opens the active End question for the attached attempt");
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 0);
+        const QList<QByteArray> sent =
+            m_fake->bodiesFor(QStringLiteral("/api/sessions/s-stages/end"));
+        QVERIFY(!sent.isEmpty());
+        for (const QByteArray& body : sent) {
+            QVERIFY2(!QJsonDocument::fromJson(body).object().contains(
+                         QStringLiteral("active_end_confirmed")),
+                     "a waiting-release conflict never fabricates active_end_confirmed");
+        }
+        QVERIFY(!client.hasSavedEnd());
     }
 
     /// A Play refused for a cooldown shows the server's sentence and, beneath it, the approved

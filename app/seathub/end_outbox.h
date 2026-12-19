@@ -85,14 +85,17 @@ public:
     /// record, so it must keep Home unconfirmed and must not report the End as saved: a failure of
     /// the send then reaches the customer through the ordinary failure screen, never a ready Home.
     ///
-    /// `Protected` and `Active` write `<session>.protected` beside the old `<session>.json`; the
-    /// old reader only lists `*.json`, so it enumerates zero new guarded files. `Legacy` keeps the
-    /// old path and shape exactly.
+    /// `Protected` and `Active` write `<session>.protected` beside the old `<session>.json`;
+    /// `WaitingRelease` (08-27, WR-02) writes `<session>.waiting-release` beside both, with
+    /// `"delivery": "waiting_release"` and never `active_end_confirmed`. The old reader only lists
+    /// `*.json`, so it enumerates zero new guarded files. `Legacy` keeps the old path and shape
+    /// exactly.
     bool put(const QString& sessionId, const QString& accountId, bool failed,
              const EndReport& report, EndDelivery delivery = EndDelivery::Legacy,
              Entry* written = nullptr);
 
-    /// Remove every record for `sessionId`, both the old `.json` and the guarded `.protected`.
+    /// Remove every record for `sessionId`: the old `.json`, the guarded `.protected` and the
+    /// `.waiting-release` sibling.
     void remove(const QString& sessionId);
 
     /// Remove exactly the files this entry was read from: its own path and any superseded
@@ -105,7 +108,7 @@ public:
     /// confirmed record (contract 3.60.2).
     bool removeIfMatches(const Entry& entry);
 
-    /// True when an entry for `sessionId` is on disk.
+    /// True when an entry for `sessionId` is on disk (`.json`, `.protected` or `.waiting-release`).
     bool hasQueued(const QString& sessionId) const;
 
     /// True when any entry is queued for `accountId`. Entries for other accounts are left alone:
@@ -146,6 +149,7 @@ public:
 private:
     QString pathFor(const QString& sessionId) const;
     QString protectedPathFor(const QString& sessionId) const;
+    QString waitingReleasePathFor(const QString& sessionId) const;
     QString cancelDirectory(const QString& accountId) const;
     QString cancelPathFor(const QString& sessionId, const QString& accountId) const;
 

@@ -1333,6 +1333,26 @@ private slots:
         QCOMPARE(judged(EndDelivery::Legacy, 202, sessionBody("ENDING")), EndAnswerKind::Accepted);
         QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("CANCELLED")), EndAnswerKind::Accepted);
         QCOMPARE(judged(EndDelivery::Legacy, 201, sessionBody("ENDING")), EndAnswerKind::Pending);
+        // WaitingRelease (08-27, WR-02): a recovered waiting seat's confirmed End hold shares the
+        // guarded conflict surface (canonical 409 only) and the `/end` success statuses (200/202).
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 409, canonical409), EndAnswerKind::Conflict);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 409, QByteArray()), EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 409,
+                        QByteArrayLiteral("<html>409</html>")),
+                 EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::Active, 409, canonical409), EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 200, sessionBody("ENDING")),
+                 EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 202, sessionBody("CANCELLED")),
+                 EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 202, sessionBody("ENDING")),
+                 EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 201, sessionBody("ENDING")),
+                 EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 200, sessionBody("READY")),
+                 EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 200, sessionBody("ACTIVE")),
+                 EndAnswerKind::Pending);
         // Unchanged matching states stay pending; the existing 2xx Error refusal lane is preserved.
         QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("ACTIVE")), EndAnswerKind::Pending);
         QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("READY")), EndAnswerKind::Pending);
@@ -4183,6 +4203,343 @@ private slots:
                              false);
         QTRY_VERIFY(done);
         QVERIFY(QJsonDocument::fromJson(fake->lastBody).object().isEmpty());
+    }
+
+    // 08-27 T1 (WR-02): a recovered waiting seat's confirmed End hold journals its own
+    // `.waiting-release` sibling, reads back as WaitingRelease with the exact boot marker and no
+    // ACTIVE consent, and `remove`/`hasQueued` cover it alongside `.json` and `.protected`.
+    void waitingReleaseJournalIsDistinctAndRetiresByRemove()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-1");
+
+        EndReport boot;
+        boot.customerQuit = true;
+        boot.hasHold = true;
+        boot.hold = true;
+        boot.holdMinutes = -1;
+        boot.bootCancelMinimumDisclosed = true;
+        QVERIFY(outbox.put(QStringLiteral("s-wboot"), account, false, boot,
+                           EndDelivery::WaitingRelease));
+        const QString bootPath =
+            QDir(dir.path()).filePath(QStringLiteral("s-wboot.waiting-release"));
+        QVERIFY2(QFile::exists(bootPath), "a WaitingRelease record writes .waiting-release");
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-wboot.json"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-wboot.protected"))));
+        QVERIFY(outbox.hasQueued(QStringLiteral("s-wboot")));
+        {
+            QFile file(bootPath);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+            QCOMPARE(object.value(QStringLiteral("delivery")).toString(),
+                     QStringLiteral("waiting_release"));
+            QVERIFY(!object.contains(QStringLiteral("active_end_confirmed")));
+            const QJsonObject report = object.value(QStringLiteral("report")).toObject();
+            QCOMPARE(report.value(QStringLiteral("hold")).toBool(), true);
+            QVERIFY(!report.contains(QStringLiteral("hold_minutes")));
+            QVERIFY(!report.contains(QStringLiteral("hold_minimum_disclosed")));
+            QCOMPARE(report.value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                     QJsonValue(true));
+        }
+
+        EndReport queue = boot;
+        queue.bootCancelMinimumDisclosed = false;
+        QVERIFY(outbox.put(QStringLiteral("s-wqueue"), account, false, queue,
+                           EndDelivery::WaitingRelease));
+        const QString queuePath =
+            QDir(dir.path()).filePath(QStringLiteral("s-wqueue.waiting-release"));
+        QVERIFY(QFile::exists(queuePath));
+        {
+            QFile file(queuePath);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+            QVERIFY(!object.contains(QStringLiteral("active_end_confirmed")));
+            const QJsonObject report = object.value(QStringLiteral("report")).toObject();
+            QVERIFY(!report.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+        }
+
+        const QList<EndOutbox::Entry> entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 2);
+        bool sawBoot = false;
+        bool sawQueue = false;
+        for (const EndOutbox::Entry& entry : entries) {
+            QCOMPARE(entry.delivery, EndDelivery::WaitingRelease);
+            QVERIFY(!entry.report.activeTerms);
+            if (entry.sessionId == QStringLiteral("s-wboot")) {
+                sawBoot = true;
+                QVERIFY(entry.report.hasHold);
+                QVERIFY(entry.report.hold);
+                QCOMPARE(entry.report.holdMinutes, -1);
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, true);
+                QCOMPARE(entry.path, bootPath);
+            } else if (entry.sessionId == QStringLiteral("s-wqueue")) {
+                sawQueue = true;
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, false);
+            }
+        }
+        QVERIFY(sawBoot);
+        QVERIFY(sawQueue);
+
+        outbox.remove(QStringLiteral("s-wqueue"));
+        QVERIFY(!QFile::exists(queuePath));
+        QVERIFY(!outbox.hasQueued(QStringLiteral("s-wqueue")));
+        QVERIFY(outbox.hasQueued(QStringLiteral("s-wboot")));
+        outbox.remove(QStringLiteral("s-wboot"));
+        QVERIFY(!QFile::exists(bootPath));
+        QVERIFY(!outbox.hasQueued(QStringLiteral("s-wboot")));
+        QVERIFY(outbox.entriesForAccount(account).isEmpty());
+    }
+
+    // 08-27 T1: a `.waiting-release` file that is malformed or carries ACTIVE consent is ignored
+    // (counted unreadable), never downgraded to Protected or upgraded to Active.
+    void malformedWaitingReleaseRecordsAreIgnoredNotDowngraded()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-1");
+
+        const auto writeRecord = [&](const QString& sessionId, const QByteArray& bytes) {
+            QFile file(QDir(dir.path()).filePath(sessionId + QStringLiteral(".waiting-release")));
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(file.write(bytes), bytes.size());
+            file.close();
+        };
+        writeRecord(QStringLiteral("s-wfailed"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wfailed\","
+                                      "\"failed\":true,\"delivery\":\"waiting_release\","
+                                      "\"report\":{\"customer_quit\":true,\"hold\":true}}"));
+        writeRecord(QStringLiteral("s-wnohold"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wnohold\","
+                                      "\"failed\":false,\"delivery\":\"waiting_release\","
+                                      "\"report\":{\"customer_quit\":true,\"hold\":false}}"));
+        writeRecord(QStringLiteral("s-wlength"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wlength\","
+                                      "\"failed\":false,\"delivery\":\"waiting_release\","
+                                      "\"report\":{\"customer_quit\":true,\"hold\":true,"
+                                      "\"hold_minutes\":5}}"));
+        writeRecord(QStringLiteral("s-wactive"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wactive\","
+                                      "\"failed\":false,\"delivery\":\"waiting_release\","
+                                      "\"active_end_confirmed\":true,"
+                                      "\"report\":{\"customer_quit\":true,\"hold\":true}}"));
+        writeRecord(QStringLiteral("s-wdelivery"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wdelivery\","
+                                      "\"failed\":false,\"delivery\":\"protected\","
+                                      "\"report\":{\"customer_quit\":true,\"hold\":true}}"));
+        writeRecord(QStringLiteral("s-wplain"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wplain\","
+                                      "\"failed\":false,\"delivery\":\"waiting_release\","
+                                      "\"report\":{\"customer_quit\":true}}"));
+
+        EndReport good;
+        good.customerQuit = true;
+        good.hasHold = true;
+        good.hold = true;
+        good.holdMinutes = -1;
+        QVERIFY(outbox.put(QStringLiteral("s-wgood"), account, false, good,
+                           EndDelivery::WaitingRelease));
+
+        int unreadableCount = 0;
+        outbox.setObserver([&unreadableCount](const QString& event, const QString&, int count) {
+            if (event == QLatin1String("unreadable")) {
+                unreadableCount = count;
+            }
+        });
+        const QList<EndOutbox::Entry> entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 1);
+        QCOMPARE(entries.first().sessionId, QStringLiteral("s-wgood"));
+        QCOMPARE(entries.first().delivery, EndDelivery::WaitingRelease);
+        QCOMPARE(unreadableCount, 6);
+    }
+
+    // 08-27 T1: sibling coalescing keeps Active > WaitingRelease > Protected > Legacy, and
+    // removeIfMatches retires exact-path siblings while a replaced winner is left alone.
+    void waitingReleaseOutranksProtectedYieldsToActiveAndRetiresExactSiblings()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const auto writeSibling = [&](const QString& fileName, const QByteArray& bytes) {
+            QFile file(QDir(dir.path()).filePath(fileName));
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(file.write(bytes), bytes.size());
+            file.close();
+        };
+        const QByteArray legacyJson = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-mix\",\"failed\":true,"
+            "\"report\":{\"stage\":\"connecting\",\"customer_quit\":false}}");
+        const QByteArray legacyJsonLeg = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-leg\",\"failed\":true,"
+            "\"report\":{\"stage\":\"connecting\",\"customer_quit\":false}}");
+        const QByteArray protectedMix = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-mix\",\"failed\":false,"
+            "\"delivery\":\"protected\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray waitingMix = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-mix\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray waitingAct = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-act\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray activeAct = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-act\",\"failed\":false,"
+            "\"delivery\":\"active\",\"active_end_confirmed\":true,"
+            "\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray waitingLeg = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-leg\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+
+        writeSibling(QStringLiteral("s-mix.json"), legacyJson);
+        writeSibling(QStringLiteral("s-mix.protected"), protectedMix);
+        writeSibling(QStringLiteral("s-mix.waiting-release"), waitingMix);
+        writeSibling(QStringLiteral("s-act.protected"), activeAct);
+        writeSibling(QStringLiteral("s-act.waiting-release"), waitingAct);
+        writeSibling(QStringLiteral("s-leg.json"), legacyJsonLeg);
+        writeSibling(QStringLiteral("s-leg.waiting-release"), waitingLeg);
+
+        QList<EndOutbox::Entry> entries = outbox.entriesForAccount(QStringLiteral("acct-1"));
+        QCOMPARE(entries.size(), 3);
+        const auto find = [](const QList<EndOutbox::Entry>& list, const QString& sessionId) {
+            for (const EndOutbox::Entry& entry : list) {
+                if (entry.sessionId == sessionId) {
+                    return entry;
+                }
+            }
+            return EndOutbox::Entry();
+        };
+
+        // WaitingRelease outranks both Protected and Legacy.
+        const EndOutbox::Entry mix = find(entries, QStringLiteral("s-mix"));
+        QCOMPARE(mix.delivery, EndDelivery::WaitingRelease);
+        QCOMPARE(mix.path, QDir(dir.path()).filePath(QStringLiteral("s-mix.waiting-release")));
+        QCOMPARE(mix.supersededPaths.size(), 2);
+        QCOMPARE(mix.supersededFingerprints.size(), 2);
+        QVERIFY(mix.supersededPaths.contains(QDir(dir.path()).filePath(QStringLiteral("s-mix.json"))));
+        QVERIFY(mix.supersededPaths.contains(
+            QDir(dir.path()).filePath(QStringLiteral("s-mix.protected"))));
+        QVERIFY(outbox.removeIfMatches(mix));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-mix.waiting-release"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-mix.protected"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-mix.json"))));
+
+        // Active outranks WaitingRelease.
+        const EndOutbox::Entry act = find(entries, QStringLiteral("s-act"));
+        QCOMPARE(act.delivery, EndDelivery::Active);
+        QVERIFY(act.report.activeTerms);
+        QCOMPARE(act.supersededPaths.size(), 1);
+        QVERIFY(act.supersededPaths.contains(
+            QDir(dir.path()).filePath(QStringLiteral("s-act.waiting-release"))));
+        QVERIFY(outbox.removeIfMatches(act));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-act.protected"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-act.waiting-release"))));
+
+        // WaitingRelease outranks Legacy.
+        const EndOutbox::Entry leg = find(entries, QStringLiteral("s-leg"));
+        QCOMPARE(leg.delivery, EndDelivery::WaitingRelease);
+        QCOMPARE(leg.supersededPaths.size(), 1);
+        QVERIFY(outbox.removeIfMatches(leg));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-leg.waiting-release"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-leg.json"))));
+
+        // A replaced winner is never retired (fingerprint fence), and its siblings stay.
+        const QByteArray protectedRep = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-rep\",\"failed\":false,"
+            "\"delivery\":\"protected\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray waitingRep = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-rep\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        writeSibling(QStringLiteral("s-rep.protected"), protectedRep);
+        writeSibling(QStringLiteral("s-rep.waiting-release"), waitingRep);
+        entries = outbox.entriesForAccount(QStringLiteral("acct-1"));
+        const EndOutbox::Entry first = find(entries, QStringLiteral("s-rep"));
+        QCOMPARE(first.delivery, EndDelivery::WaitingRelease);
+        const QByteArray newerRep = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-rep\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true,"
+            "\"boot_cancel_minimum_disclosed\":true}}");
+        writeSibling(QStringLiteral("s-rep.waiting-release"), newerRep);
+        QVERIFY(!outbox.removeIfMatches(first));
+        QVERIFY(QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-rep.waiting-release"))));
+        QVERIFY(QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-rep.protected"))));
+        entries = outbox.entriesForAccount(QStringLiteral("acct-1"));
+        const EndOutbox::Entry replaced = find(entries, QStringLiteral("s-rep"));
+        QVERIFY(outbox.removeIfMatches(replaced));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-rep.waiting-release"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-rep.protected"))));
+    }
+
+    // 08-27 T1: endSessionWithDelivery(WaitingRelease) posts buildEndRequest to /end (never
+    // /end-before-stream and never active_end_confirmed) and stamps the route on its result.
+    void waitingReleasePostsTheEndRouteWithTheHoldBody()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+        QJsonObject session;
+        session.insert(QStringLiteral("id"), sessionId);
+        session.insert(QStringLiteral("state"), QStringLiteral("ENDING"));
+        const QByteArray endingBody = QJsonDocument(session).toJson(QJsonDocument::Compact);
+
+        EndReport boot;
+        boot.customerQuit = true;
+        boot.hasHold = true;
+        boot.hold = true;
+        boot.holdMinutes = -1;
+        boot.bootCancelMinimumDisclosed = true;
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 202;
+        fake->body = endingBody;
+
+        ControlPlaneResult captured;
+        bool called = false;
+        client.endSessionWithDelivery(sessionId, false, boot, EndDelivery::WaitingRelease,
+                                      [&](const ControlPlaneResult& result) {
+                                          captured = result;
+                                          called = true;
+                                      });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/") + sessionId
+                                     + QStringLiteral("/end"));
+        QVERIFY(!fake->paths.contains(QStringLiteral("/api/sessions/") + sessionId
+                                      + QStringLiteral("/end-before-stream")));
+        QCOMPARE(captured.delivery, EndDelivery::WaitingRelease);
+        const QJsonObject wire = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(wire.value(QStringLiteral("hold")).toBool(), true);
+        QCOMPARE(wire.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
+        QVERIFY(!wire.contains(QStringLiteral("hold_minutes")));
+        QVERIFY(!wire.contains(QStringLiteral("active_end_confirmed")));
+        QVERIFY(!wire.contains(QStringLiteral("hold_minimum_disclosed")));
+        QCOMPARE(ControlPlaneClient::classifyEndAnswer(sessionId, captured).kind,
+                 EndAnswerKind::Accepted);
+
+        // A queue wait is free: the same route with no boot marker, and 200 CANCELLED accepts.
+        EndReport queue = boot;
+        queue.bootCancelMinimumDisclosed = false;
+        fake->paths.clear();
+        fake->status = 200;
+        session.insert(QStringLiteral("state"), QStringLiteral("CANCELLED"));
+        fake->body = QJsonDocument(session).toJson(QJsonDocument::Compact);
+        called = false;
+        client.endSessionWithDelivery(sessionId, false, queue, EndDelivery::WaitingRelease,
+                                      [&](const ControlPlaneResult& result) {
+                                          captured = result;
+                                          called = true;
+                                      });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/") + sessionId
+                                     + QStringLiteral("/end"));
+        QVERIFY(!fake->paths.contains(QStringLiteral("/api/sessions/") + sessionId
+                                      + QStringLiteral("/end-before-stream")));
+        QCOMPARE(captured.delivery, EndDelivery::WaitingRelease);
+        const QJsonObject queueWire = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(queueWire.value(QStringLiteral("hold")).toBool(), true);
+        QVERIFY(!queueWire.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+        QVERIFY(!queueWire.contains(QStringLiteral("active_end_confirmed")));
+        QCOMPARE(ControlPlaneClient::classifyEndAnswer(sessionId, captured).kind,
+                 EndAnswerKind::Accepted);
     }
 };
 
