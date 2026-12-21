@@ -6399,6 +6399,237 @@ private slots:
         QCOMPARE(seathub::g_showEndChoiceCalls, questions + 1);
     }
 
+    /// ADR-0211 item 4a/5: an attached attempt whose strict Cancel the server confirmed has
+    /// already ended, so closing asks nothing and sends nothing; the session id stays for a
+    /// retried End.
+    void closingAfterAConfirmedCancelClosesAtOnceWithoutAQuestion()
+    {
+        SeatHubClient client;
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(200);
+
+        seathub::g_showEndChoiceCalls = 0;
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+
+        bool questionOpened = true;
+        QWindow* owner = nullptr;
+        QVERIFY(QMetaObject::invokeMethod(&client, "requestShellClose", Qt::DirectConnection,
+                                          Q_RETURN_ARG(bool, questionOpened),
+                                          Q_ARG(QWindow*, owner)));
+        QCOMPARE(questionOpened, false);
+        bool accepted = false;
+        QVERIFY(evaluateShellClose(client, &accepted));
+        QCOMPARE(accepted, true);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    /// LEARNINGS 592: every setter of m_sessionEnded gets its own close assertion. A pre-engine
+    /// interrupt, a pre-stream engine stage failure, a terminal session read, a start-refused
+    /// pairing completion and a pairing failure all end the attempt; closing asks nothing.
+    void closingAfterEachEndedSetterPathClosesAtOnceWithoutAQuestion()
+    {
+        // 1. interrupt() before any engine (endAttachedSessionBeforeStream, setter 1596).
+        {
+            SeatHubClient client;
+            beginStagedSession(client);
+            QVERIFY2(!QTest::currentTestFailed(), "interrupt pre-engine");
+            seathub::g_showEndChoiceCalls = 0;
+            client.interrupt();
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+            QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+            bool questionOpened = true;
+            QWindow* owner = nullptr;
+            QVERIFY(QMetaObject::invokeMethod(&client, "requestShellClose", Qt::DirectConnection,
+                                              Q_RETURN_ARG(bool, questionOpened),
+                                              Q_ARG(QWindow*, owner)));
+            QCOMPARE(questionOpened, false);
+            QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+            bool accepted = false;
+            QVERIFY(evaluateShellClose(client, &accepted));
+            QCOMPARE(accepted, true);
+        }
+        // 2. an engine stage failure while connecting (setter 5356).
+        {
+            FakeEngineSession engine;
+            SeatHubClient client;
+            client.session()->attachSession(&engine);
+            beginStagedSession(client);
+            QVERIFY2(!QTest::currentTestFailed(), "stage failure");
+            seathub::g_showEndChoiceCalls = 0;
+            emit engine.stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+            QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+            bool questionOpened = true;
+            QWindow* owner = nullptr;
+            QVERIFY(QMetaObject::invokeMethod(&client, "requestShellClose", Qt::DirectConnection,
+                                              Q_RETURN_ARG(bool, questionOpened),
+                                              Q_ARG(QWindow*, owner)));
+            QCOMPARE(questionOpened, false);
+            QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+            bool accepted = false;
+            QVERIFY(evaluateShellClose(client, &accepted));
+            QCOMPARE(accepted, true);
+            client.session()->attachSession(nullptr);
+        }
+        // 3. a terminal session frame while connecting (setter 6004).
+        {
+            SeatHubClient client;
+            beginStagedSession(client);
+            QVERIFY2(!QTest::currentTestFailed(), "terminal frame");
+            seathub::g_showEndChoiceCalls = 0;
+            SessionInfo over = sessionIn(QStringLiteral("CANCELLED"));
+            over.endReason = QStringLiteral("CUSTOMER_ENDED");
+            report(client, over);
+            QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+            bool questionOpened = true;
+            QWindow* owner = nullptr;
+            QVERIFY(QMetaObject::invokeMethod(&client, "requestShellClose", Qt::DirectConnection,
+                                              Q_RETURN_ARG(bool, questionOpened),
+                                              Q_ARG(QWindow*, owner)));
+            QCOMPARE(questionOpened, false);
+            QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+            bool accepted = false;
+            QVERIFY(evaluateShellClose(client, &accepted));
+            QCOMPARE(accepted, true);
+        }
+        // 4. pairing completes with no engine attached (setter 6641).
+        {
+            SeatHubClient client;
+            beginStagedSession(client);
+            QVERIFY2(!QTest::currentTestFailed(), "pairing completion without engine");
+            seathub::g_showEndChoiceCalls = 0;
+            emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+            QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+            bool questionOpened = true;
+            QWindow* owner = nullptr;
+            QVERIFY(QMetaObject::invokeMethod(&client, "requestShellClose", Qt::DirectConnection,
+                                              Q_RETURN_ARG(bool, questionOpened),
+                                              Q_ARG(QWindow*, owner)));
+            QCOMPARE(questionOpened, false);
+            QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+            bool accepted = false;
+            QVERIFY(evaluateShellClose(client, &accepted));
+            QCOMPARE(accepted, true);
+        }
+        // 5. pairing failed while connecting (setter 6846).
+        {
+            SeatHubClient client;
+            beginStagedSession(client);
+            QVERIFY2(!QTest::currentTestFailed(), "pairing failed");
+            seathub::g_showEndChoiceCalls = 0;
+            emit client.pairing()->pairingFailed(
+                SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+            QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+            bool questionOpened = true;
+            QWindow* owner = nullptr;
+            QVERIFY(QMetaObject::invokeMethod(&client, "requestShellClose", Qt::DirectConnection,
+                                              Q_RETURN_ARG(bool, questionOpened),
+                                              Q_ARG(QWindow*, owner)));
+            QCOMPARE(questionOpened, false);
+            QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+            bool accepted = false;
+            QVERIFY(evaluateShellClose(client, &accepted));
+            QCOMPARE(accepted, true);
+        }
+    }
+
+    /// While a live wait or stream is attached closing still asks; after a Cancel a fresh Play
+    /// into Connecting asks again (beginSession resets the ended state).
+    void closingWhileLiveStillAsksAndANewPlayAfterACancelAsksAgain()
+    {
+        {
+            // Live wait: still asks (no engine attached: the Qt-owner question).
+            SeatHubClient client;
+            beginStagedSession(client);
+            QVERIFY2(!QTest::currentTestFailed(), "live wait");
+            const int questions = seathub::g_showEndChoiceCalls;
+            bool accepted = true;
+            QVERIFY(evaluateShellClose(client, &accepted));
+            QCOMPARE(accepted, false);
+            QCOMPARE(seathub::g_showEndChoiceCalls, questions + 1);
+            seathub::dismissEndChoice();
+        }
+        {
+            // Live stream: still asks through the attached engine.
+            SeatHubClient client;
+            auto* engine = new FakeEngineSession;
+            WalletTicks ticks;
+            beginStreaming(client, engine, &ticks, 10, 10);
+            QVERIFY2(!QTest::currentTestFailed(), "live stream");
+            const int engineRequests = engine->endChoiceRequests.load();
+            bool accepted = true;
+            QVERIFY(evaluateShellClose(client, &accepted));
+            QCOMPARE(accepted, false);
+            QCOMPARE(engine->endChoiceRequests.load(), engineRequests + 1);
+            endStreaming(client, engine);
+        }
+        {
+            // Cancel, then a fresh Play into Connecting: the close asks again.
+            SeatHubClient client;
+            beginStagedSession(client);
+            QVERIFY2(!QTest::currentTestFailed(), "new play after cancel");
+            m_fake->answerCancel(200);
+            client.cancelConnecting(nullptr);
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+            QCOMPARE(client.attachedSessionId(), QStringLiteral("s-stages"));
+
+            m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-next\"}"));
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                       QStringLiteral("SH-2K2XQ1")));
+            m_fake->answerSession(QStringLiteral("s-next"), QStringLiteral("PREPARING"), QString(),
+                                  0, QString(), QString(), QStringLiteral("fast"));
+            client.start();
+            QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-next"), 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+
+            const int questions = seathub::g_showEndChoiceCalls;
+            bool accepted = true;
+            QVERIFY(evaluateShellClose(client, &accepted));
+            QCOMPARE(accepted, false);
+            QCOMPARE(seathub::g_showEndChoiceCalls, questions + 1);
+            seathub::dismissEndChoice();
+        }
+    }
+
+    /// After the server confirmed the customer's End, the attempt is over: closing sends no
+    /// question and no second End.
+    void closingAfterAConfirmedEndClosesAtOnceWithoutAQuestion()
+    {
+        const QString endPath = QStringLiteral("/api/sessions/s-live/end");
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        WalletTicks ticks;
+        beginStreaming(client, engine, &ticks, 10, 10);
+        QVERIFY(!QTest::currentTestFailed());
+        client.teardown()->setVerifyIntervalMs(1);
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("CANCELLED"),
+                              QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerEnd(200);
+        seathub::g_showEndChoiceCalls = 0;
+
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, true});
+        QTRY_VERIFY_WITH_TIMEOUT(!m_fake->bodiesFor(endPath).isEmpty(), 30000);
+        emit engine->sessionFinished(0);
+        emit engine->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
+
+        bool questionOpened = true;
+        QWindow* owner = nullptr;
+        QVERIFY(QMetaObject::invokeMethod(&client, "requestShellClose", Qt::DirectConnection,
+                                          Q_RETURN_ARG(bool, questionOpened),
+                                          Q_ARG(QWindow*, owner)));
+        QCOMPARE(questionOpened, false);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QCOMPARE(m_fake->bodiesFor(endPath).size(), 1);
+        endStreaming(client, engine);
+    }
+
     void everyMethodQmlCallsOnSeatHubIsPubliclyInvokable()
     {
         // 0.1.41 defect: `inControlPlaneSession()` was Q_INVOKABLE in SeatHubClient's private
@@ -8618,6 +8849,7 @@ private slots:
         QTest::newRow("shortfall") << "shortfall" << "Unpaid minutes";
         QTest::newRow("held_return") << "held_return" << "Minutes returned";
         QTest::newRow("hold_debit") << "hold_debit" << "Held the PC";
+        QTest::newRow("cancel_minimum_debit") << "cancel_minimum_debit" << "Cancel minimum";
         // The deck has no word for a kind it does not list, and a guess would be an invented string.
         QTest::newRow("a kind the deck does not list") << "chargeback" << "";
     }
@@ -10030,6 +10262,114 @@ private slots:
                  "a fast Cancel carries no boot Cancel marker");
     }
 
+    /// ADR-0211 item 4a (copy.md:715-718): once RentaPC's own pairing completed, a queue or fast
+    /// start takes the same disclosed Cancel confirmation as a boot start. The confirmation is
+    /// bound to the shown attempt and posts `/cancel` with the real marker; nothing is sent before
+    /// it, and a stale attempt sends nothing.
+    void pairedQueueAndFastConfirmationsSendOneMarkedStrictCancel()
+    {
+        for (const QString& path : { QStringLiteral("queue"), QStringLiteral("fast") }) {
+            SeatHubClient client;
+            reachConnectingWithStartPath(client, path);
+            QVERIFY2(!QTest::currentTestFailed(), qPrintable(path));
+            m_fake->answerCancel(200);
+
+            QVERIFY2(client.metaObject()->indexOfProperty("renterPaired") >= 0,
+                     "QML reads renterPaired, so it must be a Q_PROPERTY");
+            QVERIFY2(!client.property("renterPaired").toBool(), qPrintable(path));
+
+            // RentaPC's own pairing completes for this live attempt (no engine attached here, so
+            // the attempt stays attached until the server answers any request).
+            emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+            QVERIFY2(client.property("renterPaired").toBool(), qPrintable(path));
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+
+            // A confirmation for another attempt sends nothing and writes no record.
+            client.confirmBootCancel(nullptr, QStringLiteral("s-other"));
+
+            // The shown attempt's confirmation journals the marked Cancel and posts it once.
+            const QString journal =
+                QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                    .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                             "s-hold.json"));
+            m_fake->holdNextCancelAnswer();
+            client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+            QTRY_VERIFY_WITH_TIMEOUT(
+                m_fake->countOfPathEndingWith(QStringLiteral("/cancel")) == 1, 15000);
+            QVERIFY2(QFile::exists(journal), qPrintable(path));
+            const QJsonObject record = QJsonDocument::fromJson(readAll(journal)).object();
+            QCOMPARE(record.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
+            const QJsonObject sent = QJsonDocument::fromJson(
+                                         m_fake->bodyFor(
+                                             QStringLiteral("/api/sessions/s-hold/cancel")))
+                                         .object();
+            QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
+            QCOMPARE(sent.size(), 1);
+            m_fake->releaseHeldCancel(200);
+            // The confirmed answer retires the journal record before the next client launches
+            // (a fresh client's launch drain must not replay this attempt's record).
+            QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+        }
+    }
+
+    /// ADR-0211 item 4a: renterPaired is false at Play, true after the live pairing, and cleared by
+    /// a session read before READY (the READY-timeout retry), resetConnecting and a new beginSession.
+    void renterPairedFollowsTheLivePairingAndClearsBeforeReadyOrOnReset()
+    {
+        {
+            FakeEngineSession engine;
+            SeatHubClient client;
+            reachConnectingWithStartPath(client, QStringLiteral("queue"));
+            QVERIFY2(!QTest::currentTestFailed(), "reach connecting");
+            QVERIFY(client.metaObject()->indexOfProperty("renterPaired") >= 0);
+            QVERIFY(!client.property("renterPaired").toBool());
+
+            client.session()->attachSession(&engine);
+            emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+            QVERIFY(client.property("renterPaired").toBool());
+
+            // READY keeps it; a read that moves the session back before READY clears it.
+            report(client, sessionIn(QStringLiteral("READY"), QStringLiteral("s-hold")));
+            QVERIFY(client.property("renterPaired").toBool());
+            report(client, sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-hold")));
+            QVERIFY(!client.property("renterPaired").toBool());
+        }
+        {
+            FakeEngineSession engine;
+            SeatHubClient client;
+            reachConnectingWithStartPath(client, QStringLiteral("queue"));
+            QVERIFY2(!QTest::currentTestFailed(), "reach connecting second block");
+            client.session()->attachSession(&engine);
+            emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+            QVERIFY(client.property("renterPaired").toBool());
+            report(client, sessionIn(QStringLiteral("ALLOCATED"), QStringLiteral("s-hold")));
+            QVERIFY(!client.property("renterPaired").toBool());
+        }
+        {
+            // resetConnecting (the pre-engine interrupt path) clears it too.
+            SeatHubClient client;
+            reachConnectingWithStartPath(client, QStringLiteral("queue"));
+            QVERIFY2(!QTest::currentTestFailed(), "reach connecting third block");
+            emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+            QVERIFY(client.property("renterPaired").toBool());
+            client.interrupt();
+            QVERIFY(!client.property("renterPaired").toBool());
+        }
+        {
+            // A new Play's beginSession starts with no pairing yet.
+            FakeEngineSession engine;
+            SeatHubClient client;
+            reachConnectingWithStartPath(client, QStringLiteral("queue"));
+            QVERIFY2(!QTest::currentTestFailed(), "reach connecting fourth block");
+            client.session()->attachSession(&engine);
+            emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+            QVERIFY(client.property("renterPaired").toBool());
+            client.beginSession(QStringLiteral("s-next"));
+            QVERIFY(!client.property("renterPaired").toBool());
+            QCOMPARE(client.attachedSessionId(), QStringLiteral("s-next"));
+        }
+    }
+
     void homeEndHoldSendsOnlyTheHoldRoute()
     {
         SeatHubClient client;
@@ -10052,6 +10392,163 @@ private slots:
                        && path.endsWith(QStringLiteral("/end"))),
                      "End hold must never post a session End");
         }
+        const QJsonObject body = QJsonDocument::fromJson(
+                                     m_fake->bodyFor(QStringLiteral("/api/holds/h-1111/end")))
+                                     .object();
+        QVERIFY2(!body.contains(QStringLiteral("cancel_minimum_disclosed")),
+                 "an ordinary End hold sends no disclosure marker");
+    }
+
+    /// ADR-0211 item 4b (contract 3.67.0): the account frame's
+    /// `return_hold.cancel_minimum_applies` decides the Home End hold popup. Absent and false read
+    /// false, true reads true, and a frame that changes only the flag still emits returnHoldChanged.
+    void returnHoldFlagFollowsTheAccountFrameAndEmitsOnFlagOnlyChange()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY2(client.metaObject()->indexOfProperty("returnHoldCancelMinimum") >= 0,
+                 "QML reads returnHoldCancelMinimum, so it must be a Q_PROPERTY");
+        QVERIFY2(client.metaObject()->indexOfProperty("returnHoldId") >= 0,
+                 "QML reads returnHoldId, so it must be a Q_PROPERTY");
+
+        // The 3.67.0 served CustomerReturnHold shape (docs/spec/openapi.yaml:8683-8717).
+        auto frame = [](const QString& holdId, const QByteArray& flagField) {
+            return QByteArrayLiteral("event: account.state\ndata: {\"topic\":\"account:acc-1\","
+                                     "\"at\":\"2026-12-20T00:00:00Z\",\"account\":{"
+                                     "\"wallet\":{\"balance_minutes\":90},"
+                                     "\"live_session_id\":\"\",\"open_topup_notice\":null,"
+                                     "\"signup_stage\":\"complete\",\"return_hold\":{"
+                                     "\"hold_id\":\"")
+                   + holdId.toUtf8()
+                   + QByteArrayLiteral("\",\"kind\":\"charged\","
+                                       "\"expires_at\":\"2026-12-21T00:00:00Z\",\"paused\":false")
+                   + flagField + QByteArrayLiteral("}}}\n\n");
+        };
+        const QByteArray absent = frame(QStringLiteral("h-1"), QByteArray());
+        const QByteArray falseFlag =
+            frame(QStringLiteral("h-1"), QByteArrayLiteral(",\"cancel_minimum_applies\":false"));
+        const QByteArray trueFlag =
+            frame(QStringLiteral("h-1"), QByteArrayLiteral(",\"cancel_minimum_applies\":true"));
+
+        client.sse()->feed(absent);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("returnHoldId").toString(),
+                                  QStringLiteral("h-1"), 15000);
+        QCOMPARE(client.property("returnHoldCancelMinimum").toBool(), false);
+
+        client.sse()->feed(falseFlag);
+        QTest::qWait(100);
+        QCOMPARE(client.property("returnHoldCancelMinimum").toBool(), false);
+
+        QSignalSpy holdSpy(&client, &SeatHubClient::returnHoldChanged);
+        client.sse()->feed(trueFlag);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("returnHoldCancelMinimum").toBool(), true, 15000);
+        QVERIFY2(holdSpy.count() >= 1,
+                 "a frame that changes only cancel_minimum_applies must emit returnHoldChanged");
+
+        holdSpy.clear();
+        client.sse()->feed(falseFlag);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("returnHoldCancelMinimum").toBool(), false, 15000);
+        QVERIFY2(holdSpy.count() >= 1, "clearing the flag emits returnHoldChanged");
+
+        // An unchanged frame emits nothing.
+        holdSpy.clear();
+        client.sse()->feed(falseFlag);
+        QTest::qWait(150);
+        QCOMPARE(holdSpy.count(), 0);
+    }
+
+    /// ADR-0211 item 4b: the disclosed End hold sends `{"cancel_minimum_disclosed":true}` once for
+    /// the shown hold only: a replaced hold, a cleared flag and a signed-out client send nothing.
+    void endHoldDisclosedSendsConsentOnlyForTheShownHold()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY2(client.metaObject()->indexOfProperty("returnHoldCancelMinimum") >= 0,
+                 "QML reads returnHoldCancelMinimum, so it must be a Q_PROPERTY");
+        QVERIFY2(client.metaObject()->indexOfProperty("returnHoldId") >= 0,
+                 "QML reads returnHoldId, so it must be a Q_PROPERTY");
+
+        auto feedHold = [&client](const QString& holdId, bool flag) {
+            const QByteArray data =
+                QByteArrayLiteral("event: account.state\ndata: {\"topic\":\"account:acc-1\","
+                                  "\"at\":\"2026-12-20T00:00:00Z\",\"account\":{"
+                                  "\"wallet\":{\"balance_minutes\":90},"
+                                  "\"live_session_id\":\"\",\"open_topup_notice\":null,"
+                                  "\"signup_stage\":\"complete\",\"return_hold\":{"
+                                  "\"hold_id\":\"")
+                + holdId.toUtf8()
+                + QByteArrayLiteral("\",\"kind\":\"charged\","
+                                    "\"expires_at\":\"2026-12-21T00:00:00Z\",\"paused\":false,"
+                                    "\"cancel_minimum_applies\":")
+                + (flag ? "true" : "false") + QByteArrayLiteral("}}}\n\n");
+            client.sse()->feed(data);
+        };
+        auto holdEndCount = [this]() {
+            int count = 0;
+            for (const QString& path : m_fake->requestPaths()) {
+                if (path.startsWith(QStringLiteral("/api/holds/"))
+                    && path.endsWith(QStringLiteral("/end"))) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        feedHold(QStringLiteral("h-1"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(client.property("returnHoldCancelMinimum").toBool(), 15000);
+        QCOMPARE(client.property("returnHoldId").toString(), QStringLiteral("h-1"));
+
+        // The matching hold with the flag sends one disclosed POST and no session /end.
+        m_fake->answerEndHold(204);
+        QVERIFY2(QMetaObject::invokeMethod(&client, "endHoldDisclosed", Qt::DirectConnection,
+                                           Q_ARG(QString, QStringLiteral("h-1"))),
+                 "endHoldDisclosed must be a public Q_INVOKABLE (QML calls it)");
+        QTRY_COMPARE_WITH_TIMEOUT(holdEndCount(), 1, 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1/end")), 1);
+        const QJsonObject sent = QJsonDocument::fromJson(
+                                     m_fake->bodyFor(QStringLiteral("/api/holds/h-1/end")))
+                                     .object();
+        QCOMPARE(sent.value(QStringLiteral("cancel_minimum_disclosed")), QJsonValue(true));
+        QCOMPARE(sent.size(), 1);
+        for (const QString& path : m_fake->requestPaths()) {
+            QVERIFY2(!(path.startsWith(QStringLiteral("/api/sessions/"))
+                       && path.endsWith(QStringLiteral("/end"))),
+                     "End hold must never post a session End");
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasReturnHold(), 15000);
+
+        // A replaced hold: the old id never sends.
+        feedHold(QStringLiteral("h-2"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("returnHoldId").toString(),
+                                  QStringLiteral("h-2"), 15000);
+        int before = holdEndCount();
+        QVERIFY(QMetaObject::invokeMethod(&client, "endHoldDisclosed", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("h-1"))));
+        QTest::qWait(200);
+        QCOMPARE(holdEndCount(), before);
+
+        // A flag that went false: no consent, nothing sent.
+        feedHold(QStringLiteral("h-2"), false);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("returnHoldCancelMinimum").toBool(), false, 15000);
+        before = holdEndCount();
+        QVERIFY(QMetaObject::invokeMethod(&client, "endHoldDisclosed", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("h-2"))));
+        QTest::qWait(200);
+        QCOMPARE(holdEndCount(), before);
+
+        // Signed out: nothing sent even for a previously disclosed hold.
+        feedHold(QStringLiteral("h-3"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(client.property("returnHoldCancelMinimum").toBool(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("returnHoldId").toString(),
+                                  QStringLiteral("h-3"), 15000);
+        client.signOut();
+        before = holdEndCount();
+        QVERIFY(QMetaObject::invokeMethod(&client, "endHoldDisclosed", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("h-3"))));
+        QTest::qWait(200);
+        QCOMPARE(holdEndCount(), before);
     }
 
     void aResumeRefusalNeverStartsAnOrdinaryPlayOrEnd()
@@ -17430,10 +17927,10 @@ private slots:
             int retryAfterSeconds;
         };
         const Case cases[] = {
-            { "Your PC is still on. Play reopens in 30 seconds.",
-              "جهازك لا يزال قيد التشغيل. يمكنك البدء مرة أخرى خلال 30 ثانية.", 30 },
-            { "Your PC is still on. Play reopens in 5 minutes.",
-              "جهازك لا يزال قيد التشغيل. يمكنك البدء مرة أخرى خلال 5 دقيقة.", 300 },
+            { "Play reopens in 30 seconds.",
+              "يمكنك البدء مرة أخرى خلال 30 ثانية.", 30 },
+            { "Play reopens in 5 minutes.",
+              "يمكنك البدء مرة أخرى خلال 5 دقيقة.", 300 },
             { "Too many stops in a row. Play reopens in 10 minutes.",
               "أوقفت الطلب مرات كثيرة متتالية. يمكنك البدء مرة أخرى خلال 10 دقيقة.", 600 },
         };

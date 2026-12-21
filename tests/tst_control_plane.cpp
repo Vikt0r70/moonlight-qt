@@ -1398,6 +1398,40 @@ private slots:
         QVERIFY(outcome == ControlPlaneClient::EndHoldOutcome::Ended);
         QCOMPARE(fake->paths, QStringList{QStringLiteral("/api/holds/h-1111/end")});
         QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        // The ordinary End hold posts no consent marker (the contract body is optional).
+        QCOMPARE(fake->lastBody, QByteArrayLiteral("{}"));
+        QVERIFY(!fake->lastBody.contains("cancel_minimum_disclosed"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.contains(QStringLiteral("/api/sessions/")),
+                     "End hold must never post a session End");
+        }
+    }
+
+    // ADR-0211 item 4b (contract 3.67.0): the disclosed End hold carries the one optional marker.
+    void endHoldDisclosedCarriesTheConsentMarker()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 204;
+        fake->body = QByteArray();
+
+        bool called = false;
+        ControlPlaneClient::EndHoldOutcome outcome = ControlPlaneClient::EndHoldOutcome::Failed;
+        client.endHold(QStringLiteral("h-1111"),
+                       [&](ControlPlaneClient::EndHoldOutcome answer, const QString& error,
+                           const QString& reference) {
+                           Q_UNUSED(error);
+                           Q_UNUSED(reference);
+                           outcome = answer;
+                           called = true;
+                       },
+                       true);
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == ControlPlaneClient::EndHoldOutcome::Ended);
+        QCOMPARE(fake->paths, QStringList{QStringLiteral("/api/holds/h-1111/end")});
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        QCOMPARE(fake->lastBody, QByteArrayLiteral("{\"cancel_minimum_disclosed\":true}"));
         for (const QString& path : fake->paths) {
             QVERIFY2(!path.contains(QStringLiteral("/api/sessions/")),
                      "End hold must never post a session End");
@@ -2179,7 +2213,7 @@ private slots:
     {
         const QByteArray body = QByteArrayLiteral(
             "{\"status_code\":409,\"status\":false,"
-            "\"error\":\"Your PC is still on. Play reopens in 30 seconds.\","
+            "\"error\":\"Play reopens in 30 seconds.\","
             "\"reference\":\"SH-9K2XQ1\",\"failure\":\"PLAY_COOLDOWN\","
             "\"retry_after_seconds\":30}");
         const ControlPlaneResult refused = ControlPlaneClient::classify(409, body);
@@ -2187,8 +2221,7 @@ private slots:
         QCOMPARE(refused.statusCode, 409);
         QCOMPARE(refused.failure, QStringLiteral("PLAY_COOLDOWN"));
         QCOMPARE(refused.retryAfterSeconds, 30);
-        QCOMPARE(refused.error,
-                 QStringLiteral("Your PC is still on. Play reopens in 30 seconds."));
+        QCOMPARE(refused.error, QStringLiteral("Play reopens in 30 seconds."));
         QCOMPARE(refused.reference, QStringLiteral("SH-9K2XQ1"));
 
         // A cooldown body with no `retry_after_seconds` is still the refusal, with no length; every

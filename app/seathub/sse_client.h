@@ -40,6 +40,9 @@ struct ReturnHoldInfo
     QString kind;
     QString expiresAt;
     bool paused = false;
+    /// 3.67.0/ADR-0211 item 4b: true when the customer's End of this converted hold qualifies
+    /// for the 5-minute Cancel minimum. Optional; absent reads false.
+    bool cancelMinimumApplies = false;
 };
 
 /// `AccountStateEvent.account` (`docs/spec/openapi.yaml`): the `account:{user_id}` topic's

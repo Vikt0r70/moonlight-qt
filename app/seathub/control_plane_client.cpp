@@ -1892,13 +1892,21 @@ void ControlPlaneClient::cancelSession(const QString& sessionId, CancelCallback 
          });
 }
 
-void ControlPlaneClient::endHold(const QString& holdId, EndHoldCallback callback)
+void ControlPlaneClient::endHold(const QString& holdId, EndHoldCallback callback,
+                                 bool cancelMinimumDisclosed)
 {
     // ADR-0187 AD-2: only the hold route. Ending the hold never ends a session and never releases
-    // anything but the hold itself.
+    // anything but the hold itself. Contract 3.67.0 (ADR-0211 item 4b): the disclosed consent body
+    // is the one optional marker; the ordinary End hold stays bodyless.
     const QString path = QStringLiteral("/api/holds/") + encodedPathSegment(holdId)
                          + QStringLiteral("/end");
-    send(QStringLiteral("POST"), path, QByteArray(), true,
+    QByteArray body;
+    if (cancelMinimumDisclosed) {
+        QJsonObject marker;
+        marker.insert(QStringLiteral("cancel_minimum_disclosed"), true);
+        body = QJsonDocument(marker).toJson(QJsonDocument::Compact);
+    }
+    send(QStringLiteral("POST"), path, body, true,
          [callback](const ControlPlaneResult& result) {
              if (!callback) {
                  return;

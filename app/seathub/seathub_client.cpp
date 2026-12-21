@@ -244,7 +244,7 @@ QString arabicPlayCooldownSentence(const QString& english, int retryAfterSeconds
             .arg(count)
             .arg(unit);
     }
-    return QStringLiteral("جهازك لا يزال قيد التشغيل. يمكنك البدء مرة أخرى خلال %1 %2.")
+    return QStringLiteral("يمكنك البدء مرة أخرى خلال %1 %2.")
         .arg(count)
         .arg(unit);
 }
@@ -1123,6 +1123,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // dismissed before any per-attempt flag is cleared. Nothing from it may bleed into this Play.
     seathub::dismissEndChoice();
     setAttachedSessionEnded(false);
+    setRenterPaired(false);
     m_attemptEndedByCancel = false; // 04-29 (D1): a new attempt was not ended by a Cancel.
     m_cancelRequested = false; // CR-01: a new attempt starts un-cancelled.
     m_cancelStopRequested = false; // CR-01/WR-01: and its engine has not been stopped yet.
@@ -1367,6 +1368,15 @@ void SeatHubClient::setAttachedSession(const QString& sessionId)
 void SeatHubClient::setAttachedSessionEnded(bool ended)
 {
     m_sessionEnded = ended;
+}
+
+void SeatHubClient::setRenterPaired(bool paired)
+{
+    if (m_renterPaired == paired) {
+        return;
+    }
+    m_renterPaired = paired;
+    emit renterPairedChanged();
 }
 
 void SeatHubClient::interruptCancelledEngine()
@@ -3134,6 +3144,8 @@ void SeatHubClient::raiseConnectFailure(const SeatHubFailure& failure, const QSt
 
 void SeatHubClient::resetConnecting()
 {
+    // ADR-0211 item 4a: a new attempt has not paired yet.
+    setRenterPaired(false);
     // CUST-21: leaving connecting (a Cancel, a new attempt, a retry's own end) takes the place line
     // with it, and a new attempt starts a new wait. Before the guard below, because a place can be
     // showing while no stage is set.
@@ -3779,6 +3791,13 @@ bool SeatHubClient::requestShellClose(QWindow* owner)
     if (hasConfirmedWaitingHold()) {
         return false;
     }
+    // ADR-0211 item 4a/5: an attached attempt that already ended - a server-confirmed strict
+    // Cancel or End, a terminal read, or a pre-stream failure - has nothing left to ask about.
+    // A live wait or a live stream still asks through the one question below. Keep m_sessionId:
+    // a retried End still needs it.
+    if (m_sessionEnded && !(m_session && m_session->active())) {
+        return false;
+    }
     return requestEndChoice(owner);
 }
 
@@ -4002,10 +4021,11 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
 
 void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessionId)
 {
-    // 08-17 / B7: the boot warning's confirmation belongs to the attempt and start path it showed.
-    // Anything else returns before changing state, journalling or sending a request.
+    // 08-17 / B7 + ADR-0211 item 4a: the warning's confirmation belongs to the attempt it showed and
+    // to a start that takes it - a `boot` start, or a `fast`/`queue` start once RentaPC's own
+    // pairing completed. Anything else returns before changing state, journalling or sending.
     if (shownSessionId.isEmpty() || shownSessionId != m_sessionId
-        || m_startPath != QLatin1String("boot")) {
+        || !(m_startPath == QLatin1String("boot") || m_renterPaired)) {
         return;
     }
     if (!inControlPlaneSession()) {
@@ -4214,11 +4234,13 @@ void SeatHubClient::applyReturnHold(const ReturnHoldInfo& hold)
     const QString id = hold.holdId;
     const bool changed = id != m_returnHoldId || hold.kind != m_returnHoldKind
                          || hold.expiresAt != m_returnHoldExpiresAt
-                         || hold.paused != m_returnHoldPaused;
+                         || hold.paused != m_returnHoldPaused
+                         || hold.cancelMinimumApplies != m_returnHoldCancelMinimum;
     m_returnHoldId = id;
     m_returnHoldKind = hold.kind;
     m_returnHoldExpiresAt = hold.expiresAt;
     m_returnHoldPaused = hold.paused;
+    m_returnHoldCancelMinimum = hold.cancelMinimumApplies;
     if (!id.isEmpty()) {
         // The wait has converted: Home's hold card owns it now, with its own Resume and End hold,
         // so the pre-READY waiting view is over and a release there can never touch this hold.
@@ -4411,7 +4433,22 @@ void SeatHubClient::endHold()
     if (!m_signedIn || m_returnHoldId.isEmpty()) {
         return;
     }
-    const QString holdId = m_returnHoldId;
+    postEndHold(m_returnHoldId, false);
+}
+
+void SeatHubClient::endHoldDisclosed(const QString& shownHoldId)
+{
+    // ADR-0211 item 4b: the consent marker belongs to the hold the popup opened with, while that
+    // hold still carries the server's cancel_minimum_applies flag and the customer is signed in.
+    if (!m_signedIn || shownHoldId.isEmpty() || shownHoldId != m_returnHoldId
+        || !m_returnHoldCancelMinimum) {
+        return;
+    }
+    postEndHold(shownHoldId, true);
+}
+
+void SeatHubClient::postEndHold(const QString& holdId, bool cancelMinimumDisclosed)
+{
     // C-SAMEPLAY: End hold is the way out of a busy Resume's wait. The press is abandoned here, and
     // Home leaves the wait even before the server answers - including the first request still in
     // flight, whose answer the token bump then drops (04-30 T8, review BL-01/CR-02).
@@ -4448,7 +4485,8 @@ void SeatHubClient::endHold()
                 raiseFailure(SeatHubFailure::local(
                     QStringLiteral("We couldn't end this hold. Try again in a moment.")));
             });
-        });
+        },
+        cancelMinimumDisclosed);
 }
 
 QString SeatHubClient::signInFailureText(const ControlPlaneResult& result, QString* reference){
@@ -5954,6 +5992,12 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         m_startPath = session.startPath;
         emit startPathChanged();
     }
+    // ADR-0211 item 4a: a read that moves the session back before READY (the READY-timeout retry,
+    // or the initial allocation) means the attempt has no completed pairing for this assignment.
+    if (session.state == QLatin1String("REQUESTED") || session.state == QLatin1String("ALLOCATED")
+        || session.state == QLatin1String("PREPARING")) {
+        setRenterPaired(false);
+    }
     if (session.hasSeatHold) {
         setSeatHoldState(true, false, session.seatHoldMinutes, session.seatHoldNoLimit, QString(),
                          QString(), QString(), session.seatHoldBillingFrom);
@@ -6571,6 +6615,10 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
         qCInfo(seathubClient) << "ignoring a pairing result for a cancelled or ended attempt";
         return;
     }
+
+    // ADR-0211 item 4a: RentaPC's own pairing completed for this live attempt, so a fast or queue
+    // Cancel now takes the disclosed confirmation (the server may not have seen the event yet).
+    setRenterPaired(true);
 
     // Plan 09 (ADR-0072 item 2): the classification the seam reported for THIS handshake,
     // consumed here - one handshake, one classification, so neither handler can hand the other a

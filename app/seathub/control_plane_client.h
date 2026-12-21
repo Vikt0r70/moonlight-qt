@@ -821,8 +821,12 @@ public:
     enum class EndHoldOutcome { Ended, NotFound, Busy, Failed };
     using EndHoldCallback = std::function<void(EndHoldOutcome, const QString& error,
                                                const QString& reference)>;
-    /// `POST /api/holds/{hold_id}/end`, authenticated. Never posts a session `/end`.
-    void endHold(const QString& holdId, EndHoldCallback callback);
+    /// `POST /api/holds/{hold_id}/end`, authenticated. Never posts a session `/end`. Contract
+    /// 3.67.0: `cancelMinimumDisclosed` true (the customer confirmed the End hold popup carrying
+    /// the 5-minute minimum, ADR-0211 item 4b) posts `{"cancel_minimum_disclosed":true}`; false
+    /// keeps the ordinary bodyless request.
+    void endHold(const QString& holdId, EndHoldCallback callback,
+                 bool cancelMinimumDisclosed = false);
 
     /// 3.59.0 / ADR-0203 AD-8: keep this Play's seat. `POST /api/sessions/{session_id}/seat-hold`
     /// with the closed `SeatHoldRequest`: `{"minutes": 10|30|60}`, or `{"minutes": "no_limit"}`.

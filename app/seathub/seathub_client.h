@@ -206,6 +206,10 @@ class SeatHubClient : public QObject
     Q_PROPERTY(bool connectingFromHold READ connectingFromHold NOTIFY connectingFromHoldChanged)
     Q_PROPERTY(QString returnHoldKind READ returnHoldKind NOTIFY returnHoldChanged)
     Q_PROPERTY(bool returnHoldPaid READ returnHoldPaid NOTIFY returnHoldChanged)
+    // ADR-0211 item 4b (contract 3.67.0): the hold id the End hold popup snapshots, and whether
+    // that hold qualifies for the 5-minute minimum.
+    Q_PROPERTY(QString returnHoldId READ returnHoldId NOTIFY returnHoldChanged)
+    Q_PROPERTY(bool returnHoldCancelMinimum READ returnHoldCancelMinimum NOTIFY returnHoldChanged)
 
     Q_PROPERTY(int liveRetrySeconds READ liveRetrySeconds NOTIFY liveRetrySecondsChanged)
 
@@ -216,6 +220,10 @@ class SeatHubClient : public QObject
     /// `minutes` (0 under `noLimit`), `noLimit`, `text` and `textArabic` (the chosen length in the
     /// copy deck's words), `error`, `errorArabic` and `reference` (a refusal, shown on this screen).
     Q_PROPERTY(QString startPath READ startPath NOTIFY startPathChanged)
+    /// ADR-0211 item 4a: true once RentaPC's own pairing completed for the live attempt, so a fast
+    /// or queue start shows Cancel and takes the one Cancel confirmation. Cleared on a read before
+    /// READY (the READY-timeout retry), on resetConnecting and on a new beginSession.
+    Q_PROPERTY(bool renterPaired READ renterPaired NOTIFY renterPairedChanged)
     Q_PROPERTY(QVariantMap seatHold READ seatHold NOTIFY seatHoldChanged)
 
     /// H12 / ADR-0203 AM-4: the waiting seat the server still keeps for this account - a seat hold
@@ -519,8 +527,11 @@ public:
     bool connectingFromHold() const { return m_connectingFromHold; }
     QString returnHoldKind() const { return m_returnHoldKind; }
     bool returnHoldPaid() const { return m_returnHoldKind == QLatin1String("charged"); }
+    QString returnHoldId() const { return m_returnHoldId; }
+    bool returnHoldCancelMinimum() const { return m_returnHoldCancelMinimum; }
 
     QString startPath() const { return m_startPath; }
+    bool renterPaired() const { return m_renterPaired; }
     QVariantMap seatHold() const { return m_seatHold; }
     QVariantMap heldWait() const { return m_heldWait; }
 
@@ -539,6 +550,11 @@ public:
     Q_INVOKABLE void resumeHold();
     /// End the held PC from Home. Only `POST /api/holds/{id}/end`; never a session `/end`.
     Q_INVOKABLE void endHold();
+    /// ADR-0211 item 4b: End the held PC from the End hold popup that disclosed the 5-minute
+    /// minimum. Sent only while signed in, for the exact hold id the popup opened with and while
+    /// that hold still carries `cancel_minimum_applies`; posts the same hold route with
+    /// `{"cancel_minimum_disclosed": true}`.
+    Q_INVOKABLE void endHoldDisclosed(const QString& shownHoldId);
 
     /// H12 / ADR-0203 AM-4 / B3: release a waiting seat this device only recovered - the customer's
     /// own explicit `End hold` before READY. One owned-session End carrying `hold: true` for the
@@ -755,6 +771,8 @@ signals:
     void liveRetrySecondsChanged();
     // 3.59.0/ADR-0203 AD-8: the route the Play took and the seat the customer kept.
     void startPathChanged();
+    // ADR-0211 item 4a: RentaPC's own pairing completed for the attached attempt.
+    void renterPairedChanged();
     // 08-17 / B7: the attached attempt changed.
     void sessionIdChanged();
     void seatHoldChanged();
@@ -1072,6 +1090,9 @@ private:
     /// The one writer of `m_sessionId`, and of whether that session has ended.
     void setAttachedSession(const QString& sessionId);
     void setAttachedSessionEnded(bool ended);
+    /// ADR-0211 item 4a: the one writer of `m_renterPaired`, so `renterPairedChanged()` can never
+    /// be missed.
+    void setRenterPaired(bool paired);
     /// CR-01/WR-01: stop the cancelled attempt's engine at most once, whether the stop is reached
     /// from a stream start or from the `/cancel` answer. No-op when no engine is active.
     void interruptCancelledEngine();
@@ -1279,6 +1300,9 @@ private:
     /// The Resume press in progress is over (accepted, another answer, End hold, a sign-out): no
     /// repeat is pending, and the next press is a new request.
     void endResumeRepeat();
+    /// ADR-0211 item 4b: the shared End hold send for `endHold()` (unmarked) and
+    /// `endHoldDisclosed()` (the disclosed consent marker).
+    void postEndHold(const QString& holdId, bool cancelMinimumDisclosed);
     /// Turns an allocation result into a home state: a refusal is the empty state, an
     /// unreachable control plane is the offline state, and anything else is a real failure.
     void applyPlayFailure(const ControlPlaneResult& result);
@@ -1317,6 +1341,9 @@ private:
     QString m_queuePlaceTextArabic;
     /// 3.59.0/ADR-0203 AD-8: the session's own start path and the seat it keeps.
     QString m_startPath;
+    /// ADR-0211 item 4a: RentaPC's own pairing completed for the live attempt; cleared on a read
+    /// before READY, on resetConnecting and on a new beginSession.
+    bool m_renterPaired = false;
     QVariantMap m_seatHold;
     /// The session `m_seatHold.held` was confirmed for, so a seat left over from another attempt is
     /// never read as this one's (H12/T-08-22).
@@ -1783,6 +1810,8 @@ private:
     QString m_returnHoldKind;
     QString m_returnHoldExpiresAt;
     bool m_returnHoldPaused = false;
+    /// ADR-0211 item 4b: the account frame's `return_hold.cancel_minimum_applies`.
+    bool m_returnHoldCancelMinimum = false;
     /// The key for the one in-flight Resume press, kept for a transport retry or a `hold_busy`
     /// repeat (CR-01; 04-30 T8).
     QString m_resumeAttemptKey;

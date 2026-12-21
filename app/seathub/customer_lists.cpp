@@ -48,6 +48,8 @@ const EndReasonForm kLedgerKinds[] = {
     { "held_return", "Minutes returned" },
     // A charged hold's whole debit is its own row, never a streamed play or an adjustment.
     { "hold_debit", "Held the PC" },
+    // ADR-0211 item 4b (copy.md, Menu and profile): the Cancel minimum is its own row, never play time.
+    { "cancel_minimum_debit", "Cancel minimum" },
 };
 
 // `copy.md` § Menu and profile: a top-up's status in a row.

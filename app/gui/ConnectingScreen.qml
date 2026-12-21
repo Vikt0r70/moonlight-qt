@@ -394,15 +394,16 @@ Item {
             width: parent.width
             variant: "ghost"
             visible: !root.failed && !root.resumeFromHold && !root.passiveWait
-                     && root.startPath !== "fast"
+                     && (root.startPath !== "fast" || root.client.renterPaired)
             enabled: !root.seatHoldBusy
             text: qsTr("Cancel")
 
-            // ADR-0187 AD-1: a strict cancel before the engine, not the End question. A `boot` start
-            // has already spent the wake, so it asks first; a `queue` start and a fast start send at
-            // once (ADR-0203 AD-8, copy.md § Play flow).
+            // ADR-0187 AD-1 + ADR-0211 item 4a: a strict cancel before the engine, not the End
+            // question. A `boot` start has already spent the wake, and a `fast`/`queue` start once
+            // RentaPC's own pairing completed, ask first; an unpaired `queue` or `fast` start sends
+            // at once (ADR-0203 AD-8, copy.md § Play flow).
             onClicked: {
-                if (root.startPath === "boot") {
+                if (root.startPath === "boot" || root.client.renterPaired) {
                     bootCancelWarning.shownSessionId = root.client.sessionId
                                                        ? String(root.client.sessionId) : "";
                     bootCancelWarning.open();
@@ -612,6 +613,33 @@ Item {
                 objectName: "bootCancelWarningLineArabic"
                 width: parent.width
                 text: qsTr("ستفقد مقعدك. سيتم خصم 5 دقائق من رصيدك، في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق يغلقه لمدة 10 دقائق.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            // ADR-0211 item 4a (copy.md:716-717): the waiver line, EN then AR in the same
+            // non-mirrored LTR layout (ADR-0043).
+            Text {
+                objectName: "bootCancelWaiverLine"
+                width: parent.width
+                text: qsTr("If we detect the PC could not start your stream, you are not charged.")
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "bootCancelWaiverLineArabic"
+                width: parent.width
+                text: qsTr("إذا رصدنا تعذّر بدء البث على الجهاز، فلن يتم خصم أي مبلغ.")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignLeft

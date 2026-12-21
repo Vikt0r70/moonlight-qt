@@ -196,6 +196,8 @@ QObject* itemNamed(QObject* root, const QString& name);
 QQuickItem* popupContent(QObject* root, const QString& popupName);
 bool pressEndHoldThroughThePopup(QObject* screen, QObject* endHoldButton);
 bool waitForBool(QObject* item, const char* name, bool expected);
+QString bilingualActionProblem(QObject* button, const QString& english, const QString& arabic,
+                               const QString& arabicFamily);
 
 QObject* findVisibleTextItem(QObject* root, const QString& text)
 {
@@ -398,6 +400,10 @@ class FakeShellClient : public QObject
     // ADR-0187 AD-2: the held PC. Default false, like the real facade with no hold.
     Q_PROPERTY(bool hasReturnHold READ hasReturnHold NOTIFY returnHoldChanged)
     Q_PROPERTY(bool returnHoldPaid READ returnHoldPaid NOTIFY returnHoldChanged)
+    // ADR-0211 item 4b: the hold id the popup snapshots, and whether the hold qualifies for the
+    // 5-minute minimum.
+    Q_PROPERTY(QString returnHoldId READ returnHoldId NOTIFY returnHoldChanged)
+    Q_PROPERTY(bool returnHoldCancelMinimum READ returnHoldCancelMinimum NOTIFY returnHoldChanged)
     // ADR-0187 AD-1: the unconfirmed-Cancel line's live state, mirroring the facade property.
     Q_PROPERTY(bool cancelUnconfirmed READ cancelUnconfirmed WRITE setCancelUnconfirmed NOTIFY cancelUnconfirmedChanged)
     // 04-28 / ADR-0189 AD-3: whether the attempt now on Connecting began as a Resume. Connecting
@@ -406,6 +412,7 @@ class FakeShellClient : public QObject
     // 08-04 T1 / ADR-0203 AD-8: the Play's own route (`fast`, `boot`, `queue`, or empty until the
     // session read lands) and the seat it keeps. Connecting decides its controls from these two.
     Q_PROPERTY(QString startPath READ startPath NOTIFY startPathChanged)
+    Q_PROPERTY(bool renterPaired READ renterPaired NOTIFY renterPairedChanged)
     Q_PROPERTY(QVariantMap seatHold READ seatHold NOTIFY seatHoldChanged)
     // 08-17 / B7: the attempt the screen shows, and a recovered wait's own map, as the real facade
     // reports them. Every confirmation popup snapshots what it showed and hands it back on confirm.
@@ -427,6 +434,24 @@ public:
         m_returnHoldPaid = paid;
         emit returnHoldChanged();
     }
+    QString returnHoldId() const { return m_returnHoldId; }
+    void setReturnHoldId(const QString& id)
+    {
+        if (m_returnHoldId == id) {
+            return;
+        }
+        m_returnHoldId = id;
+        emit returnHoldChanged();
+    }
+    bool returnHoldCancelMinimum() const { return m_returnHoldCancelMinimum; }
+    void setReturnHoldCancelMinimum(bool applies)
+    {
+        if (m_returnHoldCancelMinimum == applies) {
+            return;
+        }
+        m_returnHoldCancelMinimum = applies;
+        emit returnHoldChanged();
+    }
     bool connectingFromHold() const { return m_connectingFromHold; }
     void setConnectingFromHold(bool fromHold)
     {
@@ -444,6 +469,15 @@ public:
         }
         m_startPath = path;
         emit startPathChanged();
+    }
+    bool renterPaired() const { return m_renterPaired; }
+    void setRenterPaired(bool paired)
+    {
+        if (m_renterPaired == paired) {
+            return;
+        }
+        m_renterPaired = paired;
+        emit renterPairedChanged();
     }
     QVariantMap seatHold() const { return m_seatHold; }
     /// The map the real facade publishes: `held`, `busy`, `minutes`, `noLimit`, `text`,
@@ -506,17 +540,23 @@ public:
         m_heldWait.insert(QStringLiteral("reference"), QString());
         emit heldWaitChanged();
     }
-    // 08-17 / B7: only a boot Cancel confirmation whose shown attempt is still the one on screen
-    // and whose shown start path is still `boot` sends. The facade's rule, modelled at the seam.
+    // 08-17 / B7 + ADR-0211 item 4a: only a Cancel confirmation whose shown attempt is still the
+    // one on screen and whose start path is `boot`, or a start that is paired, sends. The facade's
+    // rule, modelled at the seam.
     Q_INVOKABLE void confirmBootCancel(QWindow*, const QString& shownSessionId)
     {
         if (shownSessionId.isEmpty() || shownSessionId != m_sessionId
-            || m_startPath != QLatin1String("boot")) {
+            || (m_startPath != QLatin1String("boot") && !m_renterPaired)) {
             return;
         }
         ++m_confirmBootCancelCalls;
+        m_lastConfirmBootCancelSessionId = shownSessionId;
     }
     int confirmBootCancelCalls() const { return m_confirmBootCancelCalls; }
+    QString lastConfirmBootCancelSessionId() const
+    {
+        return m_lastConfirmBootCancelSessionId;
+    }
     // 08-17 / B7 (reopened wait): the snapshot must name the seat on screen, its path, its length,
     // whether it is no-limit and its billing origin; a stale or mismatched confirmation sends nothing.
     Q_INVOKABLE void releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
@@ -705,6 +745,7 @@ signals:
     void outcomeExtrasChanged();
     void queuePlaceTextChanged();
     void startPathChanged();
+    void renterPairedChanged();
     void seatHoldChanged();
     void sessionIdChanged();
     void heldWaitChanged();
@@ -825,6 +866,11 @@ public:
     Q_INVOKABLE void start() { ++m_starts; }
     Q_INVOKABLE void resumeHold() { ++m_resumeHolds; }
     Q_INVOKABLE void endHold() { ++m_endHolds; }
+    Q_INVOKABLE void endHoldDisclosed(const QString& shownHoldId)
+    {
+        ++m_endHoldDisclosedCalls;
+        m_lastEndHoldDisclosedHoldId = shownHoldId;
+    }
     Q_INVOKABLE void refreshPublicContent() { m_calls.append(QStringLiteral("refreshPublicContent")); }
     Q_INVOKABLE void openSettings() { ++m_settingsOpens; }
     Q_INVOKABLE bool openTopUp()
@@ -864,6 +910,8 @@ public:
     int starts() const { return m_starts; }
     int resumeHolds() const { return m_resumeHolds; }
     int endHolds() const { return m_endHolds; }
+    int endHoldDisclosedCalls() const { return m_endHoldDisclosedCalls; }
+    QString lastEndHoldDisclosedHoldId() const { return m_lastEndHoldDisclosedHoldId; }
     int signOuts() const { return m_signOuts; }
     int retries() const { return m_retries; }
     int dismissals() const { return m_dismissals; }
@@ -941,14 +989,18 @@ private:
     QString m_accountStatus = QStringLiteral("loading");
     bool m_hasReturnHold = false;
     bool m_returnHoldPaid = false;
+    QString m_returnHoldId;
+    bool m_returnHoldCancelMinimum = false;
     bool m_cancelUnconfirmed = false;
     bool m_connectingFromHold = false;
     QString m_startPath;
+    bool m_renterPaired = false;
     QVariantMap m_seatHold;
     QString m_sessionId;
     QVariantMap m_heldWait;
     int m_cancelCalls = 0;
     int m_confirmBootCancelCalls = 0;
+    QString m_lastConfirmBootCancelSessionId;
     int m_releaseHeldWaitCalls = 0;
     QStringList m_releaseHeldWaitStartPaths;
     QList<int> m_seatHoldRequests;
@@ -968,6 +1020,8 @@ private:
     int m_starts = 0;
     int m_resumeHolds = 0;
     int m_endHolds = 0;
+    int m_endHoldDisclosedCalls = 0;
+    QString m_lastEndHoldDisclosedHoldId;
     int m_signOuts = 0;
     int m_retries = 0;
     int m_dismissals = 0;
@@ -1120,6 +1174,8 @@ private slots:
     void homeScreenRendersTheSessionEndReason();
     void homeScreenShowsTheHeldPcWithResumeOnPlayAndEndHold();
     void homeEndHoldAsksFirstAndNeverSpeaksAboutPlay();
+    void homeEndHoldMinimumPopupShowsMinimumAndSendsConsentForTheShownHold();
+    void homeEndHoldPlainPopupIsBoundToItsShownHoldAndRejectsStaleValues();
     void cancelUnconfirmedIsVisible();
     void connectingShowsNoControlsForAResume();
     void connectingCancelStaysPutWhenTheQueueLineAppears();
@@ -1128,6 +1184,7 @@ private slots:
     void connectingShowsExactlyTheControlsItsStartPathAllows();
     void connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed();
     void staleBootCancelConfirmationSendsNothing();
+    void pairedStartCancelAsksTheConfirmation();
     void connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePressed();
     void recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms();
     void connectingSeatHoldBusyDisablesCancelAndHold();
@@ -1886,6 +1943,200 @@ void TstUiScreens::homeEndHoldAsksFirstAndNeverSpeaksAboutPlay()
     QCOMPARE(play->property("enabled").toBool(), true);
 }
 
+void TstUiScreens::homeEndHoldMinimumPopupShowsMinimumAndSendsConsentForTheShownHold()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // copy.md:807 (ADR-0211 item 4b): when cancel_minimum_applies is true the popup states the
+    // 5-minute minimum in EN and AR and its action is the destructive `End hold (5 minutes)`; its
+    // confirm sends consent for the hold id it captured at open.
+    FakeShellClient client;
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+    QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
+    QVERIFY(end);
+    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHoldPopup"));
+    QVERIFY(popup);
+    client.setAccountState(QStringLiteral("ready"));
+    client.setReturnHold(true, true);
+    client.setReturnHoldId(QStringLiteral("h-min"));
+    client.setReturnHoldCancelMinimum(true);
+
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+
+    QQuickItem* content = popupContent(screen.data(), QStringLiteral("endHoldPopup"));
+    QVERIFY(content);
+    QObject* title = itemNamed(content, QStringLiteral("endHoldTitle"));
+    QVERIFY(title);
+    QCOMPARE(title->property("text").toString(), QStringLiteral("End this hold?"));
+    QObject* body = itemNamed(content, QStringLiteral("endHoldBody"));
+    QVERIFY(body);
+    const QString minBody = QStringLiteral(
+        "Ending it gives up the PC now. This rental is charged at least 5 wallet minutes in total, "
+        "limited to your balance, and Play is locked for 60 seconds; a second Cancel within 10 "
+        "minutes locks it for 10 minutes. If we detect the PC could not start your stream, the "
+        "minimum is not charged.");
+    QCOMPARE(body->property("text").toString(), minBody);
+    QObject* bodyArabic = itemNamed(content, QStringLiteral("endHoldBodyArabic"));
+    QVERIFY2(bodyArabic, "the minimum body is shown in Arabic too");
+    QVERIFY(effectivelyVisible(bodyArabic));
+    QCOMPARE(bodyArabic->property("text").toString(), QString::fromUtf8(
+        "إنهاء الحجز يعني التخلي عن الجهاز الآن. سيُحتسب لهذا الاستئجار 5 دقائق على الأقل من "
+        "رصيدك إجمالًا، في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني "
+        "خلال 10 دقائق يغلقه لمدة 10 دقائق. إذا رصدنا تعذّر بدء البث على الجهاز، فلن يُخصم الحد "
+        "الأدنى."));
+    const QString arabicFamily =
+        qvariant_cast<QFont>(bodyArabic->property("font")).family();
+    QVERIFY2(!arabicFamily.isEmpty(), "the Arabic body uses the Arabic face");
+
+    QObject* confirm = buttonNamed(content, QStringLiteral("endHoldConfirmButton"));
+    QVERIFY(confirm);
+    QCOMPARE(confirm->property("variant").toString(), QStringLiteral("destructive"));
+    auto* confirmItem = qobject_cast<QQuickItem*>(confirm);
+    QVERIFY(confirmItem);
+    QTRY_VERIFY_WITH_TIMEOUT(confirmItem->height() > 0, 2000);
+    QTest::qWait(50);
+    const QString problem = bilingualActionProblem(
+        confirm, QStringLiteral("End hold (5 minutes)"),
+        QString::fromUtf8("إنهاء الحجز (5 دقائق)"), arabicFamily);
+    QVERIFY2(problem.isEmpty(), qPrintable(problem));
+    QObject* keep = buttonNamed(content, QStringLiteral("endHoldKeepButton"));
+    QVERIFY(keep);
+    QVERIFY(effectivelyVisible(keep));
+
+    // With the longest End hold copy the confirm action stays inside the 960x640 window.
+    const QRectF scene =
+        confirmItem->mapRectToScene(QRectF(0, 0, confirmItem->width(), confirmItem->height()));
+    QVERIFY2(scene.top() >= 0.0 && scene.bottom() <= 640.0 && scene.left() >= 0.0
+                 && scene.right() <= 960.0,
+             "the End hold confirm action must stay inside the 960x640 window");
+
+    // Keep it dismisses with nothing sent.
+    QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHoldDisclosedCalls(), 0);
+    QCOMPARE(client.endHolds(), 0);
+
+    // Confirm sends consent for the id the popup captured at open.
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY2(QMetaObject::invokeMethod(confirm, "clicked"), "the confirm click did not run");
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHoldDisclosedCalls(), 1);
+    QCOMPARE(client.lastEndHoldDisclosedHoldId(), QStringLiteral("h-min"));
+    QCOMPARE(client.endHolds(), 0);
+    QCOMPARE(play->property("enabled").toBool(), true);
+}
+
+void TstUiScreens::homeEndHoldPlainPopupIsBoundToItsShownHoldAndRejectsStaleValues()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // ADR-0211 item 4b / B5: a plain popup is bound to the hold id and flag it showed too. When a
+    // frame replaces the hold or flips the flag while the popup is open, confirm sends nothing, the
+    // popup closes, and the next press reopens it with the current values.
+    FakeShellClient client;
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
+    QVERIFY(end);
+    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHoldPopup"));
+    QVERIFY(popup);
+    client.setAccountState(QStringLiteral("ready"));
+    client.setReturnHold(true, false);
+    client.setReturnHoldId(QStringLiteral("h-A"));
+    client.setReturnHoldCancelMinimum(false);
+
+    QQuickItem* content = popupContent(screen.data(), QStringLiteral("endHoldPopup"));
+    QVERIFY(content);
+    QObject* body = itemNamed(content, QStringLiteral("endHoldBody"));
+    QVERIFY(body);
+    QObject* confirm = buttonNamed(content, QStringLiteral("endHoldConfirmButton"));
+    QVERIFY(confirm);
+
+    // Opened for hold A with the flag false; the frame replaces it with B: confirm sends nothing.
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    QCOMPARE(body->property("text").toString(),
+             QStringLiteral("The hold ends now and the PC goes to the next customer."));
+    QCOMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
+    QVERIFY2(!effectivelyVisible(itemNamed(content, QStringLiteral("endHoldBodyArabic"))),
+             "the plain popup keeps its existing single body");
+    client.setReturnHoldId(QStringLiteral("h-B"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHolds(), 0);
+    QCOMPARE(client.endHoldDisclosedCalls(), 0);
+
+    // Opened for A with the flag false, then the flag flips true: confirm sends nothing.
+    client.setReturnHoldId(QStringLiteral("h-A"));
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    client.setReturnHoldCancelMinimum(true);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHolds(), 0);
+    QCOMPARE(client.endHoldDisclosedCalls(), 0);
+
+    // The next press reopens with the current values (A, true) and confirm sends the consent.
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    QCOMPARE(confirm->property("text").toString(), QStringLiteral("End hold (5 minutes)"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHoldDisclosedCalls(), 1);
+    QCOMPARE(client.lastEndHoldDisclosedHoldId(), QStringLiteral("h-A"));
+    QCOMPARE(client.endHolds(), 0);
+
+    // Opened for A with the flag true, then the flag goes false: confirm sends nothing; the next
+    // press reopens plain and confirms endHold().
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    client.setReturnHoldCancelMinimum(false);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHoldDisclosedCalls(), 1);
+    QCOMPARE(client.endHolds(), 0);
+
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    QCOMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHolds(), 1);
+    QCOMPARE(client.endHoldDisclosedCalls(), 1);
+
+    // Plain again from a fresh hold: opened for A, replaced by B, confirm sends nothing; the next
+    // press reopens for B and confirms endHold().
+    client.setReturnHoldId(QStringLiteral("h-A"));
+    client.setReturnHoldCancelMinimum(false);
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    client.setReturnHoldId(QStringLiteral("h-B"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHolds(), 1);
+    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QVERIFY(waitForBool(popup, "visible", false));
+    QCOMPARE(client.endHolds(), 2);
+    QCOMPARE(client.endHoldDisclosedCalls(), 1);
+}
+
 void TstUiScreens::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
 {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -2434,12 +2685,39 @@ void TstUiScreens::connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed()
     // WR-01: both actions carry the deck's English label with its Arabic label beneath it.
     const QString arabicFamily =
         qvariant_cast<QFont>(warningLineArabic->property("font")).family();
+    // ADR-0211 item 4a: the waiver line, in EN and AR (copy.md:716-717), same non-mirrored layout.
+    QObject* waiverLine = itemNamed(warningContent, QStringLiteral("bootCancelWaiverLine"));
+    QVERIFY2(waiverLine, "the Cancel confirmation carries the waiver line");
+    QCOMPARE(waiverLine->property("text").toString(),
+             QStringLiteral("If we detect the PC could not start your stream, you are not charged."));
+    QVERIFY(effectivelyVisible(waiverLine));
+    QObject* waiverArabic =
+        itemNamed(warningContent, QStringLiteral("bootCancelWaiverLineArabic"));
+    QVERIFY2(waiverArabic, "the waiver line is shown in Arabic too");
+    QCOMPARE(waiverArabic->property("text").toString(),
+             QString::fromUtf8("إذا رصدنا تعذّر بدء البث على الجهاز، فلن يتم خصم أي مبلغ."));
+    QVERIFY(effectivelyVisible(waiverArabic));
+    QCOMPARE(qvariant_cast<QFont>(waiverArabic->property("font")).family(), arabicFamily);
+    auto* waiverItem = qobject_cast<QQuickItem*>(waiverLine);
+    auto* waiverArabicItem = qobject_cast<QQuickItem*>(waiverArabic);
+    QVERIFY(waiverItem && waiverArabicItem);
+    QCOMPARE(waiverArabicItem->mapToScene(QPointF(0, 0)).x(),
+             waiverItem->mapToScene(QPointF(0, 0)).x());
     QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
     QVERIFY(confirm);
     const QString confirmProblem = bilingualActionProblem(
         confirm, QStringLiteral("Cancel this Play (5 minutes)"),
         QString::fromUtf8("إلغاء التشغيل (5 دقائق)"), arabicFamily);
     QVERIFY2(confirmProblem.isEmpty(), qPrintable(confirmProblem));
+    // With the longest Cancel copy the confirm action stays inside the 960x640 window.
+    auto* confirmItem = qobject_cast<QQuickItem*>(confirm);
+    QVERIFY(confirmItem);
+    QTRY_VERIFY_WITH_TIMEOUT(confirmItem->height() > 0, 2000);
+    const QRectF confirmScene =
+        confirmItem->mapRectToScene(QRectF(0, 0, confirmItem->width(), confirmItem->height()));
+    QVERIFY2(confirmScene.top() >= 0.0 && confirmScene.bottom() <= 640.0
+                 && confirmScene.left() >= 0.0 && confirmScene.right() <= 960.0,
+             "the confirm action must stay inside 960x640 with the longest Cancel copy");
 
     // Keep waiting dismisses it and sends nothing.
     QObject* keep = buttonNamed(warningContent, QStringLiteral("bootCancelKeepButton"));
@@ -2514,6 +2792,67 @@ void TstUiScreens::staleBootCancelConfirmationSendsNothing()
     QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
     QTRY_COMPARE(warning->property("visible").toBool(), false);
     QCOMPARE(client.confirmBootCancelCalls(), 0);
+    QCOMPARE(client.cancelCalls(), 0);
+}
+
+void TstUiScreens::pairedStartCancelAsksTheConfirmation()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // copy.md:715-718 (ADR-0211 item 4a): on a fast or queue start, once RentaPC's own pairing
+    // completed, Cancel appears and opens the one Cancel confirmation; before pairing a fast start
+    // shows no Cancel and an unpaired queue start cancels at once (the test above).
+    FakeShellClient client;
+    client.setConnectStage(1);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QObject* warning = screen->findChild<QObject*>(QStringLiteral("bootCancelWarning"));
+    QVERIFY(warning);
+    QQuickItem* warningContent = popupContent(screen.data(), QStringLiteral("bootCancelWarning"));
+    QVERIFY(warningContent);
+    QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
+    QVERIFY(confirm);
+
+    // Fast start, not yet paired: no Cancel control at all.
+    client.setStartPath(QStringLiteral("fast"));
+    client.setSessionId(QStringLiteral("s-fast"));
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+
+    // Fast start, paired: Cancel is visible and asks first, capturing this attempt.
+    client.setRenterPaired(true);
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), true);
+    QCOMPARE(warning->property("shownSessionId").toString(), QStringLiteral("s-fast"));
+    QCOMPARE(client.cancelCalls(), 0);
+    QCOMPARE(client.confirmBootCancelCalls(), 0);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), false);
+    QCOMPARE(client.confirmBootCancelCalls(), 1);
+    QCOMPARE(client.lastConfirmBootCancelSessionId(), QStringLiteral("s-fast"));
+    QCOMPARE(client.cancelCalls(), 0);
+
+    // Queue start, paired: the same confirmation, and confirming sends the marked strict cancel.
+    client.setRenterPaired(false);
+    client.setStartPath(QStringLiteral("queue"));
+    client.setSessionId(QStringLiteral("s-queue"));
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    client.setRenterPaired(true);
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), true);
+    QCOMPARE(warning->property("shownSessionId").toString(), QStringLiteral("s-queue"));
+    QCOMPARE(client.cancelCalls(), 0);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), false);
+    QCOMPARE(client.confirmBootCancelCalls(), 2);
+    QCOMPARE(client.lastConfirmBootCancelSessionId(), QStringLiteral("s-queue"));
     QCOMPARE(client.cancelCalls(), 0);
 }
 

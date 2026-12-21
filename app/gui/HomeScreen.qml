@@ -114,6 +114,18 @@ Item {
     // the optional region takes no height.
     property bool fixedControlsReady: false
 
+    // WR-01 / screens.md § 24 (paid-prompt action labels): the one colour rule for a paid action
+    // label, the same rule ConnectingScreen uses for its bilingual paid prompts.
+    function paidActionColor(button) {
+        if (!button.enabled) {
+            return Tokens.foregroundMutedDefault;
+        }
+        if (button.isDestructive) {
+            return Tokens.destructiveForegroundDefault;
+        }
+        return button.isGhost ? Tokens.foregroundMutedDefault : Tokens.primaryForegroundDefault;
+    }
+
     // Home is rebuilt whenever the app leaves and returns to it (`main.qml` swaps the Loader), so
     // this is the entry read. Coming back to the window while Home is open is the second moment.
     // One read per moment: no timer and no poll.
@@ -505,7 +517,13 @@ Item {
                 variant: "ghost"
                 visible: !root.accountFailed
                 text: qsTr("End hold")
-                onClicked: endHoldPopup.open()
+                onClicked: {
+                    // ADR-0211 item 4b: snapshot the hold and the minimum flag this popup opens for.
+                    endHoldPopup.shownHoldId = root.client.returnHoldId
+                                               ? String(root.client.returnHoldId) : ""
+                    endHoldPopup.shownMinimum = root.client.returnHoldCancelMinimum === true
+                    endHoldPopup.open()
+                }
             }
         }
 
@@ -663,6 +681,11 @@ Item {
     Popup {
         id: endHoldPopup
         objectName: "endHoldPopup"
+        // ADR-0211 item 4b: the hold and the minimum flag the popup opened with. A confirmation
+        // whose current account values no longer match sends nothing; the next press reopens with
+        // the current values.
+        property string shownHoldId: ""
+        property bool shownMinimum: false
         parent: Overlay.overlay
         modal: true
         focus: true
@@ -694,10 +717,14 @@ Item {
                 font.weight: Font.DemiBold
             }
 
+            // D-08 / ADR-0211 item 4b (copy.md:807): the plain body by default; the minimum body
+            // when the server's cancel_minimum_applies was true for the hold this popup showed.
             Text {
                 objectName: "endHoldBody"
                 width: parent.width
-                text: qsTr("The hold ends now and the PC goes to the next customer.")
+                text: endHoldPopup.shownMinimum
+                      ? qsTr("Ending it gives up the PC now. This rental is charged at least 5 wallet minutes in total, limited to your balance, and Play is locked for 60 seconds; a second Cancel within 10 minutes locks it for 10 minutes. If we detect the PC could not start your stream, the minimum is not charged.")
+                      : qsTr("The hold ends now and the PC goes to the next customer.")
                 wrapMode: Text.Wrap
                 color: Tokens.foregroundDefault
                 font.family: Tokens.fontSansDefault
@@ -705,14 +732,77 @@ Item {
                 lineHeight: 1.4
             }
 
+            Text {
+                objectName: "endHoldBodyArabic"
+                width: parent.width
+                visible: endHoldPopup.shownMinimum
+                text: endHoldPopup.shownMinimum
+                      ? qsTr("إنهاء الحجز يعني التخلي عن الجهاز الآن. سيُحتسب لهذا الاستئجار 5 دقائق على الأقل من رصيدك إجمالًا، في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق يغلقه لمدة 10 دقائق. إذا رصدنا تعذّر بدء البث على الجهاز، فلن يُخصم الحد الأدنى.")
+                      : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
             SeatHubButton {
+                id: endHoldConfirmButton
                 objectName: "endHoldConfirmButton"
                 width: parent.width
-                text: qsTr("End hold")
+                variant: endHoldPopup.shownMinimum ? "destructive" : "primary"
+                text: endHoldPopup.shownMinimum
+                      ? qsTr("End hold (5 minutes)")
+                      : qsTr("End hold")
+                readonly property string arabicText: endHoldPopup.shownMinimum
+                      ? qsTr("إنهاء الحجز (5 دقائق)")
+                      : ""
+                implicitHeight: Math.max(Metrics.touchTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: arabicText.length > 0 ? text + "\n" + arabicText : text
+                contentItem: Column {
+                    Text {
+                        objectName: "endHoldConfirmButtonEnglish"
+                        width: parent.width
+                        text: endHoldConfirmButton.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(endHoldConfirmButton)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontBody
+                    }
+                    Text {
+                        objectName: "endHoldConfirmButtonArabic"
+                        visible: endHoldConfirmButton.arabicText.length > 0
+                        width: parent.width
+                        text: endHoldConfirmButton.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(endHoldConfirmButton)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontBody
+                    }
+                }
 
                 onClicked: {
                     endHoldPopup.close();
-                    root.client.endHold();
+                    // ADR-0211 item 4b: consent belongs to the hold and flag the popup showed.
+                    if (endHoldPopup.shownHoldId !== root.client.returnHoldId
+                        || endHoldPopup.shownMinimum !== root.client.returnHoldCancelMinimum) {
+                        return;
+                    }
+                    if (endHoldPopup.shownMinimum) {
+                        root.client.endHoldDisclosed(endHoldPopup.shownHoldId);
+                    } else {
+                        root.client.endHold();
+                    }
                 }
             }
 

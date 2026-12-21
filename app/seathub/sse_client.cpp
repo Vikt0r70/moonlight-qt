@@ -49,6 +49,9 @@ bool AccountStateInfo::parse(const QJsonObject& account, AccountStateInfo* out)
         info.returnHold.kind = held.value(QStringLiteral("kind")).toString();
         info.returnHold.expiresAt = held.value(QStringLiteral("expires_at")).toString();
         info.returnHold.paused = held.value(QStringLiteral("paused")).toBool();
+        // 3.67.0/ADR-0211 item 4b: optional; null or absent reads false.
+        info.returnHold.cancelMinimumApplies =
+            held.value(QStringLiteral("cancel_minimum_applies")).toBool(false);
     }
 
     *out = info;
