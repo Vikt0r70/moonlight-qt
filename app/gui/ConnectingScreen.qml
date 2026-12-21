@@ -91,6 +91,17 @@ Item {
     readonly property string waitingSeatReference: root.waitingSeat.reference
                                                    ? String(root.waitingSeat.reference) : ""
 
+    // ADR-0212 item 1 (ruling 1): once RentaPC's own pairing completes Cancel is hidden, so an open
+    // fee warning closes with it and can no longer send.
+    Connections {
+        target: root.client
+        function onRenterPairedChanged() {
+            if (root.client && root.client.renterPaired === true) {
+                bootCancelWarning.close();
+            }
+        }
+    }
+
     Column {
         id: column
         // D3 (0.1.47): the column is placed from its top against the height it has when no place
@@ -393,19 +404,22 @@ Item {
             objectName: "cancelButton"
             width: parent.width
             variant: "ghost"
+            // ADR-0212 item 1 + B3-08: Cancel exists only before pairing; a fast start and a Resume
+            // never show it, and a failed or recovered-wait screen keeps its existing guard.
             visible: !root.failed && !root.resumeFromHold && !root.passiveWait
-                     && (root.startPath !== "fast" || root.client.renterPaired)
+                     && root.startPath !== "fast" && !root.client.renterPaired
             enabled: !root.seatHoldBusy
             text: qsTr("Cancel")
 
-            // ADR-0187 AD-1 + ADR-0211 item 4a: a strict cancel before the engine, not the End
-            // question. A `boot` start has already spent the wake, and a `fast`/`queue` start once
-            // RentaPC's own pairing completed, ask first; an unpaired `queue` or `fast` start sends
-            // at once (ADR-0203 AD-8, copy.md § Play flow).
+            // ADR-0187 AD-1 + ADR-0212 item 2: a strict cancel before the engine, not the End
+            // question. The server's own per-Play fact decides whether the disclosed fee warning
+            // comes first, whatever the start path; without it (a queue wait with no wake) the
+            // strict Cancel goes at once and unmarked.
             onClicked: {
-                if (root.startPath === "boot" || root.client.renterPaired) {
+                if (root.client.cancelMinimumApplies === true) {
                     bootCancelWarning.shownSessionId = root.client.sessionId
                                                        ? String(root.client.sessionId) : "";
+                    bootCancelWarning.shownFeeApplies = true;
                     bootCancelWarning.open();
                 } else {
                     root.client.cancelConnecting(Window.window);
@@ -439,6 +453,8 @@ Item {
                 endHeldWaitPopup.shownNoLimit = root.waitingSeat.noLimit === true;
                 endHeldWaitPopup.shownBillingFrom = root.waitingSeat.billingFrom
                                                     ? String(root.waitingSeat.billingFrom) : "";
+                endHeldWaitPopup.shownFeeApplies =
+                    root.waitingSeat.cancelMinimumApplies === true;
                 endHeldWaitPopup.open();
             }
         }
@@ -559,14 +575,15 @@ Item {
         }
     }
 
-    // 3.59.0/ADR-0203 AD-8: the boot Cancel warning. A `boot` start has already spent the wake, so
-    // the question comes first and nothing reaches the server until `Cancel the Play` (copy.md).
+    // 3.68.0/ADR-0212 item 2: the Cancel fee warning. The server's per-Play fact says the fee
+    // applies, so the question comes first and nothing reaches the server until `Cancel the Play`.
     Popup {
         id: bootCancelWarning
         objectName: "bootCancelWarning"
-        // 08-17 / B7: the attempt the warning was opened for; only a confirmation that still
-        // matches this attempt and the `boot` path sends.
+        // 08-17 / B7 + ADR-0212 item 2: the attempt and the fee flag the warning was opened for;
+        // only a confirmation that still matches both sends.
         property string shownSessionId: ""
+        property bool shownFeeApplies: false
         parent: Overlay.overlay
         modal: true
         focus: true
@@ -691,7 +708,7 @@ Item {
 
                 onClicked: {
                     bootCancelWarning.close();
-                    root.client.confirmBootCancel(Window.window, bootCancelWarning.shownSessionId);
+                    root.client.confirmBootCancel(Window.window, bootCancelWarning.shownSessionId, bootCancelWarning.shownFeeApplies);
                 }
             }
 
@@ -740,17 +757,19 @@ Item {
     }
 
     // H12 / ADR-0203 AM-4: the pre-READY `End this hold?` popup for a seat this device recovered.
-    // The title and the two actions are the Home popup's (copy.md:721-727); the body is the deck's
-    // per start path, so a free queue place and a boot hold each say what ending it costs.
+    // The title and the two actions are the Home popup's (copy.md:721-727); 3.68.0/ADR-0212 item 2
+    // (B3-08) picks the fee or free body from the server's per-Play fact, whatever the start path.
     Popup {
         id: endHeldWaitPopup
         objectName: "endHeldWaitPopup"
-        // 08-17 / B7: the waiting seat this popup showed; the confirmation hands it back unchanged.
+        // 08-17 / B7 + ADR-0212 item 2: the waiting seat and the fee flag this popup showed; the
+        // confirmation hands them back unchanged.
         property string shownSessionId: ""
         property string shownStartPath: ""
         property int shownMinutes: 0
         property bool shownNoLimit: false
         property string shownBillingFrom: ""
+        property bool shownFeeApplies: false
         parent: Overlay.overlay
         modal: true
         focus: true
@@ -785,9 +804,9 @@ Item {
             Text {
                 objectName: "endHeldWaitBody"
                 width: parent.width
-                text: endHeldWaitPopup.shownStartPath === "queue"
-                      ? qsTr("Ending it gives up your place in line.")
-                      : qsTr("Ending it gives up your seat and stops the hold now. Cancelling charges 5 wallet minutes, limited to your balance, and Play is locked for 60 seconds; a second Cancel within 10 minutes locks it for 10 minutes.")
+                text: endHeldWaitPopup.shownFeeApplies
+                      ? qsTr("Ending it gives up your seat and stops the hold now. Cancelling charges 5 wallet minutes, limited to your balance, and Play is locked for 60 seconds; a second Cancel within 10 minutes locks it for 10 minutes.")
+                      : qsTr("Ending it gives up your place in line.")
                 wrapMode: Text.WordWrap
                 color: Tokens.foregroundMutedDefault
                 font.family: Tokens.fontSansDefault
@@ -798,9 +817,9 @@ Item {
             Text {
                 objectName: "endHeldWaitBodyArabic"
                 width: parent.width
-                text: endHeldWaitPopup.shownStartPath === "queue"
-                      ? qsTr("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار.")
-                      : qsTr("إنهاء الحجز يعني التخلي عن مقعدك وإيقافه الآن. سيتم خصم 5 دقائق من رصيدك، في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق يغلقه لمدة 10 دقائق.")
+                text: endHeldWaitPopup.shownFeeApplies
+                      ? qsTr("إنهاء الحجز يعني التخلي عن مقعدك وإيقافه الآن. سيتم خصم 5 دقائق من رصيدك، في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق يغلقه لمدة 10 دقائق.")
+                      : qsTr("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار.")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignLeft
@@ -811,11 +830,11 @@ Item {
                 lineHeight: 1.4
             }
 
-            // screens.md:1397 / copy.md:716-717: a boot hold's fee warning carries the same waiver
-            // line as the Cancel confirmation. The queue hold is free, so it has none.
+            // screens.md:1397 / copy.md:716-717: a fee warning carries the same waiver line as the
+            // Cancel confirmation. A free wait has no fee to waive, so it has none.
             Text {
                 objectName: "endHeldWaitWaiver"
-                visible: endHeldWaitPopup.shownStartPath !== "queue"
+                visible: endHeldWaitPopup.shownFeeApplies
                 width: parent.width
                 text: qsTr("If we detect the PC could not start your stream, you are not charged.")
                 wrapMode: Text.WordWrap
@@ -827,7 +846,7 @@ Item {
 
             Text {
                 objectName: "endHeldWaitWaiverArabic"
-                visible: endHeldWaitPopup.shownStartPath !== "queue"
+                visible: endHeldWaitPopup.shownFeeApplies
                 width: parent.width
                 text: qsTr("إذا رصدنا تعذّر بدء البث على الجهاز، فلن يتم خصم أي مبلغ.")
                 textFormat: Text.PlainText
@@ -845,12 +864,12 @@ Item {
                 objectName: "endHeldWaitConfirmButton"
                 width: parent.width
                 variant: "destructive"
-                text: endHeldWaitPopup.shownStartPath === "queue"
-                      ? qsTr("End hold")
-                      : qsTr("End hold (5 minutes)")
-                readonly property string arabicText: endHeldWaitPopup.shownStartPath === "queue"
-                                                     ? qsTr("إنهاء الحجز")
-                                                     : qsTr("إنهاء الحجز (5 دقائق)")
+                text: endHeldWaitPopup.shownFeeApplies
+                      ? qsTr("End hold (5 minutes)")
+                      : qsTr("End hold")
+                readonly property string arabicText: endHeldWaitPopup.shownFeeApplies
+                                                     ? qsTr("إنهاء الحجز (5 دقائق)")
+                                                     : qsTr("إنهاء الحجز")
                 implicitHeight: Math.max(Metrics.touchTarget,
                                          contentItem.implicitHeight + topPadding + bottomPadding)
                 // With the 4px step as padding the two lines fit the existing 40/44px target, so no
@@ -885,7 +904,7 @@ Item {
 
                 onClicked: {
                     endHeldWaitPopup.close();
-                    root.client.releaseHeldWait(endHeldWaitPopup.shownSessionId, endHeldWaitPopup.shownStartPath, endHeldWaitPopup.shownMinutes, endHeldWaitPopup.shownNoLimit, endHeldWaitPopup.shownBillingFrom);
+                    root.client.releaseHeldWait(endHeldWaitPopup.shownSessionId, endHeldWaitPopup.shownStartPath, endHeldWaitPopup.shownMinutes, endHeldWaitPopup.shownNoLimit, endHeldWaitPopup.shownBillingFrom, endHeldWaitPopup.shownFeeApplies);
                 }
             }
 

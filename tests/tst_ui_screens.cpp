@@ -413,6 +413,9 @@ class FakeShellClient : public QObject
     // session read lands) and the seat it keeps. Connecting decides its controls from these two.
     Q_PROPERTY(QString startPath READ startPath NOTIFY startPathChanged)
     Q_PROPERTY(bool renterPaired READ renterPaired NOTIFY renterPairedChanged)
+    // 3.68.0/ADR-0212 item 2: the server's per-Play Cancel-minimum fact, as the real facade exposes
+    // it; while unknown it falls back to a `boot` start.
+    Q_PROPERTY(bool cancelMinimumApplies READ cancelMinimumApplies NOTIFY cancelMinimumAppliesChanged)
     Q_PROPERTY(QVariantMap seatHold READ seatHold NOTIFY seatHoldChanged)
     // 08-17 / B7: the attempt the screen shows, and a recovered wait's own map, as the real facade
     // reports them. Every confirmation popup snapshots what it showed and hands it back on confirm.
@@ -464,11 +467,15 @@ public:
     QString startPath() const { return m_startPath; }
     void setStartPath(const QString& path)
     {
+        const bool before = cancelMinimumApplies();
         if (m_startPath == path) {
             return;
         }
         m_startPath = path;
         emit startPathChanged();
+        if (before != cancelMinimumApplies()) {
+            emit cancelMinimumAppliesChanged();
+        }
     }
     bool renterPaired() const { return m_renterPaired; }
     void setRenterPaired(bool paired)
@@ -478,6 +485,20 @@ public:
         }
         m_renterPaired = paired;
         emit renterPairedChanged();
+    }
+    bool cancelMinimumApplies() const
+    {
+        return m_hasCancelMinimumApplies ? m_cancelMinimumApplies
+                                         : m_startPath == QLatin1String("boot");
+    }
+    void setCancelMinimumApplies(bool applies)
+    {
+        const bool before = cancelMinimumApplies();
+        m_hasCancelMinimumApplies = true;
+        m_cancelMinimumApplies = applies;
+        if (before != cancelMinimumApplies()) {
+            emit cancelMinimumAppliesChanged();
+        }
     }
     QVariantMap seatHold() const { return m_seatHold; }
     /// The map the real facade publishes: `held`, `busy`, `minutes`, `noLimit`, `text`,
@@ -517,9 +538,11 @@ public:
     }
     QVariantMap heldWait() const { return m_heldWait; }
     /// The map the real facade publishes for a recovered wait, always all keys present.
+    /// `cancelMinimumApplies` is tri-state: -1 keeps the fallback rule (a `boot` start), 0 is the
+    /// server's false and 1 its true.
     void setHeldWaitState(bool active, const QString& sessionId, const QString& startPath,
                           int minutes, bool noLimit, const QString& billingFrom,
-                          bool busy = false)
+                          bool busy = false, int cancelMinimumApplies = -1)
     {
         m_heldWait.clear();
         m_heldWait.insert(QStringLiteral("active"), active);
@@ -528,6 +551,9 @@ public:
         m_heldWait.insert(QStringLiteral("noLimit"), noLimit);
         m_heldWait.insert(QStringLiteral("billingFrom"), billingFrom);
         m_heldWait.insert(QStringLiteral("startPath"), startPath);
+        const bool feeApplies = cancelMinimumApplies < 0
+            ? (startPath == QLatin1String("boot")) : (cancelMinimumApplies != 0);
+        m_heldWait.insert(QStringLiteral("cancelMinimumApplies"), feeApplies);
         m_heldWait.insert(QStringLiteral("text"),
                           minutes > 0 ? QStringLiteral("%1 minutes").arg(minutes) : QString());
         m_heldWait.insert(QStringLiteral("textArabic"), QString());
@@ -540,42 +566,50 @@ public:
         m_heldWait.insert(QStringLiteral("reference"), QString());
         emit heldWaitChanged();
     }
-    // 08-17 / B7 + ADR-0211 item 4a: only a Cancel confirmation whose shown attempt is still the
-    // one on screen and whose start path is `boot`, or a start that is paired, sends. The facade's
-    // rule, modelled at the seam.
-    Q_INVOKABLE void confirmBootCancel(QWindow*, const QString& shownSessionId)
+    // 08-17 / B7 + 3.68.0/ADR-0212 items 1 and 2: only a Cancel confirmation whose shown attempt is
+    // still the one on screen, whose shown fee flag still matches the server's current fact, and
+    // which is not paired, sends. The facade's rule, modelled at the seam.
+    Q_INVOKABLE void confirmBootCancel(QWindow*, const QString& shownSessionId,
+                                       bool shownFeeApplies)
     {
         if (shownSessionId.isEmpty() || shownSessionId != m_sessionId
-            || (m_startPath != QLatin1String("boot") && !m_renterPaired)) {
+            || shownFeeApplies != cancelMinimumApplies() || m_renterPaired) {
             return;
         }
         ++m_confirmBootCancelCalls;
         m_lastConfirmBootCancelSessionId = shownSessionId;
+        m_lastConfirmBootCancelFeeApplies = shownFeeApplies;
     }
     int confirmBootCancelCalls() const { return m_confirmBootCancelCalls; }
     QString lastConfirmBootCancelSessionId() const
     {
         return m_lastConfirmBootCancelSessionId;
     }
+    bool lastConfirmBootCancelFeeApplies() const { return m_lastConfirmBootCancelFeeApplies; }
     // 08-17 / B7 (reopened wait): the snapshot must name the seat on screen, its path, its length,
-    // whether it is no-limit and its billing origin; a stale or mismatched confirmation sends nothing.
+    // whether it is no-limit, its billing origin and the fee flag it showed; a stale or mismatched
+    // confirmation sends nothing.
     Q_INVOKABLE void releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
                                      int shownMinutes, bool shownNoLimit,
-                                     const QString& shownBillingFrom)
+                                     const QString& shownBillingFrom, bool shownFeeApplies)
     {
         if (shownSessionId.isEmpty() || !m_heldWait.value(QStringLiteral("active")).toBool()
             || shownSessionId != m_heldWait.value(QStringLiteral("sessionId")).toString()
             || shownStartPath != m_heldWait.value(QStringLiteral("startPath")).toString()
             || shownMinutes != m_heldWait.value(QStringLiteral("minutes")).toInt()
             || shownNoLimit != m_heldWait.value(QStringLiteral("noLimit")).toBool()
-            || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()) {
+            || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()
+            || shownFeeApplies
+                   != m_heldWait.value(QStringLiteral("cancelMinimumApplies")).toBool()) {
             return;
         }
         ++m_releaseHeldWaitCalls;
         m_releaseHeldWaitStartPaths.append(shownStartPath);
+        m_releaseHeldWaitFeeApplies.append(shownFeeApplies);
     }
     int releaseHeldWaitCalls() const { return m_releaseHeldWaitCalls; }
     QStringList releaseHeldWaitStartPaths() const { return m_releaseHeldWaitStartPaths; }
+    QList<bool> releaseHeldWaitFeeApplies() const { return m_releaseHeldWaitFeeApplies; }
     Q_INVOKABLE void requestSeatHold(int minutes) { m_seatHoldRequests.append(minutes); }
     Q_INVOKABLE void requestSeatHoldNoLimit() { m_seatHoldRequests.append(0); }
     QList<int> seatHoldRequests() const { return m_seatHoldRequests; }
@@ -746,6 +780,7 @@ signals:
     void queuePlaceTextChanged();
     void startPathChanged();
     void renterPairedChanged();
+    void cancelMinimumAppliesChanged();
     void seatHoldChanged();
     void sessionIdChanged();
     void heldWaitChanged();
@@ -995,14 +1030,18 @@ private:
     bool m_connectingFromHold = false;
     QString m_startPath;
     bool m_renterPaired = false;
+    bool m_hasCancelMinimumApplies = false;
+    bool m_cancelMinimumApplies = false;
     QVariantMap m_seatHold;
     QString m_sessionId;
     QVariantMap m_heldWait;
     int m_cancelCalls = 0;
     int m_confirmBootCancelCalls = 0;
     QString m_lastConfirmBootCancelSessionId;
+    bool m_lastConfirmBootCancelFeeApplies = false;
     int m_releaseHeldWaitCalls = 0;
     QStringList m_releaseHeldWaitStartPaths;
+    QList<bool> m_releaseHeldWaitFeeApplies;
     QList<int> m_seatHoldRequests;
     QString m_accountError;
     QString m_accountErrorReference;
@@ -1184,9 +1223,16 @@ private slots:
     void connectingShowsExactlyTheControlsItsStartPathAllows();
     void connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed();
     void staleBootCancelConfirmationSendsNothing();
-    void pairedStartCancelAsksTheConfirmation();
+    void pairedStartHidesCancel();
+    void pairingWhileTheWarningIsOpenClosesIt();
+    void aFastStartShowsNoCancelBeforeOrAfterPairing();
+    void aResumeShowsNoCancel();
+    void anAttributedQueueWakeShowsTheFeeConfirmation();
+    void aQueueWaitWithNoWakeCancelsWithoutAQuestion();
     void connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePressed();
     void recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms();
+    void theHeldQueueWaitReleaseShowsTheFeeWhenItApplies();
+    void aPassiveRecoveredHeldWaitShowsOnlyEndHold();
     void connectingSeatHoldBusyDisablesCancelAndHold();
     void connectingSeatHeldReadsTheChosenLengthInBothLanguages();
     void connectingSeatHoldRefusalShowsTheServersSentenceAndStaysPut();
@@ -2823,15 +2869,15 @@ void TstUiScreens::staleBootCancelConfirmationSendsNothing()
     QCOMPARE(client.cancelCalls(), 0);
 }
 
-void TstUiScreens::pairedStartCancelAsksTheConfirmation()
+void TstUiScreens::pairedStartHidesCancel()
 {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    // copy.md:715-718 (ADR-0211 item 4a): on a fast or queue start, once RentaPC's own pairing
-    // completed, Cancel appears and opens the one Cancel confirmation; before pairing a fast start
-    // shows no Cancel and an unpaired queue start cancels at once (the test above).
+    // ADR-0212 item 1 / ruling 1 (copy.md:715-718): no Cancel after pairing. On boot and queue
+    // starts Cancel is visible before pairing and hidden the moment RentaPC's own pairing
+    // completes; the customer ends inside the stream instead.
     FakeShellClient client;
     client.setConnectStage(1);
     QString error;
@@ -2841,47 +2887,173 @@ void TstUiScreens::pairedStartCancelAsksTheConfirmation()
 
     QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
     QVERIFY(cancel);
+    for (const QString& path : { QStringLiteral("boot"), QStringLiteral("queue") }) {
+        client.setRenterPaired(false);
+        client.setStartPath(path);
+        client.setSessionId(QStringLiteral("s-") + path);
+        QTRY_COMPARE(cancel->property("visible").toBool(), true);
+        client.setRenterPaired(true);
+        QTRY_COMPARE(cancel->property("visible").toBool(), false);
+    }
+}
+
+void TstUiScreens::pairingWhileTheWarningIsOpenClosesIt()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // ADR-0212 item 1: pairing completes while the fee warning is open. Cancel is gone, so the
+    // warning must close with it and nothing is sent.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    client.setSessionId(QStringLiteral("s-boot"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    QObject* warning = screen->findChild<QObject*>(QStringLiteral("bootCancelWarning"));
+    QVERIFY(warning);
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QTRY_COMPARE(warning->property("visible").toBool(), true);
+
+    client.setRenterPaired(true);
+    QTRY_COMPARE(warning->property("visible").toBool(), false);
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+    QCOMPARE(client.confirmBootCancelCalls(), 0);
+    QCOMPARE(client.cancelCalls(), 0);
+}
+
+void TstUiScreens::aFastStartShowsNoCancelBeforeOrAfterPairing()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // QUIT-03 / ADR-0212 item 1: a fast start never offers Cancel, even with the fee fact set and
+    // after pairing completes.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("fast"));
+    client.setCancelMinimumApplies(true);
+    client.setSessionId(QStringLiteral("s-fast"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+    client.setRenterPaired(true);
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+}
+
+void TstUiScreens::aResumeShowsNoCancel()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // QUIT-03 / ADR-0212 item 1: a Resume never offers Cancel, whatever the path and fee fact say.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    client.setCancelMinimumApplies(true);
+    client.setSessionId(QStringLiteral("s-resumed"));
+    client.setConnectingFromHold(true);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+}
+
+void TstUiScreens::anAttributedQueueWakeShowsTheFeeConfirmation()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // 3.68.0/ADR-0212 item 2: the server's own per-Play fact - not the start path - decides whether
+    // Cancel asks first with the disclosed fee. A queue start with an attributed wake shows the
+    // confirmation, captures the attempt and the flag, and sends only on confirm.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("queue"));
+    client.setCancelMinimumApplies(true);
+    client.setSessionId(QStringLiteral("s-queue"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
     QObject* warning = screen->findChild<QObject*>(QStringLiteral("bootCancelWarning"));
     QVERIFY(warning);
     QQuickItem* warningContent = popupContent(screen.data(), QStringLiteral("bootCancelWarning"));
     QVERIFY(warningContent);
+    QObject* warningLine = itemNamed(warningContent, QStringLiteral("bootCancelWarningLine"));
+    QVERIFY(warningLine);
+    QVERIFY2(warningLine->property("text").toString().contains(
+                 QStringLiteral("Cancelling charges 5 wallet minutes")),
+             "the confirmation states the fee the server says applies");
     QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
     QVERIFY(confirm);
 
-    // Fast start, not yet paired: no Cancel control at all.
-    client.setStartPath(QStringLiteral("fast"));
-    client.setSessionId(QStringLiteral("s-fast"));
-    QTRY_COMPARE(cancel->property("visible").toBool(), false);
-
-    // Fast start, paired: Cancel is visible and asks first, capturing this attempt.
-    client.setRenterPaired(true);
-    QTRY_COMPARE(cancel->property("visible").toBool(), true);
-    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
-    QTRY_COMPARE(warning->property("visible").toBool(), true);
-    QCOMPARE(warning->property("shownSessionId").toString(), QStringLiteral("s-fast"));
-    QCOMPARE(client.cancelCalls(), 0);
-    QCOMPARE(client.confirmBootCancelCalls(), 0);
-    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QTRY_COMPARE(warning->property("visible").toBool(), false);
-    QCOMPARE(client.confirmBootCancelCalls(), 1);
-    QCOMPARE(client.lastConfirmBootCancelSessionId(), QStringLiteral("s-fast"));
-    QCOMPARE(client.cancelCalls(), 0);
-
-    // Queue start, paired: the same confirmation, and confirming sends the marked strict cancel.
-    client.setRenterPaired(false);
-    client.setStartPath(QStringLiteral("queue"));
-    client.setSessionId(QStringLiteral("s-queue"));
-    QTRY_COMPARE(cancel->property("visible").toBool(), true);
-    client.setRenterPaired(true);
     QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
     QTRY_COMPARE(warning->property("visible").toBool(), true);
     QCOMPARE(warning->property("shownSessionId").toString(), QStringLiteral("s-queue"));
+    QVERIFY(warning->property("shownFeeApplies").toBool());
     QCOMPARE(client.cancelCalls(), 0);
+    QCOMPARE(client.confirmBootCancelCalls(), 0);
+
     QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
     QTRY_COMPARE(warning->property("visible").toBool(), false);
-    QCOMPARE(client.confirmBootCancelCalls(), 2);
+    QCOMPARE(client.confirmBootCancelCalls(), 1);
     QCOMPARE(client.lastConfirmBootCancelSessionId(), QStringLiteral("s-queue"));
+    QVERIFY(client.lastConfirmBootCancelFeeApplies());
     QCOMPARE(client.cancelCalls(), 0);
+}
+
+void TstUiScreens::aQueueWaitWithNoWakeCancelsWithoutAQuestion()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // ADR-0212 item 2: a queue wait with no sent wake is free - the server's false sends the strict
+    // Cancel at once with no fee warning.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("queue"));
+    client.setCancelMinimumApplies(false);
+    client.setSessionId(QStringLiteral("s-queue"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QVERIFY(cancel);
+    QTRY_COMPARE(cancel->property("visible").toBool(), true);
+    QObject* warning = screen->findChild<QObject*>(QStringLiteral("bootCancelWarning"));
+    QVERIFY(warning);
+
+    QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
+    QTRY_COMPARE(client.cancelCalls(), 1);
+    QCOMPARE(client.confirmBootCancelCalls(), 0);
+    QCOMPARE(warning->property("visible").toBool(), false);
 }
 
 void TstUiScreens::connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePressed()
@@ -3132,6 +3304,119 @@ void TstUiScreens::recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms()
     QCOMPARE(client.releaseHeldWaitCalls(), 2);
     QCOMPARE(client.releaseHeldWaitStartPaths(),
              (QStringList{ QStringLiteral("boot"), QStringLiteral("queue") }));
+}
+
+void TstUiScreens::theHeldQueueWaitReleaseShowsTheFeeWhenItApplies()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // 3.68.0/ADR-0212 item 2 (B3-08): the held-wait End hold popup picks its fee or free body,
+    // both waiver lines and both action labels from the server's flag, whatever the start path.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("queue"));
+    client.setSessionId(QStringLiteral("s-queue"));
+    // A queue start with the server flag true: fee body, both waiver lines and the fee action.
+    client.setHeldWaitState(true, QStringLiteral("s-queue"), QStringLiteral("queue"), 10, false,
+                            QStringLiteral("ready"), false, 1);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* release = buttonNamed(screen.data(), QStringLiteral("releaseHeldWaitButton"));
+    QVERIFY(release);
+    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHeldWaitPopup"));
+    QVERIFY(popup);
+    QQuickItem* popupLines = popupContent(screen.data(), QStringLiteral("endHeldWaitPopup"));
+    QVERIFY(popupLines);
+    QObject* body = itemNamed(popupLines, QStringLiteral("endHeldWaitBody"));
+    QVERIFY(body);
+    QObject* bodyArabic = itemNamed(popupLines, QStringLiteral("endHeldWaitBodyArabic"));
+    QVERIFY(bodyArabic);
+    QObject* waiver = itemNamed(popupLines, QStringLiteral("endHeldWaitWaiver"));
+    QVERIFY(waiver);
+    QObject* waiverArabic = itemNamed(popupLines, QStringLiteral("endHeldWaitWaiverArabic"));
+    QVERIFY(waiverArabic);
+    QObject* confirm = buttonNamed(popupLines, QStringLiteral("endHeldWaitConfirmButton"));
+    QVERIFY(confirm);
+
+    const QString feeBody = QStringLiteral(
+        "Ending it gives up your seat and stops the hold now. Cancelling charges 5 wallet "
+        "minutes, limited to your balance, and Play is locked for 60 seconds; a second Cancel "
+        "within 10 minutes locks it for 10 minutes.");
+    const QString feeBodyArabic = QString::fromUtf8(
+        "إنهاء الحجز يعني التخلي عن مقعدك وإيقافه الآن. سيتم خصم 5 دقائق من رصيدك، في حدود "
+        "رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني خلال 10 دقائق يغلقه "
+        "لمدة 10 دقائق.");
+    const QString freeBody = QStringLiteral("Ending it gives up your place in line.");
+    const QString freeBodyArabic =
+        QString::fromUtf8("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار.");
+
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    QTRY_COMPARE(body->property("text").toString(), feeBody);
+    QCOMPARE(bodyArabic->property("text").toString(), feeBodyArabic);
+    QVERIFY2(effectivelyVisible(waiver), "the fee popup shows the waiver line");
+    QVERIFY2(effectivelyVisible(waiverArabic), "the fee popup shows the Arabic waiver line");
+    QTRY_COMPARE(confirm->property("text").toString(), QStringLiteral("End hold (5 minutes)"));
+    QCOMPARE(confirm->property("arabicText").toString(),
+             QString::fromUtf8("إنهاء الحجز (5 دقائق)"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 1);
+    QCOMPARE(client.releaseHeldWaitFeeApplies().size(), 1);
+    QCOMPARE(client.releaseHeldWaitFeeApplies().first(), true);
+
+    // A boot start with the server flag false: free body, hidden waiver lines and the plain action,
+    // proving all six bindings follow the flag, not the start path.
+    client.setHeldWaitState(true, QStringLiteral("s-boot"), QStringLiteral("boot"), 30, false,
+                            QStringLiteral("request"), false, 0);
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    QTRY_COMPARE(body->property("text").toString(), freeBody);
+    QCOMPARE(bodyArabic->property("text").toString(), freeBodyArabic);
+    QVERIFY(!effectivelyVisible(waiver));
+    QVERIFY(!effectivelyVisible(waiverArabic));
+    QTRY_COMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
+    QCOMPARE(confirm->property("arabicText").toString(),
+             QString::fromUtf8("إنهاء الحجز"));
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 2);
+    QCOMPARE(client.releaseHeldWaitFeeApplies().size(), 2);
+    QCOMPARE(client.releaseHeldWaitFeeApplies().at(1), false);
+}
+
+void TstUiScreens::aPassiveRecoveredHeldWaitShowsOnlyEndHold()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // 3.68.0/ADR-0212 item 2 (B3-08): a recovered waiting seat is not this device's attempt, so
+    // Cancel stays hidden and End hold is the only release; a second Hold my seat is not offered.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("boot"));
+    client.setHeldWaitState(true, QStringLiteral("s-wait"), QStringLiteral("queue"), 10, false,
+                            QStringLiteral("ready"), false, 1);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* cancel = buttonNamed(screen.data(), QStringLiteral("cancelButton"));
+    QObject* hold = buttonNamed(screen.data(), QStringLiteral("holdSeatButton"));
+    QObject* release = buttonNamed(screen.data(), QStringLiteral("releaseHeldWaitButton"));
+    QVERIFY(cancel);
+    QVERIFY(hold);
+    QVERIFY(release);
+    QTRY_COMPARE(release->property("visible").toBool(), true);
+    QTRY_COMPARE(cancel->property("visible").toBool(), false);
+    QTRY_COMPARE(hold->property("visible").toBool(), false);
 }
 
 void TstUiScreens::connectingSeatHoldBusyDisablesCancelAndHold()
@@ -4134,9 +4419,10 @@ void TstUiScreens::everyDeliberateExitAsksTheOneEndQuestion()
     QVERIFY2(connecting.contains(QStringLiteral("root.client.cancelConnecting(Window.window)")),
              "Connecting's Cancel must call cancelConnecting(), not the End question or interrupt()");
     QVERIFY2(connecting.contains(QStringLiteral(
-                 "root.client.confirmBootCancel(Window.window, bootCancelWarning.shownSessionId)")),
-             "the boot Cancel confirmation must pass the attempt the warning showed, not a bare "
-             "cancel or the current attempt read back from the facade");
+                 "root.client.confirmBootCancel(Window.window, bootCancelWarning.shownSessionId, "
+                 "bootCancelWarning.shownFeeApplies)")),
+             "the Cancel confirmation must pass the attempt and the fee flag the warning showed, "
+             "not a bare cancel or the current attempt read back from the facade");
     QVERIFY2(!connecting.contains(QStringLiteral("requestEndChoice")),
              "Connecting's Cancel must not open the End dialog (ADR-0187 AD-1)");
     QVERIFY2(connecting.contains(QStringLiteral(
@@ -4171,7 +4457,8 @@ void TstUiScreens::aRecoveredWaitingSeatOffersTheOneEndHold()
     QVERIFY2(connecting.contains(QStringLiteral(
                  "root.client.releaseHeldWait(endHeldWaitPopup.shownSessionId, "
                  "endHeldWaitPopup.shownStartPath, endHeldWaitPopup.shownMinutes, "
-                 "endHeldWaitPopup.shownNoLimit, endHeldWaitPopup.shownBillingFrom)")),
+                 "endHeldWaitPopup.shownNoLimit, endHeldWaitPopup.shownBillingFrom, "
+                 "endHeldWaitPopup.shownFeeApplies)")),
              "the action must hand the facade the snapshot the popup showed, not read it back");
     QVERIFY2(connecting.contains(QStringLiteral("objectName: \"endHeldWaitPopup\"")),
              "the release asks first (copy.md § End hold before READY)");

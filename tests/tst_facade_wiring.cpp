@@ -10019,7 +10019,7 @@ private slots:
         m_fake->answerCancel(200);
 
         seathub::g_showEndChoiceCalls = 0;
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
 
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
@@ -10048,7 +10048,7 @@ private slots:
         m_fake->answerCancel(0);
 
         seathub::g_showEndChoiceCalls = 0;
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
 
         QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 15000);
         QCOMPARE(client.appState(), QStringLiteral("connecting"));
@@ -10091,7 +10091,7 @@ private slots:
         }
 
         seathub::g_showEndChoiceCalls = 0;
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
 
         QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 5000);
         QTest::qWait(200);
@@ -10104,7 +10104,7 @@ private slots:
 
         // The outbox is writable again: the next press saves first, then sends one marked Cancel.
         QVERIFY(QFile::remove(accountDir));
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
 
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
@@ -10168,7 +10168,7 @@ private slots:
 
         seathub::g_showEndChoiceCalls = 0;
         seathub::g_showEndChoiceActive = false;
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
 
         QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
         QVERIFY2(seathub::g_showEndChoiceActive,
@@ -10191,9 +10191,9 @@ private slots:
         QVERIFY(!QTest::currentTestFailed());
         m_fake->answerCancel(200);
 
-        client.confirmBootCancel(nullptr, QString());
-        client.confirmBootCancel(nullptr, QStringLiteral("s-stages"));
-        client.confirmBootCancel(nullptr, QStringLiteral("s-other"));
+        client.confirmBootCancel(nullptr, QString(), true);
+        client.confirmBootCancel(nullptr, QStringLiteral("s-stages"), true);
+        client.confirmBootCancel(nullptr, QStringLiteral("s-other"), true);
         QTest::qWait(200);
 
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
@@ -10208,8 +10208,9 @@ private slots:
                  "a refused boot confirmation must write no outbox record");
     }
 
-    /// 08-17 / B7 + SOL2-05: the boot confirmation refuses a changed start path, while the ordinary
-    /// queue Cancel stays immediate, strict and unmarked.
+    /// 08-17 / B7 + 3.68.0/ADR-0212 item 2: a queue attempt with no server fee fact (unknown ->
+    /// free) refuses a confirmation shown with the fee, while the ordinary queue Cancel stays
+    /// immediate, strict and unmarked.
     void confirmBootCancelRefusesAChangedStartPath()
     {
         SeatHubClient client;
@@ -10217,7 +10218,7 @@ private slots:
         QVERIFY(!QTest::currentTestFailed());
         m_fake->answerCancel(200);
 
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
         QTest::qWait(150);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
         QCOMPARE(client.appState(), QStringLiteral("connecting"));
@@ -10262,13 +10263,161 @@ private slots:
                  "a fast Cancel carries no boot Cancel marker");
     }
 
-    /// ADR-0211 item 4a (copy.md:715-718): once RentaPC's own pairing completed, a queue or fast
-    /// start takes the same disclosed Cancel confirmation as a boot start. The confirmation is
-    /// bound to the shown attempt and posts `/cancel` with the real marker; nothing is sent before
-    /// it, and a stale attempt sends nothing.
-    void pairedQueueAndFastConfirmationsSendOneMarkedStrictCancel()
+    /// 3.68.0/ADR-0212 item 2 (B2-08): `Session.cancel_minimum_applies` is read on every session
+    /// read, independently of whether `start_path` changed: a queue -> queue read flips the fact.
+    /// resetConnecting and a new beginSession clear it; an unknown value falls back to today's
+    /// rule (a `boot` start).
+    void theFeeFlagFollowsEverySessionReadWithAnUnchangedStartPath()
     {
-        for (const QString& path : { QStringLiteral("queue"), QStringLiteral("fast") }) {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("queue"));
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY2(client.metaObject()->indexOfProperty("cancelMinimumApplies") >= 0,
+                 "QML reads cancelMinimumApplies, so it must be a Q_PROPERTY");
+        QVERIFY2(!client.property("cancelMinimumApplies").toBool(),
+                 "a queue start with no server value falls back to free");
+
+        auto queueRead = [](int flag) {
+            SessionInfo info = sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-hold"));
+            info.startPath = QStringLiteral("queue");
+            if (flag >= 0) {
+                info.hasCancelMinimumApplies = true;
+                info.cancelMinimumApplies = flag != 0;
+            }
+            return info;
+        };
+
+        // Same start_path (`queue`) on both reads: the flag alone flips the property (B2-08).
+        report(client, queueRead(0));
+        QCOMPARE(client.property("cancelMinimumApplies").toBool(), false);
+        report(client, queueRead(1));
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), true, 5000);
+        report(client, queueRead(0));
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), false, 5000);
+
+        // resetConnecting clears the stored server value, not only the start path: the next queue
+        // read with no server fact falls back to free instead of keeping the old true.
+        report(client, queueRead(1));
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), true, 5000);
+        client.interrupt(); // pre-engine path: resetConnecting
+        QCOMPARE(client.property("cancelMinimumApplies").toBool(), false);
+        report(client, queueRead(-1));
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), false, 5000);
+
+        // beginSession resets it too: a fresh attempt starts unknown.
+        report(client, queueRead(1));
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), true, 5000);
+        client.beginSession(QStringLiteral("s-next"));
+        QCOMPARE(client.property("cancelMinimumApplies").toBool(), false);
+        SessionInfo nextQueue =
+            sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-next"));
+        nextQueue.startPath = QStringLiteral("queue");
+        report(client, nextQueue);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), false, 5000);
+    }
+
+    /// 3.68.0/ADR-0212 item 2: an attributed queue wake makes the server's fact true whatever the
+    /// start path; the shown confirmation sends the one marked strict Cancel.
+    void anAttributedQueueConfirmationSendsOneMarkedStrictCancel()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("queue"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(200);
+
+        SessionInfo queueWake =
+            sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-hold"));
+        queueWake.startPath = QStringLiteral("queue");
+        queueWake.hasCancelMinimumApplies = true;
+        queueWake.cancelMinimumApplies = true;
+        report(client, queueWake);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), true, 5000);
+
+        seathub::g_showEndChoiceCalls = 0;
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        const QJsonObject sent =
+            QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-hold/cancel")))
+                .object();
+        QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
+        QCOMPARE(sent.size(), 1);
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                         "s-hold.json"));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+    }
+
+    /// 3.68.0/ADR-0212 item 2: the confirmation captures the flag it showed and sends nothing when
+    /// the server's fact changed since - via an explicit false read or a start-path change while
+    /// the value was unknown (the fallback follows the path).
+    void aFeeFlagThatTurnedFalseRefusesTheConfirmation()
+    {
+        {
+            SeatHubClient client;
+            reachConnectingWithStartPath(client, QStringLiteral("queue"));
+            QVERIFY(!QTest::currentTestFailed());
+            m_fake->answerCancel(200);
+
+            SessionInfo queueTrue =
+                sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-hold"));
+            queueTrue.startPath = QStringLiteral("queue");
+            queueTrue.hasCancelMinimumApplies = true;
+            queueTrue.cancelMinimumApplies = true;
+            report(client, queueTrue);
+            QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), true, 5000);
+
+            SessionInfo queueFalse = queueTrue;
+            queueFalse.cancelMinimumApplies = false;
+            report(client, queueFalse);
+            QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), false, 5000);
+
+            client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
+            QTest::qWait(250);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+            QCOMPARE(client.appState(), QStringLiteral("connecting"));
+            QCOMPARE(client.cancelUnconfirmed(), false);
+            const QString journal =
+                QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                    .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                             "s-hold.json"));
+            QVERIFY2(!QFile::exists(journal), "a mismatched flag must write no journal record");
+        }
+        {
+            // The start path changed from boot to queue while the value was unknown: the fallback
+            // the popup showed (boot -> true) no longer matches the current fact (queue -> false).
+            SeatHubClient client;
+            reachConnectingWithStartPath(client, QStringLiteral("boot"));
+            QVERIFY(!QTest::currentTestFailed());
+            m_fake->answerCancel(200);
+            QVERIFY(client.property("cancelMinimumApplies").toBool());
+            SessionInfo queueUnknown =
+                sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-hold"));
+            queueUnknown.startPath = QStringLiteral("queue");
+            report(client, queueUnknown);
+            QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), false, 5000);
+
+            client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
+            QTest::qWait(250);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+            QCOMPARE(client.appState(), QStringLiteral("connecting"));
+            QCOMPARE(client.cancelUnconfirmed(), false);
+        }
+    }
+
+    /// ADR-0212 item 1 (ruling 1): once RentaPC's own pairing completed, Cancel is hidden and no
+    /// strict Cancel may be sent on any start path. `confirmBootCancel` before the stream returns
+    /// with nothing sent; it never opens the End question either until the stream is live.
+    void pairedConfirmBootCancelBeforeTheStreamSendsNothing()
+    {
+        for (const QString& path :
+             { QStringLiteral("queue"), QStringLiteral("fast"), QStringLiteral("boot") }) {
             // 08-35: the live paired attempt has a started engine (`active()` true) and no stream
             // yet. Without an attached engine `start()` fails closed and the attempt this test
             // means to cover never exists.
@@ -10293,76 +10442,87 @@ private slots:
             QVERIFY2(client.appState() != QStringLiteral("error"), qPrintable(path));
             QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
 
-            // A confirmation for another attempt sends nothing and writes no record.
-            client.confirmBootCancel(nullptr, QStringLiteral("s-other"));
+            // A confirmation for another attempt sends nothing.
+            client.confirmBootCancel(nullptr, QStringLiteral("s-other"),
+                                     client.property("cancelMinimumApplies").toBool());
             QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
             QCOMPARE(engine.endChoiceRequests.load(), 0);
 
-            // The shown attempt's confirmation journals the marked Cancel and posts it once.
+            // The shown attempt's confirmation sends nothing at all after pairing, before stream:
+            // no strict Cancel, no journal record, no End question and no End.
             const QString journal =
                 QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
                     .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
                                              "s-hold.json"));
-            m_fake->holdNextCancelAnswer();
-            client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
-            QTRY_VERIFY_WITH_TIMEOUT(
-                m_fake->countOfPathEndingWith(QStringLiteral("/cancel")) == 1, 15000);
-            QVERIFY2(QFile::exists(journal), qPrintable(path));
-            const QJsonObject record = QJsonDocument::fromJson(readAll(journal)).object();
-            QCOMPARE(record.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
-            const QJsonObject sent = QJsonDocument::fromJson(
-                                         m_fake->bodyFor(
-                                             QStringLiteral("/api/sessions/s-hold/cancel")))
-                                         .object();
-            QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
-            QCOMPARE(sent.size(), 1);
-            // The disclosed Cancel is the answer: no second End question over it, and no End.
+            client.confirmBootCancel(nullptr, QStringLiteral("s-hold"),
+                                     client.property("cancelMinimumApplies").toBool());
+            QTest::qWait(300);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
             QCOMPARE(engine.endChoiceRequests.load(), 0);
             QCOMPARE(engine.confirmedActiveRequests.load(), 0);
             QCOMPARE(seathub::g_showEndChoiceCalls, 0);
-            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
-            m_fake->releaseHeldCancel(200);
-            // The confirmed answer retires the journal record before the next client launches
-            // (a fresh client's launch drain must not replay this attempt's record).
-            QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
-            // A confirmed Cancel stops the engine this attempt had already started, once.
-            QTRY_COMPARE_WITH_TIMEOUT(engine.interrupts.load(), 1, 10000);
-            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
-            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
-            QCOMPARE(engine.endChoiceRequests.load(), 0);
+            QVERIFY2(!QFile::exists(journal), qPrintable(path));
             client.session()->attachSession(nullptr);
         }
     }
 
-    /// 08-35: the same live paired attempt, but the server answers 409 (the session became ACTIVE
-    /// first). The strict record is dropped and the one End question opens, over a stream; no
-    /// second `/cancel` and no End is sent by the facade itself.
-    void pairedConfirmationThatLosesTheRaceOpensTheEndQuestionOnce()
+    /// ADR-0212 item 1: once pairing completed, `cancelConnecting` is the ordinary End question,
+    /// never a strict Cancel. Pin of the existing active-engine route.
+    void pairedCancelConnectingAsksTheEndQuestionAndSendsNoCancel()
     {
         FakeEngineSession engine;
         SeatHubClient client;
-        reachConnectingWithStartPath(client, QStringLiteral("fast"));
+        reachConnectingWithStartPath(client, QStringLiteral("queue"));
         QVERIFY(!QTest::currentTestFailed());
-        m_fake->answerCancel(409,
-                             playConflictBody(QStringLiteral("You already have a session running."),
-                                             QStringLiteral("SH-4K2XQ1")));
+        m_fake->answerCancel(200);
         client.session()->attachSession(&engine);
         emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
         QVERIFY(client.property("renterPaired").toBool());
         QVERIFY2(client.session()->active(), "the engine started: this is the live paired attempt");
+        seathub::g_showEndChoiceCalls = 0;
 
+        client.cancelConnecting(nullptr);
+
+        QTRY_COMPARE_WITH_TIMEOUT(engine.endChoiceRequests.load(), 1, 10000);
+        QTest::qWait(300);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(engine.confirmedActiveRequests.load(), 0);
+        client.session()->attachSession(nullptr);
+    }
+
+    /// 3.68.0/ADR-0212 item 1: an unpaired strict Cancel answered by the server's canonical 409
+    /// (the session became ACTIVE first, or is paired on its current assignment) drops its strict
+    /// record and opens the one End question exactly once; nothing else is sent.
+    void aCancelThatLosesToPairingOpensTheEndQuestionOnce()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("boot"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(409,
+                             playConflictBody(QStringLiteral("You already have a session running."),
+                                             QStringLiteral("SH-4K2XQ1")));
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = false;
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
+
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+        QVERIFY2(seathub::g_showEndChoiceActive,
+                 "the server's ACTIVE word puts the stream's cost line on the dialog");
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        const QJsonObject sent = QJsonDocument::fromJson(
+                                     m_fake->bodyFor(QStringLiteral("/api/sessions/s-hold/cancel")))
+                                     .object();
+        QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
         const QString journal =
             QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
                 .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
                                          "s-hold.json"));
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
-
-        QTRY_COMPARE_WITH_TIMEOUT(engine.confirmedActiveRequests.load(), 1, 15000);
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
-        QCOMPARE(engine.endChoiceRequests.load(), 0);
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
-        client.session()->attachSession(nullptr);
+        QTest::qWait(200);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
     }
 
     /// 08-35: once this attempt's stream has started, the paired confirmation is the End question
@@ -10382,7 +10542,7 @@ private slots:
         QCOMPARE(client.appState(), QStringLiteral("streaming"));
         QVERIFY2(client.property("renterPaired").toBool(),
                  "the paired fact survives the stream start, so the guard reaches the redirect");
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), false);
 
         QTRY_COMPARE_WITH_TIMEOUT(engine.endChoiceRequests.load(), 1, 10000);
         QTest::qWait(300);
@@ -10412,7 +10572,7 @@ private slots:
             QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
                 .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
                                          "s-hold.json"));
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), false);
         QTest::qWait(500);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), cancelsBefore);
         QVERIFY(!QFile::exists(journal));
@@ -17185,13 +17345,17 @@ private slots:
     /// boot's press as `billing_from`, or `no_limit` with null billing. `startPath` is `boot`
     /// unless a test asks for a queue wait.
     static QByteArray heldSessionBody(const QString& id, const QJsonObject& seatHold,
-                                      const QString& startPath = QStringLiteral("boot"))
+                                      const QString& startPath = QStringLiteral("boot"),
+                                      int cancelMinimumApplies = -1)
     {
         QJsonObject object;
         object.insert(QStringLiteral("id"), id);
         object.insert(QStringLiteral("state"), QStringLiteral("PREPARING"));
         object.insert(QStringLiteral("start_path"), startPath);
         object.insert(QStringLiteral("seat_hold"), seatHold);
+        if (cancelMinimumApplies >= 0) {
+            object.insert(QStringLiteral("cancel_minimum_applies"), cancelMinimumApplies != 0);
+        }
         return QJsonDocument(object).toJson(QJsonDocument::Compact);
     }
 
@@ -17558,7 +17722,7 @@ private slots:
         // B7: a release confirmation that still names the wait the popup showed arrives after
         // READY converted it. It belongs to Home's hold card, sends nothing, and writes no record.
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 30, false,
-                               QStringLiteral("ready"));
+                               QStringLiteral("ready"), true);
         QTest::qWait(150);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
@@ -17596,7 +17760,7 @@ private slots:
         m_fake->setEndProbe([recordPath]() { return QFile::exists(recordPath); });
         m_fake->answerEnd(200);
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 60, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         QTRY_VERIFY_WITH_TIMEOUT(
             m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-waiting/end")), 15000);
 
@@ -17650,7 +17814,7 @@ private slots:
         m_fake->setEndProbe([recordPath]() { return QFile::exists(recordPath); });
         m_fake->answerEnd(200);
         client.releaseHeldWait(QStringLiteral("s-queue"), QStringLiteral("queue"), 10, false,
-                               QStringLiteral("ready"));
+                               QStringLiteral("ready"), false);
         QTRY_VERIFY_WITH_TIMEOUT(
             m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-queue/end")), 15000);
 
@@ -17673,6 +17837,99 @@ private slots:
             client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
         QCOMPARE(client.appState(), QStringLiteral("home"));
         QVERIFY(!client.hasSavedEnd());
+    }
+
+    /// 3.68.0/ADR-0212 item 2: a recovered queue wait whose server fact says the fee applies (an
+    /// attributed queue wake) carries the flag and its confirmed release sends the marker, whatever
+    /// the start path; a confirmation whose shown flag differs sends nothing.
+    void aHeldQueueWaitReleaseWithTheFeeShownCarriesTheMarker()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("ready"));
+        m_fake->answerSessionBody(
+            heldSessionBody(QStringLiteral("s-queue"), seatHold, QStringLiteral("queue"), 1));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-queue");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+        QCOMPARE(client.heldWait().value(QStringLiteral("startPath")).toString(),
+                 QStringLiteral("queue"));
+        QVERIFY2(client.heldWait().value(QStringLiteral("cancelMinimumApplies")).toBool(),
+                 "the held wait carries the server's fee flag");
+
+        // The popup showed the fee; a confirmation whose shown flag differs sends nothing.
+        client.releaseHeldWait(QStringLiteral("s-queue"), QStringLiteral("queue"), 10, false,
+                               QStringLiteral("ready"), false);
+        QTest::qWait(200);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+
+        m_fake->answerEnd(200);
+        client.releaseHeldWait(QStringLiteral("s-queue"), QStringLiteral("queue"), 10, false,
+                               QStringLiteral("ready"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-queue/end")), 15000);
+        const QJsonObject body =
+            QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-queue/end")))
+                .object();
+        QCOMPARE(body.value(QStringLiteral("hold")).toBool(), true);
+        QCOMPARE(body.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
+        QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+    }
+
+    /// 3.68.0/ADR-0212 item 2 + 08-39: the SSE session doorbell wakes a passive held wait to
+    /// re-read its session, so a queue wake accepted while the popup is closed updates the fee.
+    void aRecoveredHeldWaitLearnsTheFeeFromTheSessionDoorbell()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("ready"));
+        m_fake->answerSessionBody(
+            heldSessionBody(QStringLiteral("s-waiting"), seatHold, QStringLiteral("queue"), 0));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+        QVERIFY2(!client.heldWait().value(QStringLiteral("cancelMinimumApplies")).toBool(),
+                 "the recovered queue wait starts free");
+
+        const int readsBefore =
+            m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting"));
+        // A frame for another session changes nothing and causes no read.
+        emit client.sse()->sessionState(
+            sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-other")));
+        QTest::qWait(150);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting")),
+                 readsBefore);
+
+        // The server rings this session after a wake was accepted: the re-read carries the fee.
+        m_fake->answerSessionBody(
+            heldSessionBody(QStringLiteral("s-waiting"), seatHold, QStringLiteral("queue"), 1));
+        emit client.sse()->sessionState(
+            sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-waiting")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("cancelMinimumApplies")).toBool(), 15000);
+        QVERIFY(m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting"))
+                > readsBefore);
+        QCOMPARE(client.heldWait().value(QStringLiteral("sessionId")).toString(),
+                 QStringLiteral("s-waiting"));
     }
 
     /// 08-17/B7: a release confirmation whose snapshot does not match the current held wait (wrong
@@ -17698,17 +17955,20 @@ private slots:
             client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
 
         client.releaseHeldWait(QStringLiteral("s-other"), QStringLiteral("boot"), 60, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("queue"), 60, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 30, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 60, true,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 60, false,
-                               QStringLiteral("ready"));
+                               QStringLiteral("ready"), true);
         client.releaseHeldWait(QString(), QStringLiteral("boot"), 60, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
+        // The same matching snapshot with the fee flag wrong (the boot wait carries true): refused.
+        client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 60, false,
+                               QStringLiteral("request"), false);
         QTest::qWait(200);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
@@ -17739,7 +17999,7 @@ private slots:
 
         m_fake->answerEnd(0);
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 10, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         QTRY_COMPARE_WITH_TIMEOUT(client.heldWait().value(QStringLiteral("busy")).toBool(), false,
                                   15000);
         QCOMPARE(client.heldWait().value(QStringLiteral("active")).toBool(), true);
@@ -17785,7 +18045,7 @@ private slots:
             m_fake->setEndProbe([recordPath]() { return QFile::exists(recordPath); });
             m_fake->answerEnd(0); // the first POST never reaches the server
             client.releaseHeldWait(sessionId, QStringLiteral("boot"), 60, false,
-                                   QStringLiteral("request"));
+                                   QStringLiteral("request"), true);
             QTRY_VERIFY_WITH_TIMEOUT(
                 m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1, 15000);
             QVERIFY2(m_fake->endOutboxExistedAtFirstEnd(),
@@ -17846,7 +18106,7 @@ private slots:
                                        .filePath(QStringLiteral("s-waiting.waiting-release"));
         m_fake->answerEnd(404, QByteArrayLiteral("<html>404</html>"));
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 10, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         QTRY_VERIFY_WITH_TIMEOUT(
             m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1, 15000);
         // The bare 404 sends the authenticated owned read; its PREPARING body is not proof.
@@ -17907,7 +18167,7 @@ private slots:
         m_fake->answerSessionReadStatus(404);
         m_fake->answerEnd(404, QByteArrayLiteral("<html>404</html>"));
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 10, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);
         QTRY_COMPARE_WITH_TIMEOUT(
             client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
@@ -17947,7 +18207,7 @@ private slots:
                                   QStringLiteral("You already have a session running."),
                                   QStringLiteral("SH-4K2XQ1")));
         client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("boot"), 10, false,
-                               QStringLiteral("request"));
+                               QStringLiteral("request"), true);
         QTRY_VERIFY_WITH_TIMEOUT(
             m_fake->countOfPathEndingWith(QStringLiteral("/end")) >= 1, 15000);
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(recordPath), 15000);

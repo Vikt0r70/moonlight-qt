@@ -1124,6 +1124,8 @@ void SeatHubClient::beginSession(const QString& sessionId)
     seathub::dismissEndChoice();
     setAttachedSessionEnded(false);
     setRenterPaired(false);
+    // 3.68.0/ADR-0212 item 2: a new attempt starts with no server Cancel-minimum fact.
+    setCancelMinimumAppliesState(false, false);
     m_attemptEndedByCancel = false; // 04-29 (D1): a new attempt was not ended by a Cancel.
     m_cancelRequested = false; // CR-01: a new attempt starts un-cancelled.
     m_cancelStopRequested = false; // CR-01/WR-01: and its engine has not been stopped yet.
@@ -1377,6 +1379,31 @@ void SeatHubClient::setRenterPaired(bool paired)
     }
     m_renterPaired = paired;
     emit renterPairedChanged();
+}
+
+void SeatHubClient::setStartPath(const QString& path)
+{
+    const bool before = cancelMinimumApplies();
+    if (m_startPath == path) {
+        return;
+    }
+    m_startPath = path;
+    emit startPathChanged();
+    // With no server value the fallback (a `boot` start) follows the path, so its effective value
+    // may have changed too.
+    if (before != cancelMinimumApplies()) {
+        emit cancelMinimumAppliesChanged();
+    }
+}
+
+void SeatHubClient::setCancelMinimumAppliesState(bool hasValue, bool applies)
+{
+    const bool before = cancelMinimumApplies();
+    m_hasCancelMinimumApplies = hasValue;
+    m_cancelMinimumApplies = hasValue && applies;
+    if (before != cancelMinimumApplies()) {
+        emit cancelMinimumAppliesChanged();
+    }
 }
 
 void SeatHubClient::interruptCancelledEngine()
@@ -1954,8 +1981,9 @@ void SeatHubClient::showWaitingReleaseUnconfirmed(const QString& sessionId, cons
     setHeldWait(true, sessionId, m_heldWait.value(QStringLiteral("minutes")).toInt(),
                 m_heldWait.value(QStringLiteral("noLimit")).toBool(),
                 m_heldWait.value(QStringLiteral("billingFrom")).toString(),
-                m_heldWait.value(QStringLiteral("startPath")).toString(), sentence, reference,
-                false);
+                m_heldWait.value(QStringLiteral("startPath")).toString(),
+                m_heldWait.value(QStringLiteral("cancelMinimumApplies")).toBool(), sentence,
+                reference, false);
 }
 
 void SeatHubClient::handleTeardownEndAnswered(const QString& sessionId, quint64 token,
@@ -3151,11 +3179,10 @@ void SeatHubClient::resetConnecting()
     // showing while no stage is set.
     m_waitEnded = false;
     setQueuePlace(0);
-    // 3.59.0/ADR-0203 AD-8: a new attempt starts with no seat held and no path yet.
-    if (m_startPath != QString()) {
-        m_startPath = QString();
-        emit startPathChanged();
-    }
+    // 3.59.0/ADR-0203 AD-8 + 3.68.0/ADR-0212 item 2: a new attempt starts with no seat held, no
+    // path yet and no server Cancel-minimum fact (the old fallback applies until a read lands).
+    setStartPath(QString());
+    setCancelMinimumAppliesState(false, false);
     setSeatHoldState(false, false, 0, false, QString(), QString(), QString());
     if (m_connectStage == 0 && m_stageText.isEmpty()) {
         return;
@@ -3819,7 +3846,8 @@ bool SeatHubClient::hasConfirmedWaitingHold() const
 
 void SeatHubClient::setHeldWait(bool active, const QString& sessionId, int minutes, bool noLimit,
                                 const QString& billingFrom, const QString& startPath,
-                                const QString& error, const QString& reference, bool busy)
+                                bool cancelFeeApplies, const QString& error,
+                                const QString& reference, bool busy)
 {
     QVariantMap next;
     next.insert(QStringLiteral("active"), active);
@@ -3828,6 +3856,8 @@ void SeatHubClient::setHeldWait(bool active, const QString& sessionId, int minut
     next.insert(QStringLiteral("noLimit"), noLimit);
     next.insert(QStringLiteral("billingFrom"), billingFrom);
     next.insert(QStringLiteral("startPath"), startPath);
+    // 3.68.0/ADR-0212 item 2: the server's per-Play Cancel-minimum fact for this waiting seat.
+    next.insert(QStringLiteral("cancelMinimumApplies"), cancelFeeApplies);
     next.insert(QStringLiteral("text"), seatHoldLengthText(minutes, noLimit, false));
     next.insert(QStringLiteral("textArabic"), seatHoldLengthText(minutes, noLimit, true));
     next.insert(QStringLiteral("heldText"),
@@ -3855,7 +3885,7 @@ void SeatHubClient::clearHeldWait()
         return;
     }
     const bool wasPassiveView = m_appState == QLatin1String(kStateConnecting) && m_sessionId.isEmpty();
-    setHeldWait(false, QString(), 0, false, QString(), QString(), QString(), QString());
+    setHeldWait(false, QString(), 0, false, QString(), QString(), false, QString(), QString());
     if (wasPassiveView) {
         setAppState(QString::fromLatin1(kStateHome));
     }
@@ -3918,9 +3948,13 @@ void SeatHubClient::applyHeldWaitRead(const QString& liveSessionId,
         clearHeldWait();
         return;
     }
+    // 3.68.0/ADR-0212 item 2: the server's per-Play fact when known; otherwise the earlier rule
+    // (a `boot` start). Carried on the recovered wait so its popup shows the fee it applies.
+    const bool cancelFeeApplies = session.hasCancelMinimumApplies
+        ? session.cancelMinimumApplies : session.startPath == QLatin1String("boot");
     setHeldWait(true, sessionId, session.seatHoldMinutes,
                 session.seatHoldNoLimit, session.seatHoldBillingFrom, session.startPath,
-                QString(), QString());
+                cancelFeeApplies, QString(), QString());
     // The recovered seat is drawn on Connecting, where the attached attempt's own held state lives.
     // Nothing was posted, paired or resumed to get here.
     if (m_sessionId.isEmpty()
@@ -3931,13 +3965,14 @@ void SeatHubClient::applyHeldWaitRead(const QString& liveSessionId,
 
 void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
                                     int shownMinutes, bool shownNoLimit,
-                                    const QString& shownBillingFrom)
+                                    const QString& shownBillingFrom, bool shownFeeApplies)
 {
     // H12 / ADR-0203 AM-4 / B3: the one pre-READY release. A boot seat bills from the press and a
     // queue place is free, so leaving a recovered wait with no way to end it would let a boot hold
-    // accrue with no customer stop. 08-17 / B7: the popup hands back the snapshot it showed; a
-    // snapshot that no longer names the waiting seat, its path, length, no-limit or billing origin
-    // changes nothing and sends nothing (a converted wait belongs to Home).
+    // accrue with no customer stop. 08-17 / B7 + 3.68.0/ADR-0212 item 2: the popup hands back the
+    // snapshot it showed; a snapshot that no longer names the waiting seat, its path, length,
+    // no-limit flag, billing origin or the fee flag it showed changes nothing and sends nothing (a
+    // converted wait belongs to Home).
     if (m_heldWaitSessionId.isEmpty() || !m_controlPlane) {
         return;
     }
@@ -3951,7 +3986,9 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
     if (shownStartPath != m_heldWait.value(QStringLiteral("startPath")).toString()
         || shownMinutes != m_heldWait.value(QStringLiteral("minutes")).toInt()
         || shownNoLimit != m_heldWait.value(QStringLiteral("noLimit")).toBool()
-        || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()) {
+        || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()
+        || shownFeeApplies
+               != m_heldWait.value(QStringLiteral("cancelMinimumApplies")).toBool()) {
         return;
     }
     const QString sessionId = m_heldWaitSessionId;
@@ -3959,8 +3996,9 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
     const bool noLimit = m_heldWait.value(QStringLiteral("noLimit")).toBool();
     const QString billingFrom = m_heldWait.value(QStringLiteral("billingFrom")).toString();
     const QString startPath = m_heldWait.value(QStringLiteral("startPath")).toString();
-    setHeldWait(true, sessionId, minutes, noLimit, billingFrom, startPath, QString(), QString(),
-                true);
+    const bool feeApplies = m_heldWait.value(QStringLiteral("cancelMinimumApplies")).toBool();
+    setHeldWait(true, sessionId, minutes, noLimit, billingFrom, startPath, feeApplies,
+                QString(), QString(), true);
     // The customer's own release of a held seat is `/end` with `hold: true` and no length: the
     // server settles the elapsed whole minutes of a boot hold, or gives up a free queue place, and
     // ends the session in that one transaction (`customer.py:1019-1027`). A strict Cancel would
@@ -3970,8 +4008,9 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
     report.hasHold = true;
     report.hold = true;
     report.holdMinutes = -1;
-    // 08-17 / B7: only the matched boot wait carries the disclosed fee marker; a queue wait is free.
-    report.bootCancelMinimumDisclosed = shownStartPath == QLatin1String("boot");
+    // 3.68.0/ADR-0212 item 2: the marker is the fee flag the popup showed (the server's per-Play
+    // fact, whatever the start path), and the confirmation matched the current fact above.
+    report.bootCancelMinimumDisclosed = shownFeeApplies;
     // 08-27 T2 (WR-02): the exact intent is journalled to disk before the first POST, in its own
     // `.waiting-release` sibling, so an app exit before the server confirms cannot lose the
     // customer's confirmed release. The existing serialized, account-fenced drain owns the send
@@ -3983,8 +4022,8 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
         // with the local retry sentence so the customer can press End hold again.
         const SeatHubFailure failure = SeatHubFailure::local(
             QStringLiteral("We couldn't end this hold. Try again in a moment."));
-        setHeldWait(true, sessionId, minutes, noLimit, billingFrom, startPath, failure.error,
-                    failure.reference, false);
+        setHeldWait(true, sessionId, minutes, noLimit, billingFrom, startPath, feeApplies,
+                    failure.error, failure.reference, false);
         return;
     }
     captureSentEndIntent(sessionId, EndDelivery::WaitingRelease, &written);
@@ -4001,7 +4040,9 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
         interrupt();
         return;
     }
-    if (m_session && m_session->active()) {
+    // ADR-0212 item 1: once RentaPC's own pairing completed (or the engine is active) Cancel is
+    // hidden and the press is the ordinary End question, never a strict Cancel.
+    if ((m_session && m_session->active()) || m_renterPaired) {
         requestEndChoice(owner);
         return;
     }
@@ -4019,13 +4060,12 @@ void SeatHubClient::cancelConnecting(QWindow* owner)
     sendStrictCancel(owner, sessionId, false);
 }
 
-void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessionId)
+void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessionId,
+                                      bool shownFeeApplies)
 {
-    // 08-17 / B7 + ADR-0211 item 4a: the warning's confirmation belongs to the attempt it showed and
-    // to a start that takes it - a `boot` start, or a `fast`/`queue` start once RentaPC's own
-    // pairing completed. Anything else returns before changing state, journalling or sending.
-    if (shownSessionId.isEmpty() || shownSessionId != m_sessionId
-        || !(m_startPath == QLatin1String("boot") || m_renterPaired)) {
+    // 08-17 / B7: the warning's confirmation belongs to the attempt it showed. Anything else
+    // returns before changing state, journalling or sending.
+    if (shownSessionId.isEmpty() || shownSessionId != m_sessionId) {
         return;
     }
     // 08-35: an attempt that already ended (refused start, confirmed Cancel, failure) takes no late
@@ -4040,10 +4080,19 @@ void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessio
     }
     // 08-35: a paired attempt has a started engine (`active()`) well before its stream, so the
     // engine's state is not the test. Only a live stream, or the server's own ACTIVE word, makes
-    // this the End question; before that the disclosed confirmation is the strict Cancel and
-    // interrupts the engine itself (sendStrictCancel).
+    // this the End question; before that the confirmation is the strict Cancel.
     if (m_streamStarted || m_activeTermsLatched) {
         requestEndChoice(owner);
+        return;
+    }
+    // ADR-0212 item 1 (ruling 1): no strict Cancel after RentaPC's own pairing completed. Before
+    // the stream there is nothing to end, so the late confirmation sends nothing and asks nothing.
+    if (m_renterPaired) {
+        return;
+    }
+    // 3.68.0/ADR-0212 item 2: the confirmation showed the server's fact and captured it; a fact
+    // that changed since (including a start-path change under the fallback) sends nothing.
+    if (shownFeeApplies != cancelMinimumApplies()) {
         return;
     }
     m_cancelRequested = true;
@@ -4052,7 +4101,7 @@ void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessio
         interrupt();
         return;
     }
-    sendStrictCancel(owner, sessionId, true);
+    sendStrictCancel(owner, sessionId, shownFeeApplies);
 }
 
 void SeatHubClient::sendStrictCancel(QWindow* owner, const QString& sessionId,
@@ -4182,10 +4231,11 @@ void SeatHubClient::postSeatHold(int minutes)
                 if (result.ok) {
                     SessionInfo session;
                     if (SessionInfo::parse(result.body, &session)) {
-                        if (m_startPath != session.startPath) {
-                            m_startPath = session.startPath;
-                            emit startPathChanged();
-                        }
+                        setStartPath(session.startPath);
+                        // 3.68.0/ADR-0212 item 2: every session answer updates the fee fact too,
+                        // independently of whether the start path changed.
+                        setCancelMinimumAppliesState(session.hasCancelMinimumApplies,
+                                                     session.cancelMinimumApplies);
                         setSeatHoldState(true, false, session.seatHoldMinutes,
                                          session.seatHoldNoLimit, QString(), QString(), QString(),
                                          session.seatHoldBillingFrom);
@@ -5996,10 +6046,10 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     // 3.59.0/ADR-0203 AD-8: the Play's own route decides which controls Connecting may show, and the
     // seat the server says is kept is what the screen reads as held. Both are the latest answer's
     // own - the client keeps no copy across answers, exactly as the place line above.
-    if (m_startPath != session.startPath) {
-        m_startPath = session.startPath;
-        emit startPathChanged();
-    }
+    setStartPath(session.startPath);
+    // 3.68.0/ADR-0212 item 2 (B2-08): the server's per-Play Cancel-minimum fact is read on EVERY
+    // session read, outside the start-path change guard, so an unchanged path still updates it.
+    setCancelMinimumAppliesState(session.hasCancelMinimumApplies, session.cancelMinimumApplies);
     // ADR-0211 item 4a: a read that moves the session back before READY (the READY-timeout retry,
     // or the initial allocation) means the attempt has no completed pairing for this assignment.
     if (session.state == QLatin1String("REQUESTED") || session.state == QLatin1String("ALLOCATED")
@@ -6350,6 +6400,25 @@ void SeatHubClient::handleAccountState(const AccountStateInfo& account)
 
 void SeatHubClient::handleSseSessionState(const SessionInfo& session)
 {
+    // 3.68.0/ADR-0212 item 2 + 08-39 doorbell: a session frame for the recovered waiting seat
+    // re-reads that session, so a queue wake accepted while the popup is closed shows the fee next
+    // time. A passive view has no pairing poll of its own.
+    if (!m_heldWaitSessionId.isEmpty() && m_sessionId.isEmpty() && m_controlPlane && m_signedIn
+        && !session.id.isEmpty() && session.id == m_heldWaitSessionId) {
+        const QString liveSessionId = m_heldWaitSessionId;
+        const quint64 read = ++m_heldWaitRead;
+        const quint64 epoch = m_authEpoch;
+        m_controlPlane->fetchSession(
+            liveSessionId, [this, read, epoch, liveSessionId](const ControlPlaneResult& result) {
+                onClientThread(this, [this, read, epoch, liveSessionId, result]() {
+                    if (read != m_heldWaitRead || epoch != m_authEpoch || !m_signedIn
+                        || m_liveSessionSeen != liveSessionId) {
+                        return;
+                    }
+                    applyHeldWaitRead(liveSessionId, result);
+                });
+            });
+    }
     // Only the session currently being connected: a state for a different (stale, or already
     // superseded by a fresh Play) session must not wake a poll that no longer concerns it. Mirrors
     // `handleSessionState()`'s own guard.

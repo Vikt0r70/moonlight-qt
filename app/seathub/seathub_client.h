@@ -220,10 +220,15 @@ class SeatHubClient : public QObject
     /// `minutes` (0 under `noLimit`), `noLimit`, `text` and `textArabic` (the chosen length in the
     /// copy deck's words), `error`, `errorArabic` and `reference` (a refusal, shown on this screen).
     Q_PROPERTY(QString startPath READ startPath NOTIFY startPathChanged)
-    /// ADR-0211 item 4a: true once RentaPC's own pairing completed for the live attempt, so a fast
-    /// or queue start shows Cancel and takes the one Cancel confirmation. Cleared on a read before
-    /// READY (the READY-timeout retry), on resetConnecting and on a new beginSession.
+    /// ADR-0211 item 4a + ADR-0212 item 1: true once RentaPC's own pairing completed for the live
+    /// attempt; Cancel is hidden from then on and no strict Cancel may be sent. Cleared on a read
+    /// before READY (the READY-timeout retry), on resetConnecting and on a new beginSession.
     Q_PROPERTY(bool renterPaired READ renterPaired NOTIFY renterPairedChanged)
+    /// 3.68.0/ADR-0212 item 2: the server's own per-Play Cancel-minimum fact
+    /// (`Session.cancel_minimum_applies`). When the server sent a boolean that is the value; while
+    /// it is unknown it falls back to the earlier rule (a `boot` start). Read on every session read
+    /// and reset with the attempt.
+    Q_PROPERTY(bool cancelMinimumApplies READ cancelMinimumApplies NOTIFY cancelMinimumAppliesChanged)
     Q_PROPERTY(QVariantMap seatHold READ seatHold NOTIFY seatHoldChanged)
 
     /// H12 / ADR-0203 AM-4: the waiting seat the server still keeps for this account - a seat hold
@@ -511,11 +516,15 @@ public:
     /// After the engine handoff the route is unchanged: this is the ordinary End question.
     Q_INVOKABLE void cancelConnecting(QWindow* owner = nullptr);
 
-    /// 08-17 / B7: the boot Cancel warning's own confirmation. Sends the same strict `/cancel` as
-    /// `cancelConnecting()` with `boot_cancel_minimum_disclosed: true` only while the attempt the
-    /// warning showed (`shownSessionId`) is still the attached attempt and the start path is still
-    /// `boot`; a stale confirmation returns with no state change, no journal record and no request.
-    Q_INVOKABLE void confirmBootCancel(QWindow* owner, const QString& shownSessionId);
+    /// 08-17 / B7 + 3.68.0/ADR-0212 items 1 and 2: the Cancel confirmation's own confirmation.
+    /// Sends the same strict `/cancel` as `cancelConnecting()` with `boot_cancel_minimum_disclosed`
+    /// set from the flag the warning showed (`shownFeeApplies`) only while the attempt the warning
+    /// showed (`shownSessionId`) is still the attached attempt and the effective fact still equals
+    /// that shown flag; once this attempt is paired it sends nothing (the End question still opens
+    /// when the stream or the server's ACTIVE word is live). A stale confirmation returns with no
+    /// state change, no journal record and no request.
+    Q_INVOKABLE void confirmBootCancel(QWindow* owner, const QString& shownSessionId,
+                                       bool shownFeeApplies);
 
     /// True when the last strict Cancel could not be confirmed; the server may still own the
     /// session, so the strict record stays for the next launch. Cleared by the next confirmed
@@ -532,6 +541,11 @@ public:
 
     QString startPath() const { return m_startPath; }
     bool renterPaired() const { return m_renterPaired; }
+    bool cancelMinimumApplies() const
+    {
+        return m_hasCancelMinimumApplies ? m_cancelMinimumApplies
+                                         : m_startPath == QLatin1String("boot");
+    }
     QVariantMap seatHold() const { return m_seatHold; }
     QVariantMap heldWait() const { return m_heldWait; }
 
@@ -562,14 +576,15 @@ public:
     /// disclosure (this ending is the release of a held seat, not a stream's Hold answer). One
     /// request at a time; an unconfirmed answer never looks successful. 08-17 / B7: the confirmation
     /// hands back the snapshot the popup showed (`shownSessionId`, `shownStartPath`, `shownMinutes`,
-    /// `shownNoLimit`, `shownBillingFrom`); a snapshot that no longer matches the waiting seat sends
-    /// nothing. A matched boot wait carries `boot_cancel_minimum_disclosed: true`, a queue wait none.
+    /// `shownNoLimit`, `shownBillingFrom`, `shownFeeApplies`); a snapshot that no longer matches the
+    /// waiting seat or its current fee fact sends nothing. 3.68.0/ADR-0212 item 2: a matched
+    /// confirmation carries `boot_cancel_minimum_disclosed` from the shown flag, whatever the path.
     /// 08-27 (WR-02): the exact intent is journalled to the durable End outbox
     /// (`EndDelivery::WaitingRelease`, `<session>.waiting-release`) before the first POST and
     /// replayed by the account-fenced drain across an app restart until the server confirms it.
     Q_INVOKABLE void releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
                                      int shownMinutes, bool shownNoLimit,
-                                     const QString& shownBillingFrom);
+                                     const QString& shownBillingFrom, bool shownFeeApplies);
 
     /// V-WAKE (ADR-0083 decision 3): the platform network came back. A wake-up hint only - never a
     /// connectivity gate. Public so a test can drive it without a platform backend.
@@ -773,6 +788,8 @@ signals:
     void startPathChanged();
     // ADR-0211 item 4a: RentaPC's own pairing completed for the attached attempt.
     void renterPairedChanged();
+    // 3.68.0/ADR-0212 item 2: the effective per-Play Cancel-minimum fact changed.
+    void cancelMinimumAppliesChanged();
     // 08-17 / B7: the attached attempt changed.
     void sessionIdChanged();
     void seatHoldChanged();
@@ -1093,6 +1110,12 @@ private:
     /// ADR-0211 item 4a: the one writer of `m_renterPaired`, so `renterPairedChanged()` can never
     /// be missed.
     void setRenterPaired(bool paired);
+    /// 3.68.0/ADR-0212 item 2: the one writer of `m_startPath`, also emitting
+    /// `cancelMinimumAppliesChanged()` when the unknown fallback follows the path.
+    void setStartPath(const QString& path);
+    /// 3.68.0/ADR-0212 item 2: the one writer of `m_hasCancelMinimumApplies` and
+    /// `m_cancelMinimumApplies`; `hasValue` false returns the fact to the `boot` fallback.
+    void setCancelMinimumAppliesState(bool hasValue, bool applies);
     /// CR-01/WR-01: stop the cancelled attempt's engine at most once, whether the stop is reached
     /// from a stream start or from the `/cancel` answer. No-op when no engine is active.
     void interruptCancelledEngine();
@@ -1327,8 +1350,8 @@ private:
     void applyHeldWaitRead(const QString& liveSessionId, const ControlPlaneResult& result);
     /// H12: writes the whole `heldWait` map (all keys every time) and emits `heldWaitChanged()`.
     void setHeldWait(bool active, const QString& sessionId, int minutes, bool noLimit,
-                     const QString& billingFrom, const QString& startPath, const QString& error,
-                     const QString& reference, bool busy = false);
+                     const QString& billingFrom, const QString& startPath, bool cancelFeeApplies,
+                     const QString& error, const QString& reference, bool busy = false);
     void clearHeldWait();
     /// Move the network objects onto a thread with a running event loop. Upstream suspends Qt
     /// processing for the whole stream (`session.cpp:1965-1966`), so a timer or socket left on
@@ -1341,6 +1364,10 @@ private:
     QString m_queuePlaceTextArabic;
     /// 3.59.0/ADR-0203 AD-8: the session's own start path and the seat it keeps.
     QString m_startPath;
+    /// 3.68.0/ADR-0212 item 2: the server's `Session.cancel_minimum_applies` and whether it was
+    /// known; while unknown `cancelMinimumApplies()` falls back to a `boot` start.
+    bool m_hasCancelMinimumApplies = false;
+    bool m_cancelMinimumApplies = false;
     /// ADR-0211 item 4a: RentaPC's own pairing completed for the live attempt; cleared on a read
     /// before READY, on resetConnecting and on a new beginSession.
     bool m_renterPaired = false;
