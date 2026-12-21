@@ -20,7 +20,11 @@
         "grace_deadline_at": null,
         "end_blame": null,
         "end_reference": null,
-        "queue_place": null
+        "queue_place": null,
+        "return_hold_id": null,
+        "start_path": null,
+        "seat_hold": null,
+        "cancel_minimum_applies": null
       },
       "copy": {
         "en_long": "Your PC had a problem, and no other free PC is available right now. You were not charged. Contact support.",
@@ -49,7 +53,11 @@
         "grace_deadline_at": null,
         "end_blame": null,
         "end_reference": null,
-        "queue_place": null
+        "queue_place": null,
+        "return_hold_id": null,
+        "start_path": null,
+        "seat_hold": null,
+        "cancel_minimum_applies": null
       },
       "copy": {
         "en_long": "We can't start a PC right now. Please try again later. You were not charged.",
@@ -78,7 +86,11 @@
         "grace_deadline_at": null,
         "end_blame": null,
         "end_reference": null,
-        "queue_place": null
+        "queue_place": null,
+        "return_hold_id": null,
+        "start_path": null,
+        "seat_hold": null,
+        "cancel_minimum_applies": null
       },
       "copy": {
         "en_long": "Our team cancelled your request for a PC. You were not charged.",
@@ -123,6 +135,23 @@
       "contact_support": false
     },
     {
+      "key": "FLEET_UNAVAILABLE_PLAY",
+      "body": {
+        "status_code": 409,
+        "status": false,
+        "error": "No PC can accept Play right now.",
+        "reference": "SH-4F7KQ2",
+        "failure": "FLEET_UNAVAILABLE"
+      },
+      "copy": {
+        "en_long": "No PC can accept Play right now.",
+        "en_short": "No PC can accept Play",
+        "ar_long": "—",
+        "ar_short": "—"
+      },
+      "contact_support": false
+    },
+    {
       "key": "WAITING",
       "body": {
         "id": "11111111-1111-4111-8111-111111111111",
@@ -141,7 +170,11 @@
         "grace_deadline_at": null,
         "end_blame": null,
         "end_reference": null,
-        "queue_place": 1
+        "queue_place": 1,
+        "return_hold_id": null,
+        "start_path": null,
+        "seat_hold": null,
+        "cancel_minimum_applies": null
       },
       "copy": null,
       "contact_support": false

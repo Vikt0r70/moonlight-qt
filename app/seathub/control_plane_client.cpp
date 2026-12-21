@@ -292,6 +292,14 @@ bool SessionInfo::parse(const QJsonObject& body, SessionInfo* out)
                              || startPath == QLatin1String("queue")
                          ? startPath
                          : QString();
+    // 3.68.0/ADR-0212 item 2: `cancel_minimum_applies` is an optional nullable boolean and the
+    // server's own per-Play fact. Only a JSON boolean is a known value; absent, null or any
+    // non-boolean leaves it unknown so the facade falls back to a `boot` start.
+    const QJsonValue cancelMinimum = body.value(QStringLiteral("cancel_minimum_applies"));
+    if (cancelMinimum.isBool()) {
+        info.hasCancelMinimumApplies = true;
+        info.cancelMinimumApplies = cancelMinimum.toBool();
+    }
     // ADR-0203 AD-8: `seat_hold` is the seat this session keeps - an object with `minutes` (one of
     // 10/30/60, or null under `no_limit`) and `billing_from` (the press, or null for a queue start
     // that bills from READY). Absent, null or a non-object means no hold.

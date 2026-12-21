@@ -301,6 +301,11 @@ struct SessionInfo
     /// any value the closed `StartPath` enum does not carry. Connecting decides which controls exist
     /// from this alone.
     QString startPath;
+    /// 3.68.0/ADR-0212 item 2: the server's own per-Play Cancel-minimum fact. `hasCancelMinimumApplies`
+    /// is true only when `cancel_minimum_applies` is a JSON boolean; absent, null and any
+    /// non-boolean leave it false so the facade falls back to a `boot` start.
+    bool hasCancelMinimumApplies = false;
+    bool cancelMinimumApplies = false;
     /// 3.59.0/ADR-0203 AD-8: the seat this session keeps, when the customer held it. `minutes` is one
     /// of 10/30/60, or 0 under `noLimit`; `billingFrom` is the press for a boot start and empty for a
     /// queue start, which bills from READY. `hasSeatHold` false means no hold (absent, null or a

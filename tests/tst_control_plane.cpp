@@ -2204,6 +2204,47 @@ private slots:
         QCOMPARE(parsedSeatHold(QJsonValue(QStringLiteral("30"))), QStringLiteral("<none>"));
     }
 
+    // 3.68.0/ADR-0212 item 2: `Session.cancel_minimum_applies` is an optional nullable boolean.
+    // A present JSON boolean is the server's own answer - both true and false are known values.
+    void sessionCancelMinimumAppliesIsReadWhenPresent()
+    {
+        auto parsed = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            body.insert(QStringLiteral("cancel_minimum_applies"), value);
+            SessionInfo info;
+            if (!SessionInfo::parse(body, &info) || !info.hasCancelMinimumApplies) {
+                return QStringLiteral("<unknown>");
+            }
+            return info.cancelMinimumApplies ? QStringLiteral("true") : QStringLiteral("false");
+        };
+        QCOMPARE(parsed(QJsonValue(true)), QStringLiteral("true"));
+        QCOMPARE(parsed(QJsonValue(false)), QStringLiteral("false"));
+    }
+
+    // 3.68.0/ADR-0212 item 2: absent, null and a non-boolean value carry no server answer, so the
+    // facade falls back to today's rule (a `boot` start).
+    void sessionCancelMinimumAppliesAbsentOrNullIsUnknown()
+    {
+        auto parsed = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("cancel_minimum_applies"), value);
+            }
+            SessionInfo info;
+            if (!SessionInfo::parse(body, &info)) {
+                return QStringLiteral("<unparsed>");
+            }
+            return info.hasCancelMinimumApplies ? QStringLiteral("known") : QStringLiteral("unknown");
+        };
+        QCOMPARE(parsed(QJsonValue(QJsonValue::Undefined)), QStringLiteral("unknown"));
+        QCOMPARE(parsed(QJsonValue(QJsonValue::Null)), QStringLiteral("unknown"));
+        QCOMPARE(parsed(QJsonValue(QStringLiteral("true"))), QStringLiteral("unknown"));
+        QCOMPARE(parsed(QJsonValue(1)), QStringLiteral("unknown"));
+        QCOMPARE(parsed(QJsonValue(QJsonObject())), QStringLiteral("unknown"));
+    }
+
     // 08-04 T1: a Play refused by the customer's own recent cancels is the ordinary 409 envelope
     // with the typed `PLAY_COOLDOWN` in `failure`, how long in `retry_after_seconds`, and the
     // server's own sentence in `error` (`app/errors.py:126-128`, `api/customer.py`, ADR-0203
