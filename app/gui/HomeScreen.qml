@@ -807,10 +807,46 @@ Item {
             }
 
             SeatHubButton {
+                id: endHoldKeepButton
                 objectName: "endHoldKeepButton"
                 width: parent.width
                 variant: "ghost"
                 text: qsTr("Keep it")
+                // screens.md:1398 (WR-01) and copy.md:807: in the minimum variant the safe dismiss
+                // action reads English above Arabic like the confirm action beside it.
+                readonly property string arabicText: endHoldPopup.shownMinimum
+                      ? qsTr("الإبقاء عليه")
+                      : ""
+                implicitHeight: Math.max(Metrics.touchTarget,
+                                         contentItem.implicitHeight + topPadding + bottomPadding)
+                topPadding: Metrics.s1
+                bottomPadding: Metrics.s1
+                Accessible.name: arabicText.length > 0 ? text + "\n" + arabicText : text
+                contentItem: Column {
+                    Text {
+                        objectName: "endHoldKeepButtonEnglish"
+                        width: parent.width
+                        text: endHoldKeepButton.text
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(endHoldKeepButton)
+                        font.family: Tokens.fontSansDefault
+                        font.pixelSize: Metrics.fontBody
+                    }
+                    Text {
+                        objectName: "endHoldKeepButtonArabic"
+                        visible: endHoldKeepButton.arabicText.length > 0
+                        width: parent.width
+                        text: endHoldKeepButton.arabicText
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        LayoutMirroring.enabled: false
+                        wrapMode: Text.Wrap
+                        color: root.paidActionColor(endHoldKeepButton)
+                        font.family: Tokens.fontArabicDefault
+                        font.pixelSize: Metrics.fontBody
+                    }
+                }
 
                 onClicked: endHoldPopup.close()
             }

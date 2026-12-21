@@ -4028,17 +4028,25 @@ void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessio
         || !(m_startPath == QLatin1String("boot") || m_renterPaired)) {
         return;
     }
+    // 08-35: an attempt that already ended (refused start, confirmed Cancel, failure) takes no late
+    // confirmation. Only the ended flag is tested: after an unconfirmed answer the customer may
+    // press Cancel again (sendStrictCancel keeps the record), so m_cancelRequested must not block.
+    if (m_sessionEnded) {
+        return;
+    }
     if (!inControlPlaneSession()) {
         interrupt();
         return;
     }
-    if (m_session && m_session->active()) {
+    // 08-35: a paired attempt has a started engine (`active()`) well before its stream, so the
+    // engine's state is not the test. Only a live stream, or the server's own ACTIVE word, makes
+    // this the End question; before that the disclosed confirmation is the strict Cancel and
+    // interrupts the engine itself (sendStrictCancel).
+    if (m_streamStarted || m_activeTermsLatched) {
         requestEndChoice(owner);
         return;
     }
-    if (!m_cancelRequested) {
-        m_cancelRequested = true;
-    }
+    m_cancelRequested = true;
     const QString sessionId = m_sessionId;
     if (sessionId.isEmpty()) {
         interrupt();

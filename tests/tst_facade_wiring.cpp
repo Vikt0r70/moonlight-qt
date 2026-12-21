@@ -10269,6 +10269,10 @@ private slots:
     void pairedQueueAndFastConfirmationsSendOneMarkedStrictCancel()
     {
         for (const QString& path : { QStringLiteral("queue"), QStringLiteral("fast") }) {
+            // 08-35: the live paired attempt has a started engine (`active()` true) and no stream
+            // yet. Without an attached engine `start()` fails closed and the attempt this test
+            // means to cover never exists.
+            FakeEngineSession engine;
             SeatHubClient client;
             reachConnectingWithStartPath(client, path);
             QVERIFY2(!QTest::currentTestFailed(), qPrintable(path));
@@ -10278,14 +10282,21 @@ private slots:
                      "QML reads renterPaired, so it must be a Q_PROPERTY");
             QVERIFY2(!client.property("renterPaired").toBool(), qPrintable(path));
 
-            // RentaPC's own pairing completes for this live attempt (no engine attached here, so
-            // the attempt stays attached until the server answers any request).
+            client.session()->attachSession(&engine);
+            seathub::g_showEndChoiceCalls = 0;
+            // RentaPC's own pairing completes for this live attempt and starts the engine.
             emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
             QVERIFY2(client.property("renterPaired").toBool(), qPrintable(path));
+            QVERIFY2(client.session()->active(),
+                     "the engine started: this is the live paired attempt");
+            QCOMPARE(engine.runs.size(), 1);
+            QVERIFY2(client.appState() != QStringLiteral("error"), qPrintable(path));
             QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
 
             // A confirmation for another attempt sends nothing and writes no record.
             client.confirmBootCancel(nullptr, QStringLiteral("s-other"));
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+            QCOMPARE(engine.endChoiceRequests.load(), 0);
 
             // The shown attempt's confirmation journals the marked Cancel and posts it once.
             const QString journal =
@@ -10305,11 +10316,106 @@ private slots:
                                          .object();
             QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
             QCOMPARE(sent.size(), 1);
+            // The disclosed Cancel is the answer: no second End question over it, and no End.
+            QCOMPARE(engine.endChoiceRequests.load(), 0);
+            QCOMPARE(engine.confirmedActiveRequests.load(), 0);
+            QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
             m_fake->releaseHeldCancel(200);
             // The confirmed answer retires the journal record before the next client launches
             // (a fresh client's launch drain must not replay this attempt's record).
             QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+            // A confirmed Cancel stops the engine this attempt had already started, once.
+            QTRY_COMPARE_WITH_TIMEOUT(engine.interrupts.load(), 1, 10000);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+            QCOMPARE(engine.endChoiceRequests.load(), 0);
+            client.session()->attachSession(nullptr);
         }
+    }
+
+    /// 08-35: the same live paired attempt, but the server answers 409 (the session became ACTIVE
+    /// first). The strict record is dropped and the one End question opens, over a stream; no
+    /// second `/cancel` and no End is sent by the facade itself.
+    void pairedConfirmationThatLosesTheRaceOpensTheEndQuestionOnce()
+    {
+        FakeEngineSession engine;
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("fast"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(409,
+                             playConflictBody(QStringLiteral("You already have a session running."),
+                                             QStringLiteral("SH-4K2XQ1")));
+        client.session()->attachSession(&engine);
+        emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+        QVERIFY(client.property("renterPaired").toBool());
+        QVERIFY2(client.session()->active(), "the engine started: this is the live paired attempt");
+
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                         "s-hold.json"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(engine.confirmedActiveRequests.load(), 1, 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(engine.endChoiceRequests.load(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+        client.session()->attachSession(nullptr);
+    }
+
+    /// 08-35: once this attempt's stream has started, the paired confirmation is the End question
+    /// (the stream is live), never a strict Cancel.
+    void pairedConfirmationAfterTheStreamStartedAsksTheEndQuestionAndSendsNoCancel()
+    {
+        FakeEngineSession engine;
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("fast"));
+        QVERIFY(!QTest::currentTestFailed());
+        client.session()->attachSession(&engine);
+        emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+        QVERIFY(client.property("renterPaired").toBool());
+        QVERIFY2(client.session()->active(), "the engine started: this is the live paired attempt");
+
+        emit engine.connectionStarted();
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+        QVERIFY2(client.property("renterPaired").toBool(),
+                 "the paired fact survives the stream start, so the guard reaches the redirect");
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(engine.endChoiceRequests.load(), 1, 10000);
+        QTest::qWait(300);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        client.session()->attachSession(nullptr);
+    }
+
+    /// 08-35: an attempt that already ended (here the engine could not be built, so the paired
+    /// start was refused and the attempt was ended with the server) takes no late confirmation:
+    /// nothing is journalled or sent for it.
+    void pairedConfirmationForAnAlreadyEndedAttemptSendsNothing()
+    {
+        SeatHubClient client;
+        reachConnectingWithStartPath(client, QStringLiteral("fast"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(200);
+        QVERIFY2(!client.session()->active(), "no engine is attached in this case");
+        // No engine attached: `start()` fails closed, the attempt is ended and the client errors.
+        emit client.pairing()->pairingCompleted(QStringLiteral("fixture-client"));
+        QCOMPARE(client.appState(), QStringLiteral("error"));
+        QVERIFY2(client.property("renterPaired").toBool(),
+                 "the pairing fact is still set, so only the ended guard can stop the confirmation");
+        const int cancelsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/cancel"));
+
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
+                                         "s-hold.json"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"));
+        QTest::qWait(500);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), cancelsBefore);
+        QVERIFY(!QFile::exists(journal));
     }
 
     /// ADR-0211 item 4a: renterPaired is false at Play, true after the live pairing, and cleared by

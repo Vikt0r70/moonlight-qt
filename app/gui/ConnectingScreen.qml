@@ -811,6 +811,35 @@ Item {
                 lineHeight: 1.4
             }
 
+            // screens.md:1397 / copy.md:716-717: a boot hold's fee warning carries the same waiver
+            // line as the Cancel confirmation. The queue hold is free, so it has none.
+            Text {
+                objectName: "endHeldWaitWaiver"
+                visible: endHeldWaitPopup.shownStartPath !== "queue"
+                width: parent.width
+                text: qsTr("If we detect the PC could not start your stream, you are not charged.")
+                wrapMode: Text.WordWrap
+                color: Tokens.foregroundMutedDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
+            Text {
+                objectName: "endHeldWaitWaiverArabic"
+                visible: endHeldWaitPopup.shownStartPath !== "queue"
+                width: parent.width
+                text: qsTr("إذا رصدنا تعذّر بدء البث على الجهاز، فلن يتم خصم أي مبلغ.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                LayoutMirroring.enabled: false
+                color: Tokens.foregroundMutedDefault
+                font.family: Tokens.fontArabicDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
             SeatHubButton {
                 id: endHeldWaitConfirmButton
                 objectName: "endHeldWaitConfirmButton"

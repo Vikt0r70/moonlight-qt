@@ -2003,14 +2003,27 @@ void TstUiScreens::homeEndHoldMinimumPopupShowsMinimumAndSendsConsentForTheShown
     auto* confirmItem = qobject_cast<QQuickItem*>(confirm);
     QVERIFY(confirmItem);
     QTRY_VERIFY_WITH_TIMEOUT(confirmItem->height() > 0, 2000);
-    QTest::qWait(50);
-    const QString problem = bilingualActionProblem(
-        confirm, QStringLiteral("End hold (5 minutes)"),
-        QString::fromUtf8("إنهاء الحجز (5 دقائق)"), arabicFamily);
-    QVERIFY2(problem.isEmpty(), qPrintable(problem));
+    // The two lines map to the same y until the popup's layout has polished: wait for it.
+    QString problem;
+    QTRY_VERIFY2_WITH_TIMEOUT(
+        (problem = bilingualActionProblem(confirm, QStringLiteral("End hold (5 minutes)"),
+                                          QString::fromUtf8("إنهاء الحجز (5 دقائق)"), arabicFamily))
+            .isEmpty(),
+        qPrintable(problem), 3000);
     QObject* keep = buttonNamed(content, QStringLiteral("endHoldKeepButton"));
     QVERIFY(keep);
     QVERIFY(effectivelyVisible(keep));
+    // 08-35 (screens.md:1398, WR-01): the safe dismiss action reads English above Arabic too
+    // (copy.md:807), with both lines in its accessible name.
+    auto* keepItem = qobject_cast<QQuickItem*>(keep);
+    QVERIFY(keepItem);
+    QTRY_VERIFY_WITH_TIMEOUT(keepItem->height() > 0, 2000);
+    QString keepProblem;
+    QTRY_VERIFY2_WITH_TIMEOUT(
+        (keepProblem = bilingualActionProblem(keep, QStringLiteral("Keep it"),
+                                              QString::fromUtf8("الإبقاء عليه"), arabicFamily))
+            .isEmpty(),
+        qPrintable(keepProblem), 3000);
 
     // With the longest End hold copy the confirm action stays inside the 960x640 window.
     const QRectF scene =
@@ -2018,6 +2031,11 @@ void TstUiScreens::homeEndHoldMinimumPopupShowsMinimumAndSendsConsentForTheShown
     QVERIFY2(scene.top() >= 0.0 && scene.bottom() <= 640.0 && scene.left() >= 0.0
                  && scene.right() <= 960.0,
              "the End hold confirm action must stay inside the 960x640 window");
+    const QRectF keepScene =
+        keepItem->mapRectToScene(QRectF(0, 0, keepItem->width(), keepItem->height()));
+    QVERIFY2(keepScene.top() >= 0.0 && keepScene.bottom() <= 640.0 && keepScene.left() >= 0.0
+                 && keepScene.right() <= 960.0,
+             "the End hold keep action must stay inside the 960x640 window");
 
     // Keep it dismisses with nothing sent.
     QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
@@ -2075,6 +2093,9 @@ void TstUiScreens::homeEndHoldPlainPopupIsBoundToItsShownHoldAndRejectsStaleValu
     QCOMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
     QVERIFY2(!effectivelyVisible(itemNamed(content, QStringLiteral("endHoldBodyArabic"))),
              "the plain popup keeps its existing single body");
+    QObject* plainKeepArabic = itemNamed(content, QStringLiteral("endHoldKeepButtonArabic"));
+    QVERIFY2(plainKeepArabic, "Keep it has an Arabic line that the plain popup hides");
+    QVERIFY2(!effectivelyVisible(plainKeepArabic), "the plain popup's Keep it stays English only");
     client.setReturnHoldId(QStringLiteral("h-B"));
     QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
     QVERIFY(waitForBool(popup, "visible", false));
@@ -2568,6 +2589,11 @@ QString bilingualActionProblem(QObject* button, const QString& english, const QS
     if (family != arabicFamily) {
         return name + QStringLiteral(": Arabic label face is '") + family + QStringLiteral("'");
     }
+    // A Column positions its children from a deferred polish that an unshown test window may not
+    // run after an earlier test; ask the button's Column to lay out now so the order is real.
+    if (auto* contentColumn = qvariant_cast<QObject*>(button->property("contentItem"))) {
+        QMetaObject::invokeMethod(contentColumn, "forceLayout");
+    }
     QObject* englishLine = itemNamed(button, name + QStringLiteral("English"));
     auto* englishItem = qobject_cast<QQuickItem*>(englishLine);
     auto* arabicItem = qobject_cast<QQuickItem*>(line);
@@ -2579,7 +2605,9 @@ QString bilingualActionProblem(QObject* button, const QString& english, const QS
                + englishItem->property("text").toString() + QStringLiteral("'");
     }
     if (englishItem->mapToScene(QPointF(0, 0)).y() >= arabicItem->mapToScene(QPointF(0, 0)).y()) {
-        return name + QStringLiteral(": English must sit above Arabic");
+        return name + QStringLiteral(": English must sit above Arabic (English y=%1, Arabic y=%2)")
+                          .arg(englishItem->mapToScene(QPointF(0, 0)).y())
+                          .arg(arabicItem->mapToScene(QPointF(0, 0)).y());
     }
     const QString expectedName = english + QLatin1Char('\n') + arabic;
     if (accessibleName(button) != expectedName) {
@@ -3015,6 +3043,20 @@ void TstUiScreens::recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms()
     QTRY_COMPARE(popup->property("visible").toBool(), true);
     QTRY_COMPARE(body->property("text").toString(), bootBody);
     QCOMPARE(bodyArabic->property("text").toString(), bootBodyArabic);
+    // 08-35 (screens.md:1397, copy.md:716-717): a boot hold's fee warning carries the same waiver
+    // line as the Cancel confirmation, English then Arabic, in the Arabic face.
+    QObject* waiver = itemNamed(popupLines, QStringLiteral("endHeldWaitWaiver"));
+    QVERIFY2(waiver, "the boot End hold carries the waiver line");
+    QVERIFY(effectivelyVisible(waiver));
+    QCOMPARE(waiver->property("text").toString(),
+             QStringLiteral("If we detect the PC could not start your stream, you are not charged."));
+    QObject* waiverArabic = itemNamed(popupLines, QStringLiteral("endHeldWaitWaiverArabic"));
+    QVERIFY2(waiverArabic, "the boot End hold carries the Arabic waiver line");
+    QVERIFY(effectivelyVisible(waiverArabic));
+    QCOMPARE(waiverArabic->property("text").toString(),
+             QString::fromUtf8("إذا رصدنا تعذّر بدء البث على الجهاز، فلن يتم خصم أي مبلغ."));
+    QCOMPARE(qvariant_cast<QFont>(waiverArabic->property("font")).family(),
+             qvariant_cast<QFont>(bodyArabic->property("font")).family());
     QTRY_COMPARE(confirm->property("text").toString(),
                  QStringLiteral("End hold (5 minutes)"));
     // WR-01: both actions carry the deck's English label with its Arabic label beneath it.
@@ -3078,6 +3120,9 @@ void TstUiScreens::recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms()
                  QStringLiteral("Ending it gives up your place in line."));
     QCOMPARE(bodyArabic->property("text").toString(),
              QString::fromUtf8("إنهاؤه يعني التخلي عن مكانك في قائمة الانتظار."));
+    // The queue hold is free, so there is no fee to waive and neither waiver line is shown.
+    QVERIFY(!effectivelyVisible(waiver));
+    QVERIFY(!effectivelyVisible(waiverArabic));
     QTRY_COMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
     const QString queueConfirmProblem = bilingualActionProblem(
         confirm, QStringLiteral("End hold"), QString::fromUtf8("إنهاء الحجز"), arabicFamily);
