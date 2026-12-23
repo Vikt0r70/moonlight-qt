@@ -127,12 +127,13 @@ public:
 //   * This client hands the same PIN to upstream's pairing flow and waits for the handshake.
 //     The two halves meet at the PIN.
 //
-// The deadline is 30 s (06.1's ADR item R1), counted from `start()` or from the last waiting
-// answer - a 409, or a 200 whose `state` is REQUESTED, ALLOCATED or PREPARING (J-16) -
-// whichever is later: the rig's preparation is bounded by the server's own readiness deadline,
-// not by this one (2026-09-23). This clock now bounds only a pairing resolving once the rig is
-// READY; the server's own CONNECT lease deadline (60 s from READY) is sized around it, giving a
-// pairing that starts the moment READY arrives room to finish well inside the lease. At expiry
+// The deadline is 30 s (06.1's ADR item R1), counted from the server's first READY answer
+// (08-62). Until then "not ready" - a 409, or a 200 whose `state` is REQUESTED, ALLOCATED or
+// PREPARING (J-16) - a lost poll and a 5xx all poll again with no limit: the rig's preparation
+// is bounded by the server's own readiness deadline, not by this one (2026-09-23). This clock
+// bounds only a pairing resolving once the rig is READY; the server's own CONNECT lease
+// deadline (60 s from READY) is sized around it, giving a pairing that starts the moment READY
+// arrives room to finish well inside the lease. At expiry
 // the controller fails closed with a SeatHub error, which the error screen renders with a
 // reason, a retry and an `SH-` reference - never a Moonlight dialog (ADR-0008, D-51).
 class PairingController : public QObject
@@ -266,11 +267,16 @@ private:
 
     QElapsedTimer m_clock;
     QTimer* m_pollTimer = nullptr;
-    /// V9: the deadline's own single-shot timer, kept in lockstep with `m_clock` (armed in
-    /// `start()` and on every not-ready answer, stopped once a handshake starts). Its whole reason
-    /// to exist is to fire when the poll itself is stalled - `deadlineExceeded()` is only checked
-    /// at poll entry, which never runs if no reply ever arrives.
+    /// V9: the deadline's own single-shot timer, kept in lockstep with `m_clock` (armed on the
+    /// server's first READY answer, stopped on every not-ready answer and once a handshake
+    /// starts). Its whole reason to exist is to fire when the poll itself is stalled -
+    /// `deadlineExceeded()` is only checked at poll entry, which never runs if no reply ever
+    /// arrives.
     QTimer* m_deadlineTimer = nullptr;
+    /// 08-62: whether the 30 s limit applies yet. It counts only from the server's first READY
+    /// answer; before that "not ready", a lost poll and a 5xx poll again with no limit. `m_clock`
+    /// still runs from `start()` so a 412 refusal record reports a non-negative duration.
+    bool m_deadlineLimitApplies = false;
 
     int m_pollIntervalMs = kPollIntervalMs;
     int m_deadlineMs = kDeadlineMs;

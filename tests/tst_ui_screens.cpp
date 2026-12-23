@@ -566,19 +566,21 @@ public:
         m_heldWait.insert(QStringLiteral("reference"), QString());
         emit heldWaitChanged();
     }
-    // 08-17 / B7 + 3.68.0/ADR-0212 items 1 and 2: only a Cancel confirmation whose shown attempt is
-    // still the one on screen, whose shown fee flag still matches the server's current fact, and
-    // which is not paired, sends. The facade's rule, modelled at the seam.
+    // 08-17 / B7 + 3.68.0/ADR-0212 items 1 and 2, as amended by 08-62 (W-1): a Cancel confirmation
+    // sends when its shown attempt is still the one on screen and it is not paired, unless it was
+    // shown free while the fee now applies. The recorded fee is the marker sent: only a shown fee
+    // that still applies. The facade's rule, modelled at the seam.
     Q_INVOKABLE void confirmBootCancel(QWindow*, const QString& shownSessionId,
                                        bool shownFeeApplies)
     {
+        const bool feeApplies = cancelMinimumApplies();
         if (shownSessionId.isEmpty() || shownSessionId != m_sessionId
-            || shownFeeApplies != cancelMinimumApplies() || m_renterPaired) {
+            || (!shownFeeApplies && feeApplies) || m_renterPaired) {
             return;
         }
         ++m_confirmBootCancelCalls;
         m_lastConfirmBootCancelSessionId = shownSessionId;
-        m_lastConfirmBootCancelFeeApplies = shownFeeApplies;
+        m_lastConfirmBootCancelFeeApplies = shownFeeApplies && feeApplies;
     }
     int confirmBootCancelCalls() const { return m_confirmBootCancelCalls; }
     QString lastConfirmBootCancelSessionId() const
@@ -586,9 +588,11 @@ public:
         return m_lastConfirmBootCancelSessionId;
     }
     bool lastConfirmBootCancelFeeApplies() const { return m_lastConfirmBootCancelFeeApplies; }
-    // 08-17 / B7 (reopened wait): the snapshot must name the seat on screen, its path, its length,
-    // whether it is no-limit, its billing origin and the fee flag it showed; a stale or mismatched
-    // confirmation sends nothing.
+    // 08-17 / B7 (reopened wait), as amended by 08-62 (W-1): the snapshot must name the seat on
+    // screen, its path, its length, whether it is no-limit and its billing origin; a stale or
+    // mismatched confirmation sends nothing. A confirmation shown free when the fee now applies
+    // sends nothing and asks for the popup to reopen with the fee; a shown fee that no longer
+    // applies sends unmarked. The recorded fee is the marker sent.
     Q_INVOKABLE void releaseHeldWait(const QString& shownSessionId, const QString& shownStartPath,
                                      int shownMinutes, bool shownNoLimit,
                                      const QString& shownBillingFrom, bool shownFeeApplies)
@@ -598,14 +602,17 @@ public:
             || shownStartPath != m_heldWait.value(QStringLiteral("startPath")).toString()
             || shownMinutes != m_heldWait.value(QStringLiteral("minutes")).toInt()
             || shownNoLimit != m_heldWait.value(QStringLiteral("noLimit")).toBool()
-            || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()
-            || shownFeeApplies
-                   != m_heldWait.value(QStringLiteral("cancelMinimumApplies")).toBool()) {
+            || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()) {
+            return;
+        }
+        const bool feeApplies = m_heldWait.value(QStringLiteral("cancelMinimumApplies")).toBool();
+        if (!shownFeeApplies && feeApplies) {
+            emit heldWaitFeeAppeared();
             return;
         }
         ++m_releaseHeldWaitCalls;
         m_releaseHeldWaitStartPaths.append(shownStartPath);
-        m_releaseHeldWaitFeeApplies.append(shownFeeApplies);
+        m_releaseHeldWaitFeeApplies.append(shownFeeApplies && feeApplies);
     }
     int releaseHeldWaitCalls() const { return m_releaseHeldWaitCalls; }
     QStringList releaseHeldWaitStartPaths() const { return m_releaseHeldWaitStartPaths; }
@@ -784,6 +791,7 @@ signals:
     void seatHoldChanged();
     void sessionIdChanged();
     void heldWaitChanged();
+    void heldWaitFeeAppeared();
 public:
 
     // Home offline countdown and `Try now`.
@@ -1232,6 +1240,7 @@ private slots:
     void connectingSeatHoldPopupOffersTheFourLengthsAndSendsTheOnePressed();
     void recoveredWaitPopupBindsItsShownSnapshotAndRejectsStaleTerms();
     void theHeldQueueWaitReleaseShowsTheFeeWhenItApplies();
+    void aHeldWaitPopupShownFreeReopensWithTheFeeWhenItApplies();
     void aPassiveRecoveredHeldWaitShowsOnlyEndHold();
     void connectingSeatHoldBusyDisablesCancelAndHold();
     void connectingSeatHeldReadsTheChosenLengthInBothLanguages();
@@ -2827,9 +2836,9 @@ void TstUiScreens::staleBootCancelConfirmationSendsNothing()
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    // B7: the confirmation belongs to the attempt and start path the warning was opened for. Once
-    // the attempt is replaced (a new session id) or the path is no longer `boot`, the same press
-    // sends nothing and writes no journal.
+    // B7, as amended by 08-62 (W-1): a confirmation whose attempt was replaced (a new session id)
+    // sends nothing; a confirmation shown with the fee whose path is no longer `boot` (the fee no
+    // longer applies) sends the one unmarked Cancel.
     FakeShellClient client;
     client.setConnectStage(1);
     client.setStartPath(QStringLiteral("boot"));
@@ -2858,14 +2867,16 @@ void TstUiScreens::staleBootCancelConfirmationSendsNothing()
     QCOMPARE(client.confirmBootCancelCalls(), 0);
     QCOMPARE(client.cancelCalls(), 0);
 
-    // The dialog showed `boot`; the start path has changed since it opened.
+    // The dialog showed `boot` with the fee; the start path changed to `queue` (free now), so the
+    // confirmation sends once, unmarked.
     client.setSessionId(QStringLiteral("s-boot"));
     QVERIFY(QMetaObject::invokeMethod(cancel, "clicked"));
     QTRY_COMPARE(warning->property("visible").toBool(), true);
     client.setStartPath(QStringLiteral("queue"));
     QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
     QTRY_COMPARE(warning->property("visible").toBool(), false);
-    QCOMPARE(client.confirmBootCancelCalls(), 0);
+    QCOMPARE(client.confirmBootCancelCalls(), 1);
+    QCOMPARE(client.lastConfirmBootCancelFeeApplies(), false);
     QCOMPARE(client.cancelCalls(), 0);
 }
 
@@ -3388,6 +3399,65 @@ void TstUiScreens::theHeldQueueWaitReleaseShowsTheFeeWhenItApplies()
     QCOMPARE(client.releaseHeldWaitCalls(), 2);
     QCOMPARE(client.releaseHeldWaitFeeApplies().size(), 2);
     QCOMPARE(client.releaseHeldWaitFeeApplies().at(1), false);
+}
+
+void TstUiScreens::aHeldWaitPopupShownFreeReopensWithTheFeeWhenItApplies()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    // 08-62 (W-1): the popup showed no fee; the fee now applies. Confirming sends nothing and
+    // asks the popup to reopen, now showing the fee; the reopened confirmation sends the marked
+    // release once.
+    FakeShellClient client;
+    client.setConnectStage(1);
+    client.setStartPath(QStringLiteral("queue"));
+    client.setSessionId(QStringLiteral("s-queue"));
+    client.setHeldWaitState(true, QStringLiteral("s-queue"), QStringLiteral("queue"), 10, false,
+                            QStringLiteral("ready"), false, 0);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* release = buttonNamed(screen.data(), QStringLiteral("releaseHeldWaitButton"));
+    QVERIFY(release);
+    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHeldWaitPopup"));
+    QVERIFY(popup);
+    QQuickItem* popupLines = popupContent(screen.data(), QStringLiteral("endHeldWaitPopup"));
+    QVERIFY(popupLines);
+    QObject* body = itemNamed(popupLines, QStringLiteral("endHeldWaitBody"));
+    QVERIFY(body);
+    QObject* confirm = buttonNamed(popupLines, QStringLiteral("endHeldWaitConfirmButton"));
+    QVERIFY(confirm);
+
+    QVERIFY(QMetaObject::invokeMethod(release, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    QTRY_COMPARE(body->property("text").toString(),
+                 QStringLiteral("Ending it gives up your place in line."));
+
+    // The fee now applies while the popup is open. Confirming sends nothing: the fake refuses
+    // and asks the popup to reopen with the fee.
+    client.setHeldWaitState(true, QStringLiteral("s-queue"), QStringLiteral("queue"), 10, false,
+                            QStringLiteral("ready"), false, 1);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), true);
+    QTRY_COMPARE(body->property("text").toString(),
+                 QStringLiteral("Ending it gives up your seat and stops the hold now. Cancelling "
+                                "charges 5 wallet minutes, limited to your balance, and Play is "
+                                "locked for 60 seconds; a second Cancel within 10 minutes locks it "
+                                "for 10 minutes."));
+    QTRY_COMPARE(confirm->property("text").toString(),
+                 QStringLiteral("End hold (5 minutes)"));
+    QCOMPARE(client.releaseHeldWaitCalls(), 0);
+
+    // The reopened popup's confirmation sends the marked release once.
+    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+    QTRY_COMPARE(popup->property("visible").toBool(), false);
+    QCOMPARE(client.releaseHeldWaitCalls(), 1);
+    QCOMPARE(client.releaseHeldWaitFeeApplies().size(), 1);
+    QCOMPARE(client.releaseHeldWaitFeeApplies().first(), true);
 }
 
 void TstUiScreens::aPassiveRecoveredHeldWaitShowsOnlyEndHold()

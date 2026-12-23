@@ -1745,7 +1745,8 @@ void SeatHubClient::onNetworkBack()
     }
     // V-OUTBOX (V42): a network return also re-sends an unconfirmed End at once and resets its pace.
     if (!m_accountId.isEmpty()
-        && (m_endOutbox.hasQueuedForAccount(m_accountId) || hasUnconfirmedEndForAccount())) {
+        && (m_endOutbox.hasQueuedForAccount(m_accountId) || hasUnconfirmedEndForAccount()
+            || hasSavedCancelOtherThanAttached())) {
         m_endOutboxTimer->stop();
         m_endOutboxBackoffMs = kEndOutboxInitialBackoffMs;
         drainEndOutbox();
@@ -1769,7 +1770,8 @@ void SeatHubClient::retryNow()
         fetchAccountStateFallback();
     }
     if (!m_accountId.isEmpty()
-        && (m_endOutbox.hasQueuedForAccount(m_accountId) || hasUnconfirmedEndForAccount())) {
+        && (m_endOutbox.hasQueuedForAccount(m_accountId) || hasUnconfirmedEndForAccount()
+            || hasSavedCancelOtherThanAttached())) {
         m_endOutboxTimer->stop();
         m_endOutboxBackoffMs = kEndOutboxInitialBackoffMs;
         drainEndOutbox();
@@ -2257,9 +2259,11 @@ bool SeatHubClient::hasUnconfirmedEnd(const QString& sessionId) const
 void SeatHubClient::updateHomeStatusForEndOutbox()
 {
     if (!m_accountId.isEmpty()
-        && (m_endOutbox.hasQueuedForAccount(m_accountId) || hasUnconfirmedEndForAccount())) {
+        && (m_endOutbox.hasQueuedForAccount(m_accountId) || hasUnconfirmedEndForAccount()
+            || hasSavedCancelOtherThanAttached())) {
         // C-ENDING (screens.md §23): Home shows the ending state, never ready, while an End is
-        // saved - or, when the write failed, still remembered for this run - but not confirmed.
+        // saved - or, when the write failed, still remembered for this run - but not confirmed,
+        // or while a strict Cancel saved for another session still waits for its answer (08-62).
         setHomeStatus(QString::fromLatin1(kHomeEnding));
     }
 }
@@ -2307,6 +2311,17 @@ void SeatHubClient::drainCancelOutbox()
                     }
                     if (--(*remaining) <= 0) {
                         m_cancelOutboxInFlight = false;
+                        if (m_accountId != accountId || m_authEpoch != epoch) {
+                            // 08-62: the signed-in account changed while the cancel was unanswered;
+                            // drain the current account's records under its own token. An empty
+                            // account (signed out) returns at the top; another account's records
+                            // are never included in this drain.
+                            drainCancelOutbox();
+                            return;
+                        }
+                        // 08-62 (I6-1): the last saved Cancel got its answer; Home leaves the
+                        // ending state and a held Play continues when nothing else is owed.
+                        continueEndOutboxFollowUp(accountId, epoch);
                     }
                 });
             },
@@ -2988,6 +3003,23 @@ bool SeatHubClient::hasSavedEnd() const
     return !m_accountId.isEmpty() && m_endOutbox.hasQueuedForAccount(m_accountId);
 }
 
+bool SeatHubClient::hasSavedCancelOtherThanAttached() const
+{
+    // 08-62 (I6-1): a strict-Cancel record for another session of this account is still waiting
+    // for its answer. The attached session's own Cancel is excluded: its End settles that session
+    // before Play (endAttachedSessionBeforePlay).
+    if (m_accountId.isEmpty()) {
+        return false;
+    }
+    const QList<EndOutbox::CancelEntry> entries = m_endOutbox.cancelEntriesForAccount(m_accountId);
+    for (const EndOutbox::CancelEntry& entry : entries) {
+        if (entry.sessionId != m_sessionId) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void SeatHubClient::recomputeRetrySeconds()
 {
     // V-COUNTDOWN (ADR-0083 decision 7): republish the two countdowns each second while one is
@@ -3172,6 +3204,9 @@ void SeatHubClient::raiseConnectFailure(const SeatHubFailure& failure, const QSt
 
 void SeatHubClient::resetConnecting()
 {
+    // 08-62 (W-3): leaving the attempt drops any pairing result kept while its Cancel was
+    // unanswered (a new Play, sign-out, a confirmed Cancel or an ended attempt).
+    clearKeptPairing();
     // ADR-0211 item 4a: a new attempt has not paired yet.
     setRenterPaired(false);
     // CUST-21: leaving connecting (a Cancel, a new attempt, a retry's own end) takes the place line
@@ -3340,9 +3375,11 @@ void SeatHubClient::start()
     if (!ownEndSaved) {
         drainEndOutbox();
     }
-    if (!ownEndSaved && (hasSavedEnd() || hasUnconfirmedEndForAccount())) {
-        // C-ENDING (screens.md §23): an End for this account is still unconfirmed, so the server may
-        // still hold the session. Play must not start a new one until the server confirms the end.
+    if (!ownEndSaved
+        && (hasSavedEnd() || hasUnconfirmedEndForAccount() || hasSavedCancelOtherThanAttached())) {
+        // C-ENDING (screens.md §23): an End for this account is still unconfirmed, or a strict
+        // Cancel saved for another session still waits for its answer (08-62, I6-1), so the server
+        // may still hold that session. Play must not start a new one until it is answered.
         updateHomeStatusForEndOutbox();
         return;
     }
@@ -3934,10 +3971,22 @@ void SeatHubClient::noteLiveSession(const QString& liveSessionId)
 void SeatHubClient::applyHeldWaitRead(const QString& liveSessionId,
                                       const ControlPlaneResult& result)
 {
+    if (!result.ok) {
+        // 08-62 W-2: one failed read (lost network, 5xx, unreadable answer) is not proof the seat
+        // is gone. Only a real 404 says the session no longer exists; anything else keeps the held
+        // seat already on screen until a read that answers does.
+        if (result.statusCode == 404) {
+            clearHeldWait();
+        }
+        return;
+    }
     SessionInfo session;
-    if (!result.ok || !SessionInfo::parse(result.body, &session) || session.isTerminal()
-        || !session.hasSeatHold) {
-        // Nothing to show: a terminal row, an attempt that is not a waiting seat, or no hold at all.
+    if (!SessionInfo::parse(result.body, &session)) {
+        // The answer could not be read: leave the seat that is showing as it is.
+        return;
+    }
+    if (session.isTerminal() || !session.hasSeatHold) {
+        // Nothing to show: a terminal row, or an attempt that is not a waiting seat.
         clearHeldWait();
         return;
     }
@@ -3986,9 +4035,7 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
     if (shownStartPath != m_heldWait.value(QStringLiteral("startPath")).toString()
         || shownMinutes != m_heldWait.value(QStringLiteral("minutes")).toInt()
         || shownNoLimit != m_heldWait.value(QStringLiteral("noLimit")).toBool()
-        || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()
-        || shownFeeApplies
-               != m_heldWait.value(QStringLiteral("cancelMinimumApplies")).toBool()) {
+        || shownBillingFrom != m_heldWait.value(QStringLiteral("billingFrom")).toString()) {
         return;
     }
     const QString sessionId = m_heldWaitSessionId;
@@ -3997,6 +4044,14 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
     const QString billingFrom = m_heldWait.value(QStringLiteral("billingFrom")).toString();
     const QString startPath = m_heldWait.value(QStringLiteral("startPath")).toString();
     const bool feeApplies = m_heldWait.value(QStringLiteral("cancelMinimumApplies")).toBool();
+    // 08-62 (W-1): a popup that showed no fee while the fee now applies sends nothing and asks the
+    // view to reopen its popup with the current seat. A fee that turned false since the popup
+    // opened sends the release unmarked: the customer agreed to end the seat either way.
+    if (!shownFeeApplies && feeApplies) {
+        emit heldWaitFeeAppeared();
+        return;
+    }
+    const bool markedFee = shownFeeApplies && feeApplies;
     setHeldWait(true, sessionId, minutes, noLimit, billingFrom, startPath, feeApplies,
                 QString(), QString(), true);
     // The customer's own release of a held seat is `/end` with `hold: true` and no length: the
@@ -4008,9 +4063,9 @@ void SeatHubClient::releaseHeldWait(const QString& shownSessionId, const QString
     report.hasHold = true;
     report.hold = true;
     report.holdMinutes = -1;
-    // 3.68.0/ADR-0212 item 2: the marker is the fee flag the popup showed (the server's per-Play
-    // fact, whatever the start path), and the confirmation matched the current fact above.
-    report.bootCancelMinimumDisclosed = shownFeeApplies;
+    // 3.68.0/ADR-0212 item 2 / 08-62 (W-1): the marker is set only when the popup showed the fee
+    // and the current fact still applies it; a fee that turned false sends unmarked.
+    report.bootCancelMinimumDisclosed = markedFee;
     // 08-27 T2 (WR-02): the exact intent is journalled to disk before the first POST, in its own
     // `.waiting-release` sibling, so an app exit before the server confirms cannot lose the
     // customer's confirmed release. The existing serialized, account-fenced drain owns the send
@@ -4090,9 +4145,12 @@ void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessio
     if (m_renterPaired) {
         return;
     }
-    // 3.68.0/ADR-0212 item 2: the confirmation showed the server's fact and captured it; a fact
-    // that changed since (including a start-path change under the fallback) sends nothing.
-    if (shownFeeApplies != cancelMinimumApplies()) {
+    // 3.68.0/ADR-0212 item 2 / 08-62 (W-1): the confirmation showed the server's fact and captured
+    // it. A fee that turned false since (including a start-path change under the fallback) sends
+    // one unmarked Cancel; only a warning that showed no fee while the fee now applies sends
+    // nothing.
+    const bool feeApplies = cancelMinimumApplies();
+    if (!shownFeeApplies && feeApplies) {
         return;
     }
     m_cancelRequested = true;
@@ -4101,7 +4159,7 @@ void SeatHubClient::confirmBootCancel(QWindow* owner, const QString& shownSessio
         interrupt();
         return;
     }
-    sendStrictCancel(owner, sessionId, shownFeeApplies);
+    sendStrictCancel(owner, sessionId, shownFeeApplies && feeApplies);
 }
 
 void SeatHubClient::sendStrictCancel(QWindow* owner, const QString& sessionId,
@@ -4133,6 +4191,13 @@ void SeatHubClient::sendStrictCancel(QWindow* owner, const QString& sessionId,
                     // (or the next drain's) to answer, never this stale callback's.
                     return;
                 }
+                // 08-62: once a 409 has answered a Cancel and cleared m_cancelRequested, a later
+                // answer from an earlier press cannot stop the stream it started or reopen the
+                // End question. A Confirmed answer still ends the attempt.
+                if (!m_cancelRequested
+                    && outcome != ControlPlaneClient::CancelOutcome::Confirmed) {
+                    return;
+                }
                 if (outcome == ControlPlaneClient::CancelOutcome::CancelLostToActive) {
                     // The session became ACTIVE first: only the customer's answer on the one End
                     // dialog may post `/end`. The strict record is dropped; no hold is touched.
@@ -4140,9 +4205,48 @@ void SeatHubClient::sendStrictCancel(QWindow* owner, const QString& sessionId,
                     // CR-01: the server says a session is ACTIVE, so this is no longer a strict
                     // cancel; the customer's own answer on the End question takes over.
                     m_cancelRequested = false;
+                    // 08-62: the session already ended before this 409 arrived; a late 409 must
+                    // not open the End question over Home or apply a kept result.
+                    if (m_sessionEnded) {
+                        clearKeptPairing();
+                        return;
+                    }
                     // H13: the server's ACTIVE word is latched for this attached attempt, so every
                     // later manual or native open draws active terms too.
                     m_activeTermsLatched = true;
+                    // 08-62 (W-3): a pairing result that arrived while the Cancel was unanswered was
+                    // kept for this attempt instead of dropped. Only this attempt's own result is
+                    // applied, and a 409 on its own never ends the session.
+                    const KeptPairing kept = m_keptPairing;
+                    clearKeptPairing();
+                    const bool keptForThisAttempt = kept.has && kept.sessionId == sessionId
+                        && !m_sessionEnded;
+                    if (keptForThisAttempt && !kept.failed
+                        && (kept.hasHost || kept.hasCompletion)) {
+                        // 08-09 (H11): the server confirmed an ACTIVE stream, so this dialog must
+                        // draw the stream's cost line. It opens BEFORE the engine is built and
+                        // started, because starting the engine blocks this thread. An End question
+                        // that cannot open does not drop the kept result.
+                        askEndChoice(owner, true);
+                        // Apply the kept result through its own handlers, in the order the seam
+                        // sends them; each consumes the classification, so it is set again.
+                        if (kept.hasHost) {
+                            m_pairingClassification = kept.classification;
+                            handleHostResolved(kept.sessionId, kept.host);
+                        }
+                        if (kept.hasCompletion) {
+                            m_pairingClassification = kept.classification;
+                            handlePairingCompleted(kept.clientUuid);
+                        }
+                        return;
+                    }
+                    if (keptForThisAttempt && kept.failed) {
+                        // A really-failed pairing shows today's failure and sends today's failed
+                        // End; no End question.
+                        m_pairingClassification = kept.classification;
+                        handlePairingFailed(kept.failure);
+                        return;
+                    }
                     // 08-09 (H11): the server confirmed an ACTIVE stream, so this dialog must draw the
                     // stream's cost line and a Hold answered here is a disclosed Hold. This is the one
                     // route that does not wait for its own connectionStarted.
@@ -4154,6 +4258,8 @@ void SeatHubClient::sendStrictCancel(QWindow* owner, const QString& sessionId,
                     // record for the next launch. Nothing is claimed about the hold.
                     m_cancelUnconfirmed = true;
                     emit cancelUnconfirmedChanged();
+                    // 08-62 (W-3): an unclear answer drops the kept pairing result; nothing starts.
+                    clearKeptPairing();
                     // CR-01: nothing new may start for this attempt, and an engine that already
                     // did stops here. No End is posted: the server's answer is unknown.
                     cancelPairingBeforeJournalClose(m_pairing);
@@ -5365,8 +5471,9 @@ void SeatHubClient::dismissError()
     setInSettings(false);
     setInProfile(false);
     // C-ENDING: a saved End the server has not confirmed keeps Home in the ending state - dismissing
-    // an error must not make Play look ready over an unconfirmed End.
-    if (hasSavedEnd() || hasUnconfirmedEndForAccount()) {
+    // an error must not make Play look ready over an unconfirmed End - and so does a saved Cancel
+    // for another session (08-62, I6-1).
+    if (hasSavedEnd() || hasUnconfirmedEndForAccount() || hasSavedCancelOtherThanAttached()) {
         updateHomeStatusForEndOutbox();
     } else {
         setHomeStatus(QString::fromLatin1(kHomeReady));
@@ -6085,6 +6192,8 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     }
 
     if (session.isTerminal()) {
+        // 08-62 (W-3): a terminal answer ends the attempt; a pairing result kept for it is dropped.
+        clearKeptPairing();
         // H13: the ACTIVE latch belongs to a live attempt; a terminal answer clears it.
         m_activeTermsLatched = false;
         m_endReaskScheduled = false;
@@ -6688,8 +6797,20 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
 
     // ADR-0189 AD-4 / DEF-01: a confirmed Cancel has ended this attempt. A pairing answer that
     // arrives afterwards belongs to it: start no engine and raise no failure.
-    if (m_sessionEnded || m_cancelRequested) {
+    if (m_sessionEnded) {
         qCInfo(seathubClient) << "ignoring a pairing result for a cancelled or ended attempt";
+        return;
+    }
+    // 08-62 (W-3): while the strict Cancel is unanswered the result is kept for this attempt. The
+    // 409 that loses the Cancel applies it after opening the End question; every other outcome
+    // drops it. Nothing starts now.
+    if (m_cancelRequested) {
+        m_keptPairing.has = true;
+        m_keptPairing.sessionId = m_sessionId;
+        m_keptPairing.hasCompletion = true;
+        m_keptPairing.clientUuid = clientUuid;
+        m_keptPairing.classification = classification;
+        qCInfo(seathubClient) << "keeping a pairing result while the Cancel is unanswered";
         return;
     }
 
@@ -6800,9 +6921,19 @@ void SeatHubClient::handleHostResolved(const QString& sessionId, const PairedHos
     // (`interrupt()`'s pre-engine branch, via `endAttachedSessionBeforeStream()`) marks the same
     // session ended without ever clearing `m_sessionId`, so a late handshake for that same id must
     // still be dropped here.
-    if (sessionId != m_sessionId || m_sessionEnded || m_cancelRequested) {
+    if (sessionId != m_sessionId || m_sessionEnded) {
         qCInfo(seathubClient) << "dropping a paired host resolved for a session that is no longer "
                                  "attached or has already ended:" << sessionId;
+        return;
+    }
+    // 08-62 (W-3): while the strict Cancel is unanswered the paired host is kept for this
+    // attempt; no engine is built until the 409 that loses the Cancel opens the End question.
+    if (m_cancelRequested) {
+        m_keptPairing.has = true;
+        m_keptPairing.sessionId = sessionId;
+        m_keptPairing.hasHost = true;
+        m_keptPairing.host = host;
+        qCInfo(seathubClient) << "keeping a paired host resolved while the Cancel is unanswered";
         return;
     }
 
@@ -6924,7 +7055,20 @@ void SeatHubClient::handlePairingFailed(const SeatHubFailure& failure)
     m_pairingClassification = PairingHandshakeResult();
 
     if (m_cancelRequested) {
-        qCInfo(seathubClient) << "ignoring a pairing failure after the Cancel tap";
+        // 08-62 (W-3): a failure while the strict Cancel is unanswered is kept for this attempt.
+        // The 409 that loses the Cancel applies it through the ordinary handler below (failure
+        // shown, failed End sent, no End question); every other outcome drops it.
+        if (!m_sessionEnded) {
+            m_keptPairing.has = true;
+            m_keptPairing.sessionId = m_sessionId;
+            m_keptPairing.failed = true;
+            m_keptPairing.failure = failure;
+            m_keptPairing.classification = classification;
+            qCInfo(seathubClient) << "keeping a pairing failure while the Cancel is unanswered";
+        }
+        else {
+            qCInfo(seathubClient) << "ignoring a pairing failure after the Cancel tap";
+        }
         return;
     }
 
@@ -7232,7 +7376,7 @@ void SeatHubClient::continueEndOutboxFollowUp(const QString& accountId, quint64 
     if (accountId != m_accountId || epoch != m_authEpoch) {
         return;
     }
-    if (hasSavedEnd() || hasUnconfirmedEndForAccount()) {
+    if (hasSavedEnd() || hasUnconfirmedEndForAccount() || hasSavedCancelOtherThanAttached()) {
         return;
     }
     if (m_homeStatus == QLatin1String(kHomeEnding)) {

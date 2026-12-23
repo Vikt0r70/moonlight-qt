@@ -10208,26 +10208,35 @@ private slots:
                  "a refused boot confirmation must write no outbox record");
     }
 
-    /// 08-17 / B7 + 3.68.0/ADR-0212 item 2: a queue attempt with no server fee fact (unknown ->
-    /// free) refuses a confirmation shown with the fee, while the ordinary queue Cancel stays
-    /// immediate, strict and unmarked.
+    /// 08-17 / B7 + 3.68.0/ADR-0212 item 2, as amended by 08-62 (W-1): a start-path change to a
+    /// boot path (no server fee fact, so the fee applies by fallback) refuses a confirmation shown
+    /// free, while the ordinary queue Cancel stays immediate, strict and unmarked.
     void confirmBootCancelRefusesAChangedStartPath()
     {
         SeatHubClient client;
         reachConnectingWithStartPath(client, QStringLiteral("queue"));
         QVERIFY(!QTest::currentTestFailed());
         m_fake->answerCancel(200);
+        QVERIFY2(!client.property("cancelMinimumApplies").toBool(),
+                 "a queue start with no server value falls back to free");
 
-        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
-        QTest::qWait(150);
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
-        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        // The start path changed to boot while the server sent no fee fact: the fallback now
+        // charges the fee, so a confirmation shown free must send nothing.
+        SessionInfo bootRead = sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-hold"));
+        bootRead.startPath = QStringLiteral("boot");
+        report(client, bootRead);
+        QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), true, 5000);
+
         const QString journal =
             QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
                 .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
                                          "s-hold.json"));
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), false);
+        QTest::qWait(150);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
         QVERIFY2(!QFile::exists(journal),
-                 "a queue attempt must not gain a boot confirmation record");
+                 "a confirmation shown free for a charged attempt must write no record");
 
         seathub::g_showEndChoiceCalls = 0;
         client.cancelConnecting(nullptr);
@@ -10352,10 +10361,10 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
     }
 
-    /// 3.68.0/ADR-0212 item 2: the confirmation captures the flag it showed and sends nothing when
-    /// the server's fact changed since - via an explicit false read or a start-path change while
-    /// the value was unknown (the fallback follows the path).
-    void aFeeFlagThatTurnedFalseRefusesTheConfirmation()
+    /// 3.68.0/ADR-0212 item 2, as amended by 08-62 (W-1): the confirmation showed the fee and the
+    /// fee no longer applies - via an explicit false read or a start-path change while the value
+    /// was unknown (the fallback follows the path). It sends the one strict Cancel, unmarked.
+    void aFeeFlagThatTurnedFalseSendsTheConfirmationUnmarked()
     {
         {
             SeatHubClient client;
@@ -10377,20 +10386,23 @@ private slots:
             QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), false, 5000);
 
             client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
-            QTest::qWait(250);
-            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
             QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
-            QCOMPARE(client.appState(), QStringLiteral("connecting"));
             QCOMPARE(client.cancelUnconfirmed(), false);
+            const QJsonObject sent = QJsonDocument::fromJson(
+                m_fake->bodyFor(QStringLiteral("/api/sessions/s-hold/cancel"))).object();
+            QVERIFY2(!sent.contains(QStringLiteral("boot_cancel_minimum_disclosed")),
+                     "a fee that no longer applies must not be sent as disclosed");
             const QString journal =
                 QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
                     .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/"
                                              "s-hold.json"));
-            QVERIFY2(!QFile::exists(journal), "a mismatched flag must write no journal record");
+            QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
         }
         {
             // The start path changed from boot to queue while the value was unknown: the fallback
-            // the popup showed (boot -> true) no longer matches the current fact (queue -> false).
+            // the popup showed (boot -> true) no longer applies (queue -> false).
             SeatHubClient client;
             reachConnectingWithStartPath(client, QStringLiteral("boot"));
             QVERIFY(!QTest::currentTestFailed());
@@ -10403,11 +10415,14 @@ private slots:
             QTRY_COMPARE_WITH_TIMEOUT(client.property("cancelMinimumApplies").toBool(), false, 5000);
 
             client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
-            QTest::qWait(250);
-            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
             QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
-            QCOMPARE(client.appState(), QStringLiteral("connecting"));
             QCOMPARE(client.cancelUnconfirmed(), false);
+            const QJsonObject sent = QJsonDocument::fromJson(
+                m_fake->bodyFor(QStringLiteral("/api/sessions/s-hold/cancel"))).object();
+            QVERIFY2(!sent.contains(QStringLiteral("boot_cancel_minimum_disclosed")),
+                     "a fee that no longer applies must not be sent as disclosed");
         }
     }
 
@@ -11236,6 +11251,318 @@ private slots:
         QVERIFY(!client.hasSavedEnd());
     }
 
+    /// 08-62 (W-4/I6-1): a strict Cancel saved by an earlier run for another session holds Play
+    /// the way a saved End does: Play sends that Cancel and no Play request, Home shows the
+    /// ending state. Once the server answers 200 or 409, Home is ready and the next Play is sent.
+    void aSavedCancelForAnotherSessionHoldsPlayUntilItsAnswer_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::newRow("answered 200") << 200;
+        QTest::newRow("answered 409") << 409;
+    }
+
+    void aSavedCancelForAnotherSessionHoldsPlayUntilItsAnswer()
+    {
+        QFETCH(int, status);
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        seathub::g_showEndChoiceCalls = 0;
+
+        // A saved strict Cancel for an earlier session, still unanswered on disk.
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/s-old.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(journal).absolutePath()));
+        {
+            QFile file(journal);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(QJsonObject{
+                { QStringLiteral("account_id"),
+                  QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e") },
+                { QStringLiteral("session_id"), QStringLiteral("s-old") },
+            }).toJson(QJsonDocument::Compact));
+        }
+
+        if (status == 409) {
+            m_fake->answerCancel(409, playConflictBody(
+                                          QStringLiteral("You already have a session running."),
+                                          QStringLiteral("SH-4K2XQ1")));
+        } else {
+            m_fake->answerCancel(200);
+        }
+        m_fake->holdNextCancelAnswer();
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-next\"}"));
+
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 15000);
+        QTest::qWait(300);
+        QVERIFY2(m_fake->playIdempotencyKeys().isEmpty(),
+                 "Play waits for the saved Cancel's answer before asking for a session");
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), 0);
+        QVERIFY(client.attachedSessionId().isEmpty());
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        const QJsonObject sent = QJsonDocument::fromJson(
+            m_fake->bodyFor(QStringLiteral("/api/sessions/s-old/cancel"))).object();
+        QVERIFY(!sent.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        // Answered: the record retires, Home is ready again and the next Play is sent.
+        m_fake->releaseHeldCancel(status);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 10000);
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-next"));
+        QCOMPARE(m_fake->playIdempotencyKeys().size(), 1);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+    }
+
+    /// 08-62 (W-4/I6-1): a saved Cancel that gets no answer (transport failure or 5xx) stays on
+    /// disk, is retried, and Play still waits for its answer.
+    void aSavedCancelThatCannotBeConfirmedIsKeptAndPlayStillWaits_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::newRow("no answer") << 0;
+        QTest::newRow("5xx") << 503;
+    }
+
+    void aSavedCancelThatCannotBeConfirmedIsKeptAndPlayStillWaits()
+    {
+        QFETCH(int, status);
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/s-old.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(journal).absolutePath()));
+        {
+            QFile file(journal);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(QJsonObject{
+                { QStringLiteral("account_id"),
+                  QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e") },
+                { QStringLiteral("session_id"), QStringLiteral("s-old") },
+            }).toJson(QJsonDocument::Compact));
+        }
+
+        m_fake->answerCancel(status);
+        m_fake->holdNextCancelAnswer();
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-next\"}"));
+
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 15000);
+        m_fake->releaseHeldCancel(status);
+        QTest::qWait(200);
+        QVERIFY2(QFile::exists(journal), "an unconfirmed saved Cancel must stay on disk");
+        QVERIFY(m_fake->playIdempotencyKeys().isEmpty());
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+
+        // The outbox retries the saved Cancel on its own, and Play still waits.
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")) >= 2, 8000);
+        QVERIFY(m_fake->playIdempotencyKeys().isEmpty());
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+
+        // Once the server confirms it, the record retires, Home is ready and Play is sent.
+        m_fake->answerCancel(200);
+        client.retryNow();
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-next"));
+    }
+
+    /// 08-62 (WR-04): a saved Cancel whose request is still unanswered when the customer signs
+    /// out and back in is sent again for the new sign-in, and Home becomes ready once it is
+    /// confirmed. It is not sent again forever.
+    void aSavedCancelIsResentAfterSignOutAndInWhileItsRequestIsUnanswered()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        seathub::g_showEndChoiceCalls = 0;
+
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/s-old.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(journal).absolutePath()));
+        {
+            QFile file(journal);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(QJsonObject{
+                { QStringLiteral("account_id"),
+                  QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e") },
+                { QStringLiteral("session_id"), QStringLiteral("s-old") },
+            }).toJson(QJsonDocument::Compact));
+        }
+
+        m_fake->answerCancel(200);
+        m_fake->holdNextCancelAnswer();
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-next\"}"));
+
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 15000);
+
+        // Sign out and back in while the saved Cancel's request is still unanswered.
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+        m_fake->answerMe(200, accountBody());
+        m_fake->answerWallet(200, walletBody(90));
+        m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_for_a_again\"}"));
+        client.signInWithPassword(QStringLiteral("lina@example.com"), QStringLiteral("irrelevant"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("ready"), 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+
+        // Play still waits for the saved Cancel while the old request is unanswered.
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 15000);
+        QVERIFY(m_fake->playIdempotencyKeys().isEmpty());
+
+        // The old sign-in's held answer lands with no clear answer. The record is sent again under
+        // the new sign-in's token, retires on 200, and Home becomes ready.
+        m_fake->releaseHeldCancel(0);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 2, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(journal), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        QCOMPARE(m_fake->authorizationFor(QStringLiteral("/api/sessions/s-old/cancel")),
+                 QByteArrayLiteral("Bearer sb_at_for_a_again"));
+
+        // Confirmed once: no endless re-send, and no Play was sent while it was owed.
+        QTest::qWait(1500);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 2);
+        QVERIFY(m_fake->playIdempotencyKeys().isEmpty());
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-next"));
+        QCOMPARE(m_fake->playIdempotencyKeys().size(), 1);
+    }
+
+    /// 08-62 (WR-04): an answer for a saved Cancel that lands after the customer signed out is
+    /// ignored: nothing is sent for a signed-out account and the record stays for its owner.
+    void aSavedCancelsLateAnswerAfterSignOutSendsNothing()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/s-old.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(journal).absolutePath()));
+        {
+            QFile file(journal);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(QJsonObject{
+                { QStringLiteral("account_id"),
+                  QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e") },
+                { QStringLiteral("session_id"), QStringLiteral("s-old") },
+            }).toJson(QJsonDocument::Compact));
+        }
+
+        m_fake->answerCancel(200);
+        m_fake->holdNextCancelAnswer();
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 15000);
+
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+        QVERIFY(client.homeStatus() != QStringLiteral("ending"));
+
+        // The old request's 200 lands while signed out: it changed accounts, so it neither sends
+        // anything nor retires A's record.
+        m_fake->releaseHeldCancel(200);
+        QTest::qWait(1500);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QVERIFY2(QFile::exists(journal), "an old account's answer must not retire the record");
+        QCOMPARE(client.appState(), QStringLiteral("signed_out"));
+        QVERIFY(client.homeStatus() != QStringLiteral("ending"));
+
+        QVERIFY(QMetaObject::invokeMethod(&client, "onNetworkBack"));
+        QTest::qWait(300);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QVERIFY(QFile::exists(journal));
+    }
+
+    /// 08-62 (WR-04): signing in as another account while a saved Cancel's request is unanswered
+    /// never sends or deletes that account's record; the owner's record waits and is not Home's.
+    void anotherAccountsSignInNeverSendsTheSavedCancel()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const QString journal =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/s-old.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(journal).absolutePath()));
+        {
+            QFile file(journal);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write(QJsonDocument(QJsonObject{
+                { QStringLiteral("account_id"),
+                  QStringLiteral("6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e") },
+                { QStringLiteral("session_id"), QStringLiteral("s-old") },
+            }).toJson(QJsonDocument::Compact));
+        }
+
+        m_fake->answerCancel(200);
+        m_fake->holdNextCancelAnswer();
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-next-b\"}"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 15000);
+
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+        const QByteArray bAccountBody = QByteArrayLiteral(
+            "{\"id\":\"77777777-7777-7777-7777-777777777777\",\"display_name\":\"Omar\","
+            "\"username\":\"omar\",\"email\":\"omar@example.com\",\"phone_e164\":\"+962790000001\","
+            "\"role\":\"customer\",\"signup_stage\":\"complete\",\"email_verified\":true,"
+            "\"phone_verified\":true,\"created_at\":\"2026-09-01T00:00:00Z\"}");
+        m_fake->answerMe(200, bAccountBody);
+        m_fake->answerWallet(200, walletBody(45));
+        m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_for_b\"}"));
+        client.signInWithPassword(QStringLiteral("omar@example.com"), QStringLiteral("irrelevant"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("ready"), 15000);
+
+        // A's held request answers late: no send for B, no delete of A's record, no ending for B.
+        m_fake->releaseHeldCancel(0);
+        QTest::qWait(1500);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QVERIFY2(QFile::exists(journal), "another account's sign-in must not delete A's saved Cancel");
+        QVERIFY2(client.homeStatus() != QStringLiteral("ending"), "A's saved Cancel is not B's");
+
+        // B's Play goes through under B's token; A's Cancel is never sent under it.
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-next-b"));
+        QCOMPARE(m_fake->authorizationFor(QStringLiteral("/api/sessions")),
+                 QByteArrayLiteral("Bearer sb_at_for_b"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1);
+        QVERIFY(QFile::exists(journal));
+    }
+
     void aGuardedEndConflictOnTheDrainAsksAgainOnce()
     {
         SeatHubClient client;
@@ -12041,6 +12368,553 @@ private slots:
         QCOMPARE(oldSteps, 0);
         QVERIFY2(client.pairingClassification().attemptStep.isEmpty(),
                  "a cancelled pairing failure still consumes its classification");
+    }
+
+    /// 08-62 (W-3): a pairing result that arrives while the strict Cancel is unanswered is kept
+    /// for this attempt. When the Cancel loses the race (409), the End question opens once, before
+    /// the engine is built (starting blocks); the kept classification, paired PC and completion
+    /// are then applied through their own handlers, in that order, with no `/end` sent. Closing
+    /// the question without answering leaves the stream running.
+    void aCancelThatLosesToPairingAppliesTheKeptPairing()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const int createsBefore = g_engineCreateCalls;
+        auto engine = std::make_unique<FakeEngineSession>();
+        FakeEngineSession* enginePtr = engine.get();
+        bool questionOpenAtCreate = false;
+        g_engineCreateReason = EngineLaunchReason::Started;
+        g_engineFactoryHook = [&client, &questionOpenAtCreate, enginePtr]() {
+            questionOpenAtCreate = seathub::g_showEndChoiceActive;
+            client.session()->attachSession(enginePtr);
+        };
+        auto clearFactoryHook = qScopeGuard([]() {
+            g_engineFactoryHook = {};
+            g_engineCreateReason = EngineLaunchReason::CreateFailed;
+        });
+        auto detachEngine = qScopeGuard([&client, &engine, enginePtr]() {
+            if (client.session()->upstreamSession() == enginePtr) {
+                emit enginePtr->readyForDeletion();
+                for (int i = 0; i < 1500 && client.session()->upstreamSession() != nullptr; ++i) {
+                    QTest::qWait(10);
+                }
+            }
+            if (client.session()->upstreamSession() == enginePtr) {
+                client.session()->attachSession(nullptr);
+            }
+            engine.reset();
+        });
+
+        m_fake->answerCancel(409, playConflictBody(
+                                      QStringLiteral("You already have a session running."),
+                                      QStringLiteral("SH-4K2XQ1")));
+        m_fake->holdNextCancelAnswer();
+        PairingHandshakeResult classification;
+        classification.attemptStep = QStringLiteral("pair_handshake");
+        classification.stepClass = QStringLiteral("timeout");
+        classification.attempts = 2;
+        emit client.pairingSeam()->handshakeClassified(classification);
+
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = false;
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+
+        // Pairing resolves while the Cancel is still unanswered: nothing may be built yet.
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-stages")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("uuid-kept"))));
+        QTest::qWait(150);
+        QCOMPARE(g_engineCreateCalls, createsBefore);
+        QCOMPARE(engine->runs.size(), 0);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+
+        // The server's 409 says the session is active: the End question opens first, then the
+        // kept result builds and starts the engine from that PC, and no End is sent.
+        m_fake->releaseHeldCancel(409);
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(g_engineCreateCalls, createsBefore + 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->runs.size(), 1, 15000);
+        QVERIFY2(questionOpenAtCreate,
+                 "the End question must be open before the engine is built and started");
+        QCOMPARE(client.attachedClientUuid(), QStringLiteral("uuid-kept"));
+        QVERIFY2(client.pairingClassification().attemptStep.isEmpty(),
+                 "the kept classification is consumed by its own attempt");
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+
+        // Closing the End question without an answer leaves the stream running.
+        QTest::qWait(300);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(engine->runs.size(), 1);
+        QCOMPARE(engine->interrupts.load(), 0);
+        QCOMPARE(engine->stops.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+
+        // Let the fake engine report that it is gone so the lifecycle releases it before the test
+        // objects are destroyed.
+        emit engine->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(client.session()->upstreamSession() == nullptr, 15000);
+    }
+
+    /// 08-62 (W-3): a pairing failure that arrived while the strict Cancel was unanswered is kept
+    /// too. When the Cancel loses the race (409), the app shows today's pairing failure and sends
+    /// today's failed End, with no End question and no classification left behind.
+    void aCancelThatLosesToPairingShowsTheKeptPairingFailure()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerEnd(200);
+        m_fake->answerCancel(409, playConflictBody(
+                                      QStringLiteral("You already have a session running."),
+                                      QStringLiteral("SH-4K2XQ1")));
+        m_fake->holdNextCancelAnswer();
+        PairingHandshakeResult classification;
+        classification.attemptStep = QStringLiteral("pair_handshake");
+        classification.stepClass = QStringLiteral("timeout");
+        classification.attempts = 2;
+        emit client.pairingSeam()->handshakeClassified(classification);
+
+        seathub::g_showEndChoiceCalls = 0;
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        emit client.pairing()->pairingFailed(SeatHubFailure::local(QStringLiteral("late failure")));
+        QTest::qWait(150);
+        QVERIFY2(client.failure().isEmpty(), "no failure is shown while the Cancel is unanswered");
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+
+        m_fake->releaseHeldCancel(409);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.failure().isEmpty(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1, 15000);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+        QVERIFY2(client.pairingClassification().attemptStep.isEmpty(),
+                 "the kept failure consumes its classification");
+        const QJsonObject sent = QJsonDocument::fromJson(
+            m_fake->bodyFor(QStringLiteral("/api/sessions/s-stages/end"))).object();
+        QCOMPARE(sent.value(QStringLiteral("stage")).toString(), QStringLiteral("pairing"));
+        QCOMPARE(sent.value(QStringLiteral("attempt_step")).toString(),
+                 QStringLiteral("pair_handshake"));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+    }
+
+    /// 08-62 (W-3 pin): a kept pairing result is dropped, and nothing starts, when the Cancel is
+    /// confirmed, gets no clear answer, the customer signs out, the session ends, or a new Play
+    /// begins.
+    void aKeptPairingIsDroppedWhenTheCancelDoesNotLose()
+    {
+        for (int row = 0; row < 5; ++row) {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            isolateStore(client);
+            beginStagedSession(client);
+            QVERIFY2(!QTest::currentTestFailed(), qPrintable(QString::number(row)));
+
+            const int createsBefore = g_engineCreateCalls;
+            auto engine = std::make_unique<FakeEngineSession>();
+            FakeEngineSession* enginePtr = engine.get();
+            g_engineCreateReason = EngineLaunchReason::Started;
+            g_engineFactoryHook = [&client, enginePtr]() {
+                client.session()->attachSession(enginePtr);
+            };
+            auto clearFactoryHook = qScopeGuard([]() {
+                g_engineFactoryHook = {};
+                g_engineCreateReason = EngineLaunchReason::CreateFailed;
+            });
+            auto detachEngine = qScopeGuard([&client, &engine]() {
+                if (client.session()->upstreamSession() == engine.get()) {
+                    client.session()->attachSession(nullptr);
+                }
+                engine.reset();
+            });
+
+            m_fake->answerCancel(409, playConflictBody(
+                                          QStringLiteral("You already have a session running."),
+                                          QStringLiteral("SH-4K2XQ1")));
+            m_fake->holdNextCancelAnswer();
+            PairingHandshakeResult classification;
+            classification.attemptStep = QStringLiteral("pair_handshake");
+            classification.stepClass = QStringLiteral("timeout");
+            classification.attempts = 2;
+            emit client.pairingSeam()->handshakeClassified(classification);
+            seathub::g_showEndChoiceCalls = 0;
+            client.cancelConnecting(nullptr);
+            QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1,
+                                      15000);
+            QVERIFY(QMetaObject::invokeMethod(
+                &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-stages")),
+                Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+            QVERIFY(QMetaObject::invokeMethod(
+                &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("uuid-kept"))));
+            QTest::qWait(120);
+            QCOMPARE(g_engineCreateCalls, createsBefore);
+            QCOMPARE(engine->runs.size(), 0);
+
+            if (row == 0) {
+                // Cancel confirmed (200): the kept result is dropped.
+                m_fake->releaseHeldCancel(200);
+                QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+            } else if (row == 1) {
+                // Cancel with no clear answer (transport failure): the kept result is dropped.
+                m_fake->releaseHeldCancel(0);
+                QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 15000);
+            } else if (row == 2) {
+                // Customer signs out: the kept result is dropped.
+                client.signOut();
+                m_fake->releaseHeldCancel(409);
+                QTest::qWait(250);
+            } else if (row == 3) {
+                // WR-01: the session ends before the held 409 arrives, and no new Play begins: the
+                // kept result is dropped and the late 409 opens no End question over Home.
+                QVERIFY(QMetaObject::invokeMethod(&client, "handleSessionState",
+                                                  Q_ARG(SessionInfo,
+                                                        sessionIn(QStringLiteral("CANCELLED")))));
+                QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+                m_fake->releaseHeldCancel(409);
+                QTest::qWait(200);
+            } else {
+                // The attempt ends and a new Play begins: the kept result is dropped and the late
+                // 409 for the old session changes nothing.
+                QVERIFY(QMetaObject::invokeMethod(&client, "handleSessionState",
+                                                  Q_ARG(SessionInfo,
+                                                        sessionIn(QStringLiteral("CANCELLED")))));
+                QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+                m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-after-kept\"}"));
+                client.start();
+                QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
+                QTest::qWait(150);
+                m_fake->releaseHeldCancel(409);
+                QTest::qWait(200);
+            }
+            QTest::qWait(200);
+            QVERIFY2(g_engineCreateCalls == createsBefore,
+                     qPrintable(QStringLiteral("row %1 built an engine").arg(row)));
+            QCOMPARE(engine->runs.size(), 0);
+            QCOMPARE(seathub::g_showEndChoiceCalls, 0);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        }
+    }
+
+    /// 08-62 (WR-02): two Cancel presses while the first answer is unanswered. The second press's
+    /// 409 starts the kept stream; the first press's late Unconfirmed answer changes nothing.
+    void aSecondCancelAnswerDoesNotStopTheKeptStream()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const int createsBefore = g_engineCreateCalls;
+        auto engine = std::make_unique<FakeEngineSession>();
+        FakeEngineSession* enginePtr = engine.get();
+        g_engineCreateReason = EngineLaunchReason::Started;
+        g_engineFactoryHook = [&client, enginePtr]() {
+            client.session()->attachSession(enginePtr);
+        };
+        auto clearFactoryHook = qScopeGuard([]() {
+            g_engineFactoryHook = {};
+            g_engineCreateReason = EngineLaunchReason::CreateFailed;
+        });
+        auto detachEngine = qScopeGuard([&client, &engine, enginePtr]() {
+            if (client.session()->upstreamSession() == enginePtr) {
+                emit enginePtr->readyForDeletion();
+                for (int i = 0; i < 1500 && client.session()->upstreamSession() != nullptr; ++i) {
+                    QTest::qWait(10);
+                }
+            }
+            if (client.session()->upstreamSession() == enginePtr) {
+                client.session()->attachSession(nullptr);
+            }
+            engine.reset();
+        });
+
+        m_fake->answerCancel(409, playConflictBody(
+                                      QStringLiteral("You already have a session running."),
+                                      QStringLiteral("SH-4K2XQ1")));
+        m_fake->holdNextCancelAnswer();
+        PairingHandshakeResult classification;
+        classification.attemptStep = QStringLiteral("pair_handshake");
+        classification.stepClass = QStringLiteral("timeout");
+        classification.attempts = 2;
+        emit client.pairingSeam()->handshakeClassified(classification);
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = false;
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-stages")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("uuid-kept"))));
+        QTest::qWait(120);
+        QCOMPARE(g_engineCreateCalls, createsBefore);
+
+        // Second press: its 409 answers first and applies the kept pairing.
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 2, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(g_engineCreateCalls, createsBefore + 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(enginePtr->runs.size(), 1, 15000);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+
+        // The first press's late Unconfirmed answer arrives after the stream started: it must not
+        // stop the stream, and the record stays retired.
+        m_fake->releaseHeldCancel(0);
+        QTest::qWait(300);
+        QCOMPARE(enginePtr->interrupts.load(), 0);
+        QCOMPARE(enginePtr->runs.size(), 1);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 2);
+        const QString cancelRecord =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/s-stages.json"));
+        QVERIFY2(!QFile::exists(cancelRecord),
+                 "the first 409 still retires the outbox record on the early return");
+        QVERIFY(!client.cancelUnconfirmed());
+
+        emit engine->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(client.session()->upstreamSession() == nullptr, 15000);
+    }
+
+    /// 08-62 (WR-02): a second Cancel press's late 409, after the End question was closed without
+    /// an answer, does not open the question again or stop the kept stream.
+    void aSecondCancel409AfterTheQuestionClosedDoesNotOpenItAgain()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const int createsBefore = g_engineCreateCalls;
+        auto engine = std::make_unique<FakeEngineSession>();
+        FakeEngineSession* enginePtr = engine.get();
+        g_engineCreateReason = EngineLaunchReason::Started;
+        g_engineFactoryHook = [&client, enginePtr]() {
+            client.session()->attachSession(enginePtr);
+        };
+        auto clearFactoryHook = qScopeGuard([]() {
+            g_engineFactoryHook = {};
+            g_engineCreateReason = EngineLaunchReason::CreateFailed;
+        });
+        auto detachEngine = qScopeGuard([&client, &engine, enginePtr]() {
+            if (client.session()->upstreamSession() == enginePtr) {
+                emit enginePtr->readyForDeletion();
+                for (int i = 0; i < 1500 && client.session()->upstreamSession() != nullptr; ++i) {
+                    QTest::qWait(10);
+                }
+            }
+            if (client.session()->upstreamSession() == enginePtr) {
+                client.session()->attachSession(nullptr);
+            }
+            engine.reset();
+        });
+
+        m_fake->answerCancel(409, playConflictBody(
+                                      QStringLiteral("You already have a session running."),
+                                      QStringLiteral("SH-4K2XQ1")));
+        m_fake->holdNextCancelAnswer();
+        PairingHandshakeResult classification;
+        classification.attemptStep = QStringLiteral("pair_handshake");
+        classification.stepClass = QStringLiteral("timeout");
+        classification.attempts = 2;
+        emit client.pairingSeam()->handshakeClassified(classification);
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = false;
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-stages")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("uuid-kept"))));
+        QTest::qWait(120);
+
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 2, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(g_engineCreateCalls, createsBefore + 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(enginePtr->runs.size(), 1, 15000);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+
+        // The question was closed without an answer; the first press's late 409 must not reopen it.
+        m_fake->releaseHeldCancel(409);
+        QTest::qWait(300);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+        QCOMPARE(enginePtr->confirmedActiveRequests.load(), 0);
+        QCOMPARE(enginePtr->endChoiceRequests.load(), 0);
+        QCOMPARE(enginePtr->interrupts.load(), 0);
+        QCOMPARE(enginePtr->runs.size(), 1);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+
+        emit engine->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(client.session()->upstreamSession() == nullptr, 15000);
+    }
+
+    /// 08-62 (WR-02 pin): a Confirmed second answer still behaves as today: it ends the attempt
+    /// and stops the kept stream.
+    void aSecondCancelConfirmedStillStopsTheKeptStream()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const int createsBefore = g_engineCreateCalls;
+        auto engine = std::make_unique<FakeEngineSession>();
+        FakeEngineSession* enginePtr = engine.get();
+        g_engineCreateReason = EngineLaunchReason::Started;
+        g_engineFactoryHook = [&client, enginePtr]() {
+            client.session()->attachSession(enginePtr);
+        };
+        auto clearFactoryHook = qScopeGuard([]() {
+            g_engineFactoryHook = {};
+            g_engineCreateReason = EngineLaunchReason::CreateFailed;
+        });
+        auto detachEngine = qScopeGuard([&client, &engine, enginePtr]() {
+            if (client.session()->upstreamSession() == enginePtr) {
+                emit enginePtr->readyForDeletion();
+                for (int i = 0; i < 1500 && client.session()->upstreamSession() != nullptr; ++i) {
+                    QTest::qWait(10);
+                }
+            }
+            if (client.session()->upstreamSession() == enginePtr) {
+                client.session()->attachSession(nullptr);
+            }
+            engine.reset();
+        });
+
+        m_fake->answerCancel(409, playConflictBody(
+                                      QStringLiteral("You already have a session running."),
+                                      QStringLiteral("SH-4K2XQ1")));
+        m_fake->holdNextCancelAnswer();
+        PairingHandshakeResult classification;
+        classification.attemptStep = QStringLiteral("pair_handshake");
+        classification.stepClass = QStringLiteral("timeout");
+        classification.attempts = 2;
+        emit client.pairingSeam()->handshakeClassified(classification);
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = false;
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-stages")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("uuid-kept"))));
+        QTest::qWait(120);
+
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 2, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(g_engineCreateCalls, createsBefore + 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(enginePtr->runs.size(), 1, 15000);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+
+        m_fake->releaseHeldCancel(200);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(enginePtr->interrupts.load(), 1, 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        QCOMPARE(enginePtr->runs.size(), 1);
+        QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        const QString cancelRecord =
+            QDir(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")))
+                .filePath(QStringLiteral("cancel/6f1c6f5e-3a1e-4b1e-9f2e-0f1a2b3c4d5e/s-stages.json"));
+        QVERIFY(!QFile::exists(cancelRecord));
+
+        emit engine->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(client.session()->upstreamSession() == nullptr, 15000);
+    }
+
+    /// 08-62 (WR-03): when the End question cannot open, the kept pairing is still applied after
+    /// the question was asked. The question is still asked first.
+    void aKeptPairingStillAppliesWhenTheEndQuestionCannotOpen()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        isolateStore(client);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        const int createsBefore = g_engineCreateCalls;
+        auto engine = std::make_unique<FakeEngineSession>();
+        FakeEngineSession* enginePtr = engine.get();
+        int callsAtCreate = -1;
+        g_engineCreateReason = EngineLaunchReason::Started;
+        g_engineFactoryHook = [&client, &callsAtCreate, enginePtr]() {
+            callsAtCreate = seathub::g_showEndChoiceCalls;
+            client.session()->attachSession(enginePtr);
+        };
+        auto clearFactoryHook = qScopeGuard([]() {
+            g_engineFactoryHook = {};
+            g_engineCreateReason = EngineLaunchReason::CreateFailed;
+        });
+        auto detachEngine = qScopeGuard([&client, &engine, enginePtr]() {
+            if (client.session()->upstreamSession() == enginePtr) {
+                emit enginePtr->readyForDeletion();
+                for (int i = 0; i < 1500 && client.session()->upstreamSession() != nullptr; ++i) {
+                    QTest::qWait(10);
+                }
+            }
+            if (client.session()->upstreamSession() == enginePtr) {
+                client.session()->attachSession(nullptr);
+            }
+            engine.reset();
+        });
+        seathub::g_showEndChoiceRefuse = true;
+        auto resetRefuse = qScopeGuard([]() { seathub::g_showEndChoiceRefuse = false; });
+
+        m_fake->answerCancel(409, playConflictBody(
+                                      QStringLiteral("You already have a session running."),
+                                      QStringLiteral("SH-4K2XQ1")));
+        m_fake->holdNextCancelAnswer();
+        PairingHandshakeResult classification;
+        classification.attemptStep = QStringLiteral("pair_handshake");
+        classification.stepClass = QStringLiteral("timeout");
+        classification.attempts = 2;
+        emit client.pairingSeam()->handshakeClassified(classification);
+        seathub::g_showEndChoiceCalls = 0;
+        seathub::g_showEndChoiceActive = false;
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handleHostResolved", Q_ARG(QString, QStringLiteral("s-stages")),
+            Q_ARG(PairedHostPtr, std::make_shared<PairedHost>())));
+        QVERIFY(QMetaObject::invokeMethod(
+            &client, "handlePairingCompleted", Q_ARG(QString, QStringLiteral("uuid-kept"))));
+        QTest::qWait(120);
+        QCOMPARE(g_engineCreateCalls, createsBefore);
+
+        m_fake->releaseHeldCancel(409);
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(g_engineCreateCalls, createsBefore + 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(enginePtr->runs.size(), 1, 15000);
+        QCOMPARE(callsAtCreate, 1);
+        QCOMPARE(client.attachedClientUuid(), QStringLiteral("uuid-kept"));
+        QVERIFY2(client.pairingClassification().attemptStep.isEmpty(),
+                 "the kept classification is consumed by its own attempt");
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(enginePtr->interrupts.load(), 0);
+
+        emit engine->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(client.session()->upstreamSession() == nullptr, 15000);
     }
 
     void connectingFromHoldIsSetOnlyByAnAnsweredResume()
@@ -17930,6 +18804,212 @@ private slots:
                 > readsBefore);
         QCOMPARE(client.heldWait().value(QStringLiteral("sessionId")).toString(),
                  QStringLiteral("s-waiting"));
+    }
+
+    /// 08-62 (W-2): a held seat already showing stays on screen when one re-read of its session
+    /// fails, answers 5xx, or cannot be parsed. The customer keeps the held seat and its End hold
+    /// control instead of being dropped to Home while the server still holds the seat.
+    void aFailedHeldSeatReadKeepsTheSeatOnScreen_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("transport failure") << 0 << QByteArray();
+        QTest::newRow("5xx") << 503 << QByteArrayLiteral("{\"error\":\"upstream down\"}");
+        QTest::newRow("unreadable 200") << 200 << QByteArrayLiteral("not-json");
+    }
+
+    void aFailedHeldSeatReadKeepsTheSeatOnScreen()
+    {
+        QFETCH(int, status);
+        QFETCH(QByteArray, body);
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+
+        const int readsBefore =
+            m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting"));
+        m_fake->answerSessionReadStatus(status);
+        m_fake->answerSessionBody(body);
+        emit client.sse()->sessionState(
+            sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-waiting")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting")) > readsBefore,
+            15000);
+        QTest::qWait(200);
+        QVERIFY(client.heldWait().value(QStringLiteral("active")).toBool());
+        QCOMPARE(client.heldWait().value(QStringLiteral("sessionId")).toString(),
+                 QStringLiteral("s-waiting"));
+        QCOMPARE(client.heldWait().value(QStringLiteral("minutes")).toInt(), 10);
+        QVERIFY(!client.heldWait().value(QStringLiteral("busy")).toBool());
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+    }
+
+    /// 08-62 (W-2 pin): a 404, a final session, a session without a hold, and a session with
+    /// another id each still clear the recovered seat.
+    void aHeldSeatReadThatSaysItIsOverClearsIt()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 10);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+
+        const auto showSeat = [&]() {
+            m_fake->answerSessionReadStatus(200);
+            m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-waiting"), seatHold));
+            emit client.sse()->accountState(account);
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+        };
+        const auto ring = [&]() {
+            const int readsBefore =
+                m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting"));
+            emit client.sse()->sessionState(
+                sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-waiting")));
+            QTRY_VERIFY_WITH_TIMEOUT(
+                m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-waiting")) > readsBefore,
+                15000);
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.heldWait().value(QStringLiteral("active")).toBool(), false, 15000);
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        };
+
+        showSeat();
+        m_fake->answerSessionBody(canonicalErrorBody(404, QStringLiteral("SH-0000A1")));
+        m_fake->answerSessionReadStatus(404);
+        ring();
+
+        showSeat();
+        m_fake->answerSession(QStringLiteral("s-waiting"), QStringLiteral("CANCELLED"));
+        m_fake->answerSessionReadStatus(200);
+        ring();
+
+        showSeat();
+        m_fake->answerSession(QStringLiteral("s-waiting"), QStringLiteral("ACTIVE"));
+        m_fake->answerSessionReadStatus(200);
+        ring();
+
+        showSeat();
+        m_fake->answerSessionBody(heldSessionBody(QStringLiteral("s-other"), seatHold));
+        m_fake->answerSessionReadStatus(200);
+        ring();
+    }
+
+    /// 08-62 (W-1): a held-seat popup that showed the fee, when the fee no longer applies, still
+    /// sends the one End hold, without the fee marker.
+    void aHeldWaitShownWithTheFeeSendsAnUnmarkedEndWhenItIsFreeNow()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 60);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSessionBody(
+            heldSessionBody(QStringLiteral("s-waiting"), seatHold, QStringLiteral("queue"), 1));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+        QVERIFY2(client.heldWait().value(QStringLiteral("cancelMinimumApplies")).toBool(),
+                 "the popup the customer saw included the fee");
+
+        // The server's next read says the fee no longer applies.
+        m_fake->answerSessionBody(
+            heldSessionBody(QStringLiteral("s-waiting"), seatHold, QStringLiteral("queue"), 0));
+        emit client.sse()->sessionState(
+            sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-waiting")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !client.heldWait().value(QStringLiteral("cancelMinimumApplies")).toBool(), 15000);
+
+        m_fake->answerEnd(200);
+        client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("queue"), 60, false,
+                               QStringLiteral("request"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1, 15000);
+        const QJsonObject sent = QJsonDocument::fromJson(
+            m_fake->bodyFor(QStringLiteral("/api/sessions/s-waiting/end"))).object();
+        QCOMPARE(sent.value(QStringLiteral("hold")).toBool(), true);
+        QVERIFY2(!sent.value(QStringLiteral("boot_cancel_minimum_disclosed")).toBool(),
+                 "an End hold the customer started free must not claim a fee was disclosed");
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+    }
+
+    /// 08-62 (W-1): a held-seat popup that showed no fee, when the fee now applies, sends nothing
+    /// and asks for the popup to reopen with the fee. Once the reopened popup is confirmed with
+    /// the fee, the marked End is sent.
+    void aHeldWaitShownFreeSendsNothingAndAsksAgainWhenTheFeeApplies()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        QJsonObject seatHold;
+        seatHold.insert(QStringLiteral("minutes"), 60);
+        seatHold.insert(QStringLiteral("no_limit"), false);
+        seatHold.insert(QStringLiteral("billing_from"), QStringLiteral("request"));
+        m_fake->answerSessionBody(
+            heldSessionBody(QStringLiteral("s-waiting"), seatHold, QStringLiteral("queue"), 0));
+
+        AccountStateInfo account;
+        account.balanceMinutes = 90;
+        account.liveSessionId = QStringLiteral("s-waiting");
+        emit client.sse()->accountState(account);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("active")).toBool(), true, 15000);
+        QVERIFY2(!client.heldWait().value(QStringLiteral("cancelMinimumApplies")).toBool(),
+                 "the popup the customer saw showed no fee");
+
+        m_fake->answerSessionBody(
+            heldSessionBody(QStringLiteral("s-waiting"), seatHold, QStringLiteral("queue"), 1));
+        emit client.sse()->sessionState(
+            sessionIn(QStringLiteral("PREPARING"), QStringLiteral("s-waiting")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            client.heldWait().value(QStringLiteral("cancelMinimumApplies")).toBool(), 15000);
+
+        QSignalSpy feeAppeared(&client, SIGNAL(heldWaitFeeAppeared()));
+        m_fake->answerEnd(200);
+        client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("queue"), 60, false,
+                               QStringLiteral("request"), false);
+        QTest::qWait(200);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
+        QVERIFY2(client.heldWait().value(QStringLiteral("active")).toBool(),
+                 "a confirmation shown free must leave the seat with the customer");
+        QVERIFY2(!client.heldWait().value(QStringLiteral("busy")).toBool(),
+                 "nothing was sent, so the seat is not busy");
+        QTRY_COMPARE_WITH_TIMEOUT(feeAppeared.count(), 1, 5000);
+
+        // The reopened popup now shows the fee and sends the marked End.
+        client.releaseHeldWait(QStringLiteral("s-waiting"), QStringLiteral("queue"), 60, false,
+                               QStringLiteral("request"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1, 15000);
+        const QJsonObject sent = QJsonDocument::fromJson(
+            m_fake->bodyFor(QStringLiteral("/api/sessions/s-waiting/end"))).object();
+        QCOMPARE(sent.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
     }
 
     /// 08-17/B7: a release confirmation whose snapshot does not match the current held wait (wrong

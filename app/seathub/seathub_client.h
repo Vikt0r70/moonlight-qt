@@ -518,11 +518,12 @@ public:
 
     /// 08-17 / B7 + 3.68.0/ADR-0212 items 1 and 2: the Cancel confirmation's own confirmation.
     /// Sends the same strict `/cancel` as `cancelConnecting()` with `boot_cancel_minimum_disclosed`
-    /// set from the flag the warning showed (`shownFeeApplies`) only while the attempt the warning
-    /// showed (`shownSessionId`) is still the attached attempt and the effective fact still equals
-    /// that shown flag; once this attempt is paired it sends nothing (the End question still opens
-    /// when the stream or the server's ACTIVE word is live). A stale confirmation returns with no
-    /// state change, no journal record and no request.
+    /// set only when the warning showed the fee (`shownFeeApplies`) and the effective fact still
+    /// applies; a fee that turned false since the warning was shown sends one unmarked Cancel
+    /// (08-62, W-1). Only a warning that showed no fee while the effective fact now applies sends
+    /// nothing. Once this attempt is paired it sends nothing (the End question still opens when
+    /// the stream or the server's ACTIVE word is live). A stale confirmation returns with no state
+    /// change, no journal record and no request.
     Q_INVOKABLE void confirmBootCancel(QWindow* owner, const QString& shownSessionId,
                                        bool shownFeeApplies);
 
@@ -577,8 +578,11 @@ public:
     /// request at a time; an unconfirmed answer never looks successful. 08-17 / B7: the confirmation
     /// hands back the snapshot the popup showed (`shownSessionId`, `shownStartPath`, `shownMinutes`,
     /// `shownNoLimit`, `shownBillingFrom`, `shownFeeApplies`); a snapshot that no longer matches the
-    /// waiting seat or its current fee fact sends nothing. 3.68.0/ADR-0212 item 2: a matched
-    /// confirmation carries `boot_cancel_minimum_disclosed` from the shown flag, whatever the path.
+    /// waiting seat sends nothing. 08-62 (W-1): a fee that turned false since the popup opened
+    /// sends the release unmarked; a popup that showed no fee while the fee now applies sends
+    /// nothing and emits `heldWaitFeeAppeared()` so the view reopens with the fee. 3.68.0/ADR-0212
+    /// item 2: an accepted confirmation carries `boot_cancel_minimum_disclosed` only when the shown
+    /// fee still applies, whatever the path.
     /// 08-27 (WR-02): the exact intent is journalled to the durable End outbox
     /// (`EndDelivery::WaitingRelease`, `<session>.waiting-release`) before the first POST and
     /// replayed by the account-fenced drain across an app restart until the server confirms it.
@@ -617,6 +621,11 @@ public:
 
     /// C-ENDING: is an End saved on disk for the signed-in account?
     bool hasSavedEnd() const;
+    /// 08-62 (I6-1): is a strict-Cancel record saved on disk for the signed-in account whose
+    /// session is not the attached one? The attached session's own Cancel never holds Play: its
+    /// End settles that session first. Play waits for another session's saved Cancel as it waits
+    /// for a saved End.
+    bool hasSavedCancelOtherThanAttached() const;
     /// The in-memory (undurable) End intent for the signed-in account, if any (test seam).
     bool hasUnconfirmedEndForAccount() const;
 
@@ -794,6 +803,9 @@ signals:
     void sessionIdChanged();
     void seatHoldChanged();
     void heldWaitChanged();
+    // 08-62 (W-1): the held-seat release was refused because the fee now applies though the
+    // popup showed none; the view reopens its End hold popup with the current seat.
+    void heldWaitFeeAppeared();
     void inProfileChanged();
     void totalsChanged();
     void accountStatusChanged();
@@ -1510,6 +1522,24 @@ private:
     /// the seam reports from. Consumed - not merely read - by whichever handler runs next, so no
     /// later failure can inherit it. Empty until a result arrives.
     PairingHandshakeResult m_pairingClassification;
+    /// 08-62 (W-3): a pairing result (host, completion or failure) that arrived for the attached
+    /// attempt while its strict Cancel was still unanswered. Kept here instead of dropped; the
+    /// 409 that loses the Cancel to an active session applies it after opening the End question,
+    /// and every other outcome of the Cancel, a new Play or sign-out clears it. `sessionId` is the
+    /// attempt it belongs to, so a result for another attempt is still dropped.
+    struct KeptPairing {
+        bool has = false;
+        QString sessionId;
+        bool hasHost = false;
+        PairedHostPtr host;
+        bool hasCompletion = false;
+        QString clientUuid;
+        bool failed = false;
+        SeatHubFailure failure;
+        PairingHandshakeResult classification;
+    };
+    KeptPairing m_keptPairing;
+    void clearKeptPairing() { m_keptPairing = KeptPairing(); }
     EngineLaunchReason m_engineLaunchReason = EngineLaunchReason::Started;
     QString m_lastFailedStep;
     QElapsedTimer m_playElapsed;

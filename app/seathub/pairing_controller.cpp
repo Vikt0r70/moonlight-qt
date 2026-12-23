@@ -138,7 +138,7 @@ void PairingController::setState(const QString& state)
 
 bool PairingController::deadlineExceeded() const
 {
-    return m_clock.isValid() && m_clock.elapsed() >= m_deadlineMs;
+    return m_deadlineLimitApplies && m_clock.isValid() && m_clock.elapsed() >= m_deadlineMs;
 }
 
 void PairingController::start(const QString& sessionId)
@@ -164,8 +164,10 @@ void PairingController::start(const QString& sessionId)
     m_handshakeInFlight = false;
     m_inFlightSessionId.clear();
     m_clock.start();
-    // V9: the deadline runs on its own timer from here, so a stalled poll cannot hide it.
-    m_deadlineTimer->start(m_deadlineMs);
+    // 08-62: the 30 s limit counts only from the server's first READY answer, so the deadline
+    // timer is not armed yet. The clock runs from here so a refusal record has a duration.
+    m_deadlineLimitApplies = false;
+    m_deadlineTimer->stop();
 
     qCInfo(seathubPairing) << "silent pairing started for session" << sessionId;
 
@@ -185,6 +187,7 @@ void PairingController::cancel()
     m_pollTimer->stop();
     m_deadlineTimer->stop();
     m_finished = true;
+    m_deadlineLimitApplies = false;
     m_clock.invalidate();
     m_sessionId.clear();
 
@@ -224,7 +227,7 @@ void PairingController::deadlineExpired()
 {
     // V9: the deadline's own timer. Guarded the same way the poll-entry check is, so a timer that
     // fires after the attempt already finished (or was cancelled) does nothing.
-    if (m_finished || m_sessionId.isEmpty()) {
+    if (m_finished || m_sessionId.isEmpty() || !m_deadlineLimitApplies) {
         return;
     }
     fail(SeatHubFailure::local(QString::fromLatin1(kTimedOut)),
@@ -306,13 +309,12 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
             //
             // Nor does it spend D-08's 90 s, which bounds a pairing resolving, not the rig getting
             // ready: preparation has its own server deadline, and a session that deadline fails
-            // arrives here as a terminal session read (`SeatHubClient::handleSessionState`). The
-            // clock restarts on every "not yet", so it counts from the last moment the rig could
-            // not pair. A transport failure does not restart it, so an outage is still bounded.
+            // arrives here as a terminal session read (`SeatHubClient::handleSessionState`).
             ++m_conflictPolls;
             m_transportFailureSeen = false;
-            m_clock.restart();
-            m_deadlineTimer->start(m_deadlineMs);
+            // 08-62: "not ready" never starts or restarts the 30 s limit; the clock awaits READY.
+            m_deadlineLimitApplies = false;
+            m_deadlineTimer->stop();
             scheduleNextPoll();
             return;
         }
@@ -320,11 +322,9 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
         if (result.statusCode == 0 || (result.statusCode >= 500 && result.statusCode <= 599)) {
             // FIX-01: a poll that never reached the control plane (no status at all) or one the
             // server could not answer at all (5xx) is a lost poll, not a refused start. Ask again
-            // on the normal interval and leave the running clock alone: an outage must stay
-            // bounded by the same 30 s the wait always had, so neither `m_clock` nor the deadline
-            // timer restarts here. A status of 0 means nothing was reached, which is what the
-            // deadline reports as `unreachable_deadline`; a 5xx means the server was reached, so
-            // the wait is still an ordinary deadline if it never clears.
+            // on the normal interval; neither `m_clock` nor the deadline timer restarts here. A
+            // status of 0 means nothing was reached, which is what the deadline reports as
+            // `unreachable_deadline`; a 5xx means the server was reached.
             if (result.statusCode == 0) {
                 m_transportFailureSeen = true;
             }
@@ -381,15 +381,26 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
         // J-16 / 06.1's ADR item 3: a 200 answer whose state is REQUESTED, ALLOCATED or
         // PREPARING is the rig still getting ready, told the modern way. Handled exactly like
         // the 409 branch above - it is not logged as a problem, it does not grant, and it does
-        // not spend the pairing deadline: that clock restarts on every "not yet" the same way it
-        // does for a 409, because preparation has its own server deadline and a session that
-        // deadline fails arrives here as a terminal session read, not as this poll's answer.
+        // not spend the pairing deadline: preparation has its own server deadline, and a session
+        // that deadline fails arrives here as a terminal session read, not as this poll's answer.
         ++m_conflictPolls;
         m_transportFailureSeen = false;
-        m_clock.restart();
-        m_deadlineTimer->start(m_deadlineMs);
+        // 08-62: a waiting state is "not ready": it never starts or restarts the 30 s limit.
+        m_deadlineLimitApplies = false;
+        m_deadlineTimer->stop();
         scheduleNextPoll();
         return;
+    }
+
+    // 08-62: the 30 s pairing clock counts only from the server's first READY answer (any answer
+    // that is not a waiting state). Until then a not-ready answer, a lost poll and a 5xx all poll
+    // again with no limit. Set before the in-flight check so a Play the server has moved to a
+    // pairing target stays limited as before; a later READY answer changes nothing while set.
+    if (!m_deadlineLimitApplies) {
+        m_deadlineLimitApplies = true;
+        m_clock.restart();
+        // V9: the deadline runs on its own timer from here, so a stalled poll cannot hide it.
+        m_deadlineTimer->start(m_deadlineMs);
     }
 
     // A-68 / D-06 reversal: `authorization.qualityProfile` is parsed above but never forwarded -

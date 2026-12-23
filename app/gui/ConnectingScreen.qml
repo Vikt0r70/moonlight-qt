@@ -91,6 +91,25 @@ Item {
     readonly property string waitingSeatReference: root.waitingSeat.reference
                                                    ? String(root.waitingSeat.reference) : ""
 
+    // 08-17 / B7: capture the waiting seat the popup shows, so the confirmation hands the facade
+    // the same snapshot instead of reading terms back later. 08-62 (W-1): one opener used by the
+    // button and by the facade's fee-appeared signal, so a reopened popup always shows the current
+    // seat and fee.
+    function openEndHeldWaitPopup() {
+        endHeldWaitPopup.shownSessionId = root.waitingSeat.sessionId
+                                          ? String(root.waitingSeat.sessionId) : "";
+        endHeldWaitPopup.shownStartPath = root.waitingSeat.startPath
+                                          ? String(root.waitingSeat.startPath) : "";
+        endHeldWaitPopup.shownMinutes = root.waitingSeat.minutes
+                                        ? Number(root.waitingSeat.minutes) : 0;
+        endHeldWaitPopup.shownNoLimit = root.waitingSeat.noLimit === true;
+        endHeldWaitPopup.shownBillingFrom = root.waitingSeat.billingFrom
+                                            ? String(root.waitingSeat.billingFrom) : "";
+        endHeldWaitPopup.shownFeeApplies =
+            root.waitingSeat.cancelMinimumApplies === true;
+        endHeldWaitPopup.open();
+    }
+
     // ADR-0212 item 1 (ruling 1): once RentaPC's own pairing completes Cancel is hidden, so an open
     // fee warning closes with it and can no longer send.
     Connections {
@@ -99,6 +118,11 @@ Item {
             if (root.client && root.client.renterPaired === true) {
                 bootCancelWarning.close();
             }
+        }
+        // 08-62 (W-1): the release was refused because the fee now applies though the popup showed
+        // none; reopen it with the current seat.
+        function onHeldWaitFeeAppeared() {
+            root.openEndHeldWaitPopup();
         }
     }
 
@@ -441,22 +465,7 @@ Item {
             busy: root.waitingSeatBusy
             text: qsTr("End hold")
 
-            onClicked: {
-                // 08-17 / B7: capture the waiting seat the popup shows, so the confirmation hands
-                // the facade the same snapshot instead of reading terms back later.
-                endHeldWaitPopup.shownSessionId = root.waitingSeat.sessionId
-                                                  ? String(root.waitingSeat.sessionId) : "";
-                endHeldWaitPopup.shownStartPath = root.waitingSeat.startPath
-                                                  ? String(root.waitingSeat.startPath) : "";
-                endHeldWaitPopup.shownMinutes = root.waitingSeat.minutes
-                                                ? Number(root.waitingSeat.minutes) : 0;
-                endHeldWaitPopup.shownNoLimit = root.waitingSeat.noLimit === true;
-                endHeldWaitPopup.shownBillingFrom = root.waitingSeat.billingFrom
-                                                    ? String(root.waitingSeat.billingFrom) : "";
-                endHeldWaitPopup.shownFeeApplies =
-                    root.waitingSeat.cancelMinimumApplies === true;
-                endHeldWaitPopup.open();
-            }
+            onClicked: root.openEndHeldWaitPopup()
         }
 
         // A release the server has not confirmed keeps the seat on screen with its own sentence and
