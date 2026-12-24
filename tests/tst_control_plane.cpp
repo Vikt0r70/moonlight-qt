@@ -487,6 +487,13 @@ private slots:
         client.setPairingResolver(loopbackResolver(800));
         QElapsedTimer clock;
         clock.start();
+        qint64 referenceFiredAtMs = -1;
+        QTimer referenceTimer;
+        referenceTimer.setSingleShot(true);
+        QObject::connect(&referenceTimer, &QTimer::timeout, [&]() {
+            referenceFiredAtMs = clock.elapsed();
+        });
+        referenceTimer.start(1800);
         int completions = 0;
         qint64 completedAtMs = -1;
         client.fetchSessionAuthorization(QStringLiteral("s"), [&](const auto& result) {
@@ -498,9 +505,13 @@ private slots:
             QVERIFY(!result.ok);
             QCOMPARE(result.statusCode, 0);
         });
-        QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 3000);  // hang guard only, not the measurement
-        QVERIFY2(completedAtMs >= 1700 && completedAtMs < 2000,
+        QTRY_VERIFY_WITH_TIMEOUT(completions == 1 && referenceFiredAtMs >= 0,
+                                 3000);  // hang guard only, not the measurement
+        QVERIFY2(completedAtMs >= 1700,
                  qPrintable(QStringLiteral("pairing completed at %1 ms").arg(completedAtMs)));
+        QVERIFY2(completedAtMs <= referenceFiredAtMs + 200,
+                 qPrintable(QStringLiteral("pairing completed at %1 ms, 1800 ms reference fired at %2 ms")
+                                .arg(completedAtMs).arg(referenceFiredAtMs)));
         QCOMPARE(server.connections, 1);
         QTest::qWait(50);
         QCOMPARE(completions, 1);
@@ -560,6 +571,13 @@ private slots:
             client.setPairingResolver(resolver);
             QElapsedTimer clock;
             clock.start();
+            qint64 referenceFiredAtMs = -1;
+            QTimer referenceTimer;
+            referenceTimer.setSingleShot(true);
+            QObject::connect(&referenceTimer, &QTimer::timeout, [&]() {
+                referenceFiredAtMs = clock.elapsed();
+            });
+            referenceTimer.start(1800);
             client.fetchSessionAuthorization(QStringLiteral("timeout"), [&](const auto& result) {
                 QVERIFY(!result.ok);
                 completedAtMs = clock.elapsed();
@@ -569,9 +587,12 @@ private slots:
             // hang guard, because a loaded runner observes the tick late. Asserting on
             // `clock.elapsed()` after the QTRY made the measurement the poll's latency instead: the
             // 0.1.49 tag build on 2026-12-09 failed here with the 1800 ms budget honoured.
-            QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 3000);
-            QVERIFY2(completedAtMs >= 1700 && completedAtMs < 2000,
+            QTRY_VERIFY_WITH_TIMEOUT(completions == 1 && referenceFiredAtMs >= 0, 3000);
+            QVERIFY2(completedAtMs >= 1700,
                      qPrintable(QStringLiteral("pairing timeout completed at %1 ms").arg(completedAtMs)));
+            QVERIFY2(completedAtMs <= referenceFiredAtMs + 200,
+                     qPrintable(QStringLiteral("pairing timeout completed at %1 ms, 1800 ms reference fired at %2 ms")
+                                    .arg(completedAtMs).arg(referenceFiredAtMs)));
             QCOMPARE(cancellations, 1);
             late(info);
             QVERIFY(network.paths.isEmpty());

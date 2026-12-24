@@ -2563,12 +2563,24 @@ void TstUiScreens::connectingCancelStaysPutWhenTheQueueLineAppears()
     item->setSize(QSizeF(960, 640));
     window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
-    QTest::qWait(50);
 
     auto* cancel = qobject_cast<QQuickItem*>(buttonNamed(screen.data(), QStringLiteral("cancelButton")));
     QVERIFY(cancel);
     QVERIFY(effectivelyVisible(cancel));
-    const qreal before = cancel->mapToScene(QPointF(0, 0)).y();
+    auto cancelYAfterFrame = [&]() {
+        window.grabWindow();
+        return cancel->mapToScene(QPointF(0, 0)).y();
+    };
+    qreal before = -1.0;
+    QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+        const qreal first = cancelYAfterFrame();
+        const qreal second = cancelYAfterFrame();
+        if (first > 0.0 && qAbs(second - first) < 0.5) {
+            before = second;
+            return true;
+        }
+        return false;
+    })(), 5000);
 
     client.setQueuePlaceText(QStringLiteral("You're 2nd in line."),
                              QString::fromUtf8("أنت الثاني في الطابور."));
@@ -5668,7 +5680,13 @@ void TstUiScreens::settingsDropdownPopupIsTallEnoughToShowItsOptions()
     QVERIFY(QMetaObject::invokeMethod(longPopup, "open"));
     QTRY_VERIFY_WITH_TIMEOUT(longPopup->property("opened").toBool(), 3000);
     QTRY_VERIFY_WITH_TIMEOUT(longPopup->property("visible").toBool(), 3000);
-    QTest::qWait(50);  // let the ListView's contentHeight settle before the cap read
+    auto* longListView = longPopup->property("contentItem").value<QQuickItem*>();
+    QVERIFY2(longListView && longListView->inherits("QQuickListView"),
+             "the popup's content item must be a ListView");
+    // Wait for the real layout result: the 30-option list is taller than the E9 cap, and the
+    // popup's height follows that content before the cap is read.
+    QTRY_VERIFY_WITH_TIMEOUT(longListView->property("contentHeight").toReal() > 320.5, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(longPopup->property("height").toReal() > oneLineHeight * 1.5, 3000);
 
     const qreal longPopupHeight = longPopup->property("height").toReal();
     qWarning().noquote() << "COMBOPROBE(long) popup.height=" << longPopupHeight;

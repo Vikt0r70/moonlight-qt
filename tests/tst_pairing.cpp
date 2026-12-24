@@ -1011,7 +1011,9 @@ private slots:
             wire(controller, fake);
             controller.setSeam(seam);
             controller.setPollIntervalMs(1);
-            controller.setDeadlineMs(80);
+            // Room for a lost poll after the READY on a slow machine; without one, `deadline` would
+            // be the right answer.
+            controller.setDeadlineMs(500);
 
             QSignalSpy failed(&controller, &PairingController::pairingFailed);
             QSignalSpy steps(&controller, &PairingController::stepFailed);
@@ -1622,13 +1624,11 @@ private slots:
     void theDeadlineBelongsToTheCurrentHandshake()
     {
         ProductionPairingSeam seam;
-        // 500 ms rather than the 150 ms this test once used: the machine-load assumption baked
-        // into the old numbers - that `QTRY_COMPARE` + `qWait(100)` land inside A's window -
-        // flaked on a loaded machine (A's deadline could fire before B even superseded it,
-        // consuming A itself). The property under test is unchanged: B's deadline counts from
-        // B's own `pair()` call, and without the restart B's deadline never fires at all, which
-        // the `QTRY_VERIFY` below still catches.
-        seam.setDeadlineMs(500);
+        // Give A a deadline far longer than B's wait, then set 500 ms just before B's `pair()`
+        // call. If B inherited A's timer instead of starting its own, B would not report within
+        // the 5 s wait below. There is no fixed sleep before B; A is still well inside its window
+        // whatever the machine's speed.
+        seam.setDeadlineMs(90000);
 
         QSemaphore release;
         // Unconditional, for the same reason as `aSupersededHandshakeResultIsDropped` above: two
@@ -1653,18 +1653,19 @@ private slots:
         seam.pair(targetA, recordInto(&reportA));
         QTRY_COMPARE(handshakes, 1);
 
-        // A is still deep inside its own 500 ms window when B supersedes it.
-        QTest::qWait(100);
+        // A is still inside its long window when B supersedes it. B's own deadline is a fresh
+        // 500 ms counted from B's own `pair()` call, not whatever remained of A's.
+        seam.setDeadlineMs(500);
+        QElapsedTimer bDeadline;
+        bDeadline.start();
         seam.pair(targetB, recordInto(&reportB));
         QTRY_COMPARE(handshakes, 2);
-
-        // If the deadline still belonged to A, it could not have carried B: B's own deadline is
-        // a fresh 500 ms counted from B's own `pair()` call, not from whatever remained of A's.
-        // Nothing may have fired for B yet.
-        QCOMPARE(reportB.count(), 0);
-
-        // B's own full deadline does still apply.
         QTRY_VERIFY_WITH_TIMEOUT(reportB.count() == 1, 5000);
+        // B did not fire early: it got its own full 500 ms, less QTimer's coarse tolerance of 5%.
+        // A slow machine only makes this number larger.
+        QVERIFY2(bDeadline.elapsed() >= 450,
+                 qPrintable(QStringLiteral("B reported after %1 ms; it must not fire before its 500 ms deadline")
+                                .arg(bDeadline.elapsed())));
         QCOMPARE(reportB.outcomes.first(), false);
 
         // Neither blocked handshake gets a word after this: both are stale by the time they
@@ -2091,8 +2092,8 @@ private slots:
         QSignalSpy failed(&controller, &PairingController::pairingFailed);
 
         controller.start(QString::fromLatin1(kSessionId));
-        QTest::qWait(30);
-        QCOMPARE(seam->calls, 1); // the handshake is in flight
+        QTRY_COMPARE(seam->calls, 1); // the handshake is in flight
+        QCOMPARE(completed.count(), 0);
 
         // Push frames wake the poll twice while it runs. Neither may start a second handshake
         // for the same session.
@@ -2120,8 +2121,7 @@ private slots:
                                            QStringLiteral("READY")) };
 
         controller.start(QString::fromLatin1(kSessionId));
-        QTest::qWait(30);
-        QCOMPARE(seam->calls, 1);
+        QTRY_COMPARE(seam->calls, 1);
 
         controller.cancel();
         QCOMPARE(seam->clears, 1);

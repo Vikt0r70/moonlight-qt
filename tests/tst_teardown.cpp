@@ -890,7 +890,7 @@ private slots:
         QSignalSpy completed(&controller, &TeardownController::teardownCompleted);
         controller.teardown(QString::fromLatin1(kSessionId), QString::fromLatin1(kClientUuid));
 
-        QTest::qWait(40);
+        QTRY_VERIFY_WITH_TIMEOUT(fake->calls > 2, 5000);
         QCOMPARE(failed.count(), 0);
         QCOMPARE(completed.count(), 0);
         QVERIFY2(fake->calls > 2, "the controller must keep verifying, not give up after one try");

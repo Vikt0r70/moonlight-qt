@@ -14,6 +14,7 @@
 
 #include <QtTest>
 #include <QBuffer>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -610,7 +611,8 @@ private slots:
         helloData.insert(QStringLiteral("alive_ms"), 20000);
         net.replies.first()->pushBytes(sseFrame(QStringLiteral("stream.hello"), helloData));
 
-        QTest::qWait(150);
+        QTRY_VERIFY_WITH_TIMEOUT(client.state() == QStringLiteral("paused") && pausedSpy.count() == 1,
+                                 5000);
         QCOMPARE(client.state(), QStringLiteral("paused"));
         QCOMPARE(pausedSpy.count(), 1);
         QCOMPARE(pausedSpy.at(0).at(0).toBool(), true);
@@ -787,14 +789,25 @@ private slots:
         net.replies.first()->pushBytes(sseFrame(
             QStringLiteral("stream.closing"),
             QJsonObject{ { QStringLiteral("reason"), QStringLiteral("replaced") } }));
+        QElapsedTimer capDeadline;
+        capDeadline.start();
         net.replies.first()->finishStream();
 
-        // Not at the schedule's 1 s floor - the cap, deliberately slower, so as not to fight the
-        // connection that just replaced this one.
-        QTest::qWait(40);
+        // Not at the schedule's 1 s floor and not immediate - the armed reconnect wait is the 80 ms
+        // cap, deliberately slower, so as not to fight the connection that just replaced this one.
         QCOMPARE(net.replies.count(), 1);
-        QTest::qWait(150);
-        QCOMPARE(net.replies.count(), 2);
+        QTimer* reconnectTimer = nullptr;
+        for (QTimer* timer : client.findChildren<QTimer*>()) {
+            if (timer->isActive() && timer->interval() == 80) {
+                reconnectTimer = timer;
+                break;
+            }
+        }
+        QVERIFY2(reconnectTimer != nullptr, "the replaced close must arm the 80 ms reconnect cap");
+        QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 5000);
+        QVERIFY2(capDeadline.elapsed() >= 70,
+                 qPrintable(QStringLiteral("the replaced reconnect arrived after %1 ms; it must wait the 80 ms cap")
+                                .arg(capDeadline.elapsed())));
     }
 
     // F3 repair (wave 21 cycle 2): a network-back wake resets the ordinary attempt count before it
@@ -865,7 +878,7 @@ private slots:
         // The next connection gets its hello promptly, but its first `stream.alive` is held back for
         // longer than the whole window: the indicator must never show.
         net.replies.last()->pushBytes(helloFrame(20000));
-        QTest::qWait(800);
+        QTRY_COMPARE_WITH_TIMEOUT(pausedSpy.count(), 1, 5000);
         QCOMPARE(lostSpy.count(), 0);
 
         // The L5 fallback read keeps its own trigger: the connection was not live for the delay.
@@ -920,6 +933,14 @@ private slots:
         client.setJitterProvider([]() { return 0.0; });
         QSignalSpy lostSpy(&client, &SseClient::liveUpdatesLostChanged);
         QSignalSpy pausedSpy(&client, &SseClient::pausedChanged);
+        QElapsedTimer lossWindow;
+        qint64 thirdSignalAtMs = -1;
+        int trueLossSignals = 0;
+        QObject::connect(&client, &SseClient::liveUpdatesLostChanged, [&](bool lost) {
+            if (lost && ++trueLossSignals == 2 && lossWindow.isValid()) {
+                thirdSignalAtMs = lossWindow.elapsed();
+            }
+        });
         client.start();
 
         // From start-up: no hello within the window is a loss, and a hello hides it at once.
@@ -931,13 +952,16 @@ private slots:
 
         // A connection that had its hello closes; nothing is shown inside the window ...
         net.replies.first()->pushBytes(closingFrame(QStringLiteral("replaced")));
+        lossWindow.start();
         net.replies.first()->finishStream();
-        QTest::qWait(100);
         QCOMPARE(lostSpy.count(), 2);
 
         // ... and with no hello for the whole window after that close, the indicator shows.
         QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 3, 2000);
         QCOMPARE(lostSpy.at(2).at(0).toBool(), true);
+        QVERIFY2(thirdSignalAtMs >= 190,
+                 qPrintable(QStringLiteral("the loss indicator showed %1 ms after the close; it must wait the full 200 ms window")
+                                .arg(thirdSignalAtMs)));
 
         // The reconnect that follows without a hello changes nothing, and the L5 fallback trigger still
         // fires for that connection on its own clock.
@@ -977,7 +1001,7 @@ private slots:
             AccountStateInfo::parse(result.body.value(QStringLiteral("account")).toObject(),
                                      &fallbackInfo);
         });
-        QTest::qWait(50);
+        QTRY_VERIFY_WITH_TIMEOUT(fallbackOk, 5000);
         QVERIFY(fallbackOk);
         QCOMPARE(net.lastRequest.rawHeader("X-Stream-Fallback"), QByteArray("seathub"));
         QCOMPARE(net.lastRequest.rawHeader("Authorization"), QByteArray("Bearer test-token"));
@@ -987,7 +1011,7 @@ private slots:
         controlPlane.fetchAccountState(false, [&](const ControlPlaneResult& result) {
             plainOk = result.ok;
         });
-        QTest::qWait(50);
+        QTRY_VERIFY_WITH_TIMEOUT(plainOk, 5000);
         QVERIFY(plainOk);
         QVERIFY(!net.lastRequest.hasRawHeader("X-Stream-Fallback"));
     }
@@ -1270,10 +1294,17 @@ private slots:
 
         SseClient client;
         client.setControlPlane(&controlPlane);
-        client.setPausedDelayMs(400);        // stands for L5's 10 s
-        client.setReconnectCapMs(800);
+        client.setPausedDelayMs(1500);       // stands for L5's 10 s
+        client.setReconnectCapMs(3000);
         client.setJitterProvider([]() { return 0.0; });
         QSignalSpy lostSpy(&client, &SseClient::liveUpdatesLostChanged);
+        QElapsedTimer closeClock;
+        qint64 shownAtMs = -1;
+        QObject::connect(&client, &SseClient::liveUpdatesLostChanged, [&](bool lost) {
+            if (lost && closeClock.isValid() && shownAtMs < 0) {
+                shownAtMs = closeClock.elapsed();
+            }
+        });
         client.start();
 
         // Start-up armed the clock. Hold the hello back so the close re-anchors it well after
@@ -1283,16 +1314,17 @@ private slots:
 
         net.replies.first()->pushBytes(helloFrame(0));
         net.replies.first()->pushBytes(closingFrame(QStringLiteral("replaced")));
+        closeClock.start();
         net.replies.first()->finishStream();
-
-        // Past start-up's own window (~400 ms), but not the close's: nothing is shown yet. This is
-        // what tells the two anchors apart.
-        QTest::qWait(150);
         QCOMPARE(lostSpy.count(), 0);
 
-        // The clock fires from the helloed close.
-        QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 1, 800);
+        // The clock fires from the helloed close, nearly its whole 1500 ms window later (less 5%).
+        // A start-up anchor would have fired about 300 ms earlier, after only ~1200 ms since close.
+        QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 1, 3000);
         QCOMPARE(lostSpy.at(0).at(0).toBool(), true);
+        QVERIFY2(shownAtMs >= 1425,
+                 qPrintable(QStringLiteral("the loss indicator showed %1 ms after the close; it must run from that close (~1500 ms)")
+                                .arg(shownAtMs)));
     }
 };
 
