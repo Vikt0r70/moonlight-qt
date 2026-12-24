@@ -7971,7 +7971,6 @@ private slots:
             beginStagedSession(client);
             QVERIFY(!QTest::currentTestFailed());
             client.teardown()->setVerifyIntervalMs(1);
-            m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("CANCELLED"));
 
             // The engine is running (its connect stage), and the customer presses Cancel. The one
             // question is asked (the fake answers at once), the End is saved and its first POST is
@@ -7987,6 +7986,10 @@ private slots:
                     QStringLiteral("/api/sessions/s-stages/end-before-stream")),
                 15000);
             QTRY_COMPARE_WITH_TIMEOUT(engine->interrupts.load(), 1, 15000);
+            // Only now is the session's terminal answer staged: a routine read before this point
+            // cannot stop the already-active engine a second time, so the count of 1 above proves
+            // the customer's own End stopped it. Teardown still gets its terminal answer below.
+            m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("CANCELLED"));
             emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
 
             const QJsonObject sent = QJsonDocument::fromJson(
@@ -11918,9 +11921,11 @@ private slots:
         m_fake->releaseHeldEndAt(0);
 
         QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        // teardownCompleted is counted on the network thread; handleTeardownCompleted and the
+        // session-id clear run queued on the main thread, so wait for that main-thread state first.
+        QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
         QVERIFY(client.appState() != QStringLiteral("connecting"));
         QCOMPARE(m_fake->countOfPathEndingWith(path), reads + 1);
-        QVERIFY(client.attachedSessionId().isEmpty());
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")), 2);
         QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
     }

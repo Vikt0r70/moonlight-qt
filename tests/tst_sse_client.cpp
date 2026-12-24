@@ -959,8 +959,10 @@ private slots:
         // ... and with no hello for the whole window after that close, the indicator shows.
         QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 3, 2000);
         QCOMPARE(lostSpy.at(2).at(0).toBool(), true);
-        QVERIFY2(thirdSignalAtMs >= 190,
-                 qPrintable(QStringLiteral("the loss indicator showed %1 ms after the close; it must wait the full 200 ms window")
+        // 150 ms leaves clear room below the coarse 200 ms timer's 5% early tolerance and whole-ms
+        // truncation, while still failing a wrongly short window (for example 50 ms).
+        QVERIFY2(thirdSignalAtMs >= 150,
+                 qPrintable(QStringLiteral("the loss indicator showed %1 ms after the close; it must wait almost the full 200 ms window")
                                 .arg(thirdSignalAtMs)));
 
         // The reconnect that follows without a hello changes nothing, and the L5 fallback trigger still
@@ -1318,11 +1320,12 @@ private slots:
         net.replies.first()->finishStream();
         QCOMPARE(lostSpy.count(), 0);
 
-        // The clock fires from the helloed close, nearly its whole 1500 ms window later (less 5%).
-        // A start-up anchor would have fired about 300 ms earlier, after only ~1200 ms since close.
+        // The clock fires from the helloed close, nearly its whole 1500 ms window later. The 1350 ms
+        // floor leaves room for the coarse timer's 5% early tolerance and whole-ms truncation; a
+        // start-up anchor would have fired about 300 ms earlier, after only ~1200 ms since close.
         QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 1, 3000);
         QCOMPARE(lostSpy.at(0).at(0).toBool(), true);
-        QVERIFY2(shownAtMs >= 1425,
+        QVERIFY2(shownAtMs >= 1350,
                  qPrintable(QStringLiteral("the loss indicator showed %1 ms after the close; it must run from that close (~1500 ms)")
                                 .arg(shownAtMs)));
     }
