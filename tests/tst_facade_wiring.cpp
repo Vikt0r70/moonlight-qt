@@ -420,8 +420,61 @@ class FakeControlPlane : public QNetworkAccessManager
 {
     Q_OBJECT
 
+    /// One hold a test asked for (`holdNext...`/`holdEndOccurrence`) and the reply meant for it.
+    /// A release before the reply is stored marks the slot released; the request that arrives binds
+    /// to that slot and is answered at once, so an early release is never lost.
+    struct HoldSlot
+    {
+        QString route;
+        FakeReply* reply = nullptr;
+        bool released = false;
+        bool hasStatus = false;
+        int status = 0;
+        bool occurrenceHeld = false;
+        QString boundPath;
+        int boundStatus = 0;
+        QByteArray boundBody;
+    };
+    struct ReleaseAction
+    {
+        FakeReply* reply = nullptr;
+        bool hasStatus = false;
+        int status = 0;
+    };
+
 public:
     explicit FakeControlPlane(QObject* parent) : QNetworkAccessManager(parent) {}
+    ~FakeControlPlane() override
+    {
+        QMutexLocker lock(&m_mutex);
+        QStringList unmatched;
+        const auto collect = [&unmatched](const QList<HoldSlot>& holds) {
+            for (const HoldSlot& slot : holds) {
+                if (slot.released && !slot.reply) {
+                    unmatched.append(slot.route);
+                }
+            }
+        };
+        collect(m_walletHolds);
+        collect(m_cancelHolds);
+        collect(m_resumeHolds);
+        collect(m_sessionGetHolds);
+        collect(m_endHolds);
+        if (!unmatched.isEmpty()) {
+            QMutexLocker registryLock(&unmatchedReleaseMutex());
+            unmatchedReleases().append(unmatched);
+        }
+    }
+
+    /// Early releases still waiting for their request when their fake was destroyed. The test's
+    /// cleanup() reads these on the test thread and fails the test naming the route.
+    static QStringList takeUnmatchedReleases()
+    {
+        QMutexLocker lock(&unmatchedReleaseMutex());
+        const QStringList out = unmatchedReleases();
+        unmatchedReleases().clear();
+        return out;
+    }
 
     QStringList requestPaths() const
     {
@@ -460,19 +513,14 @@ public:
     void holdNextWalletAnswer()
     {
         QMutexLocker lock(&m_mutex);
-        m_holdWallet = true;
+        HoldSlot slot;
+        slot.route = QStringLiteral("/api/wallet");
+        m_walletHolds.append(slot);
     }
     void releaseHeldWallet()
     {
-        FakeReply* reply = nullptr;
-        {
-            QMutexLocker lock(&m_mutex);
-            reply = m_lastWalletReply;
-        }
-        if (!reply) {
-            return;
-        }
-        QMetaObject::invokeMethod(reply, [reply]() { reply->complete(); }, Qt::QueuedConnection);
+        releaseOneShot(m_walletHolds, QStringLiteral("releaseHeldWallet"),
+                       QStringLiteral("/api/wallet"));
     }
     void answerLogout(int status)
     {
@@ -578,20 +626,14 @@ public:
     void holdNextCancelAnswer()
     {
         QMutexLocker lock(&m_mutex);
-        m_holdCancel = true;
+        HoldSlot slot;
+        slot.route = QStringLiteral("POST /api/sessions/{id}/cancel");
+        m_cancelHolds.append(slot);
     }
     void releaseHeldCancel(int status)
     {
-        FakeReply* reply = nullptr;
-        {
-            QMutexLocker lock(&m_mutex);
-            reply = m_lastCancelReply;
-        }
-        if (!reply) {
-            return;
-        }
-        reply->setHttpStatus(status);
-        QMetaObject::invokeMethod(reply, [reply]() { reply->complete(); }, Qt::QueuedConnection);
+        releaseOneShot(m_cancelHolds, QStringLiteral("releaseHeldCancel"),
+                       QStringLiteral("POST /api/sessions/{id}/cancel"), true, status);
     }
 
     /// ADR-0187 AD-2: the customer hold routes.
@@ -612,25 +654,24 @@ public:
     void holdNextResumeAnswer()
     {
         QMutexLocker lock(&m_mutex);
-        m_holdResume = true;
+        HoldSlot slot;
+        slot.route = QStringLiteral("POST /api/holds/{id}/resume");
+        m_resumeHolds.append(slot);
     }
     bool hasHeldResume()
     {
         QMutexLocker lock(&m_mutex);
-        return m_lastResumeReply != nullptr;
+        for (const HoldSlot& slot : m_resumeHolds) {
+            if (slot.reply && !slot.released) {
+                return true;
+            }
+        }
+        return false;
     }
     void releaseHeldResume()
     {
-        FakeReply* reply = nullptr;
-        {
-            QMutexLocker lock(&m_mutex);
-            reply = m_lastResumeReply;
-            m_lastResumeReply = nullptr;
-        }
-        if (!reply) {
-            return;
-        }
-        QMetaObject::invokeMethod(reply, [reply]() { reply->complete(); }, Qt::QueuedConnection);
+        releaseOneShot(m_resumeHolds, QStringLiteral("releaseHeldResume"),
+                       QStringLiteral("POST /api/holds/{id}/resume"));
     }
     void answerEndHold(int status, const QByteArray& body = QByteArray())
     {
@@ -653,11 +694,21 @@ public:
     {
         QMutexLocker lock(&m_mutex);
         m_holdEndOccurrences.append(occurrence);
+        HoldSlot slot;
+        slot.route = QStringLiteral("POST /api/sessions/{id}/end");
+        slot.occurrenceHeld = true;
+        m_endHolds.append(slot);
     }
     int heldEndCount()
     {
         QMutexLocker lock(&m_mutex);
-        return m_heldEndReplies.size();
+        int count = 0;
+        for (const HoldSlot& slot : m_endHolds) {
+            if (slot.occurrenceHeld && slot.reply) {
+                ++count;
+            }
+        }
+        return count;
     }
     /// Every `/end` or `/end-before-stream` request the fake has answered so far, so a test can
     /// hold the next one without hard-coding how many earlier teardown attempts sent.
@@ -669,18 +720,39 @@ public:
     /// Finish the held End reply at `index` (0 is the first one held), on its own thread.
     void releaseHeldEndAt(int index)
     {
-        FakeReply* reply = nullptr;
+        ReleaseAction action;
+        bool found = false;
+        QString failure;
         {
             QMutexLocker lock(&m_mutex);
-            if (index < 0 || index >= m_heldEndReplies.size()) {
-                return;
+            QList<HoldSlot*> held;
+            for (HoldSlot& slot : m_endHolds) {
+                if (slot.occurrenceHeld) {
+                    held.append(&slot);
+                }
             }
-            reply = m_heldEndReplies.at(index);
+            if (index < 0 || index >= held.size()) {
+                failure = QStringLiteral("releaseHeldEndAt(%1): no held %2 request at that index")
+                              .arg(index)
+                              .arg(QStringLiteral("POST /api/sessions/{id}/end"));
+            }
+            else if (held.at(index)->released) {
+                failure = QStringLiteral("releaseHeldEndAt(%1): %2 was already released")
+                              .arg(index)
+                              .arg(held.at(index)->route);
+            }
+            else {
+                HoldSlot& slot = *held.at(index);
+                slot.released = true;
+                action.reply = slot.reply;
+                found = true;
+            }
         }
-        if (!reply) {
+        if (!found) {
+            failRelease(failure);
             return;
         }
-        QMetaObject::invokeMethod(reply, [reply]() { reply->complete(); }, Qt::QueuedConnection);
+        deliverRelease(action);
     }
 
     /// Slice 3 / Task 2: hold the next `GET /api/sessions/{id}` (the owned read a POST 404 is
@@ -691,58 +763,122 @@ public:
     void holdNextSessionGet()
     {
         QMutexLocker lock(&m_mutex);
-        m_holdSessionGet = true;
+        HoldSlot slot;
+        slot.route = QStringLiteral("GET /api/sessions/{id}");
+        m_sessionGetHolds.append(slot);
     }
     int heldSessionGetCount() const
     {
         QMutexLocker lock(&m_mutex);
-        return m_heldSessionGets.size();
+        int count = 0;
+        for (const HoldSlot& slot : m_sessionGetHolds) {
+            if (slot.reply) {
+                ++count;
+            }
+        }
+        return count;
     }
     QString heldSessionGetPath(int index) const
     {
         QMutexLocker lock(&m_mutex);
-        return m_heldSessionGetPaths.value(index);
+        if (index < 0 || index >= m_sessionGetHolds.size()) {
+            return QString();
+        }
+        return m_sessionGetHolds.at(index).boundPath;
     }
     int heldSessionGetStatus(int index) const
     {
         QMutexLocker lock(&m_mutex);
-        return m_heldSessionGetStatuses.value(index);
+        if (index < 0 || index >= m_sessionGetHolds.size()) {
+            return 0;
+        }
+        return m_sessionGetHolds.at(index).boundStatus;
     }
     QByteArray heldSessionGetBody(int index) const
     {
         QMutexLocker lock(&m_mutex);
-        return m_heldSessionGetBodies.value(index);
+        if (index < 0 || index >= m_sessionGetHolds.size()) {
+            return QByteArray();
+        }
+        return m_sessionGetHolds.at(index).boundBody;
     }
     /// Finish the held owned read at `index` (0 is the first one held), on its own thread.
     void releaseHeldSessionGetAt(int index)
     {
-        FakeReply* reply = nullptr;
+        ReleaseAction action;
+        bool found = false;
+        QString failure;
         {
             QMutexLocker lock(&m_mutex);
-            if (index < 0 || index >= m_heldSessionGets.size()) {
-                return;
+            if (index < 0 || index >= m_sessionGetHolds.size()) {
+                failure = QStringLiteral("releaseHeldSessionGetAt(%1): no held %2 request at that index")
+                              .arg(index)
+                              .arg(QStringLiteral("GET /api/sessions/{id}"));
             }
-            reply = m_heldSessionGets.at(index);
+            else {
+                HoldSlot& slot = m_sessionGetHolds[index];
+                if (slot.released) {
+                    failure = QStringLiteral("releaseHeldSessionGetAt(%1): %2 was already released")
+                                  .arg(index)
+                                  .arg(slot.route);
+                }
+                else {
+                    slot.released = true;
+                    action.reply = slot.reply;
+                    found = true;
+                }
+            }
         }
-        if (!reply) {
+        if (!found) {
+            failRelease(failure);
             return;
         }
-        QMetaObject::invokeMethod(reply, [reply]() { reply->complete(); }, Qt::QueuedConnection);
+        deliverRelease(action);
     }
 
-    /// R7 F2: finish the most recent `/end` reply now, on its own thread, so a test can hold an End
-    /// open and then release it without waiting for the delay.
+    /// R7 F2: finish the most recent stored `/end` reply now, on its own thread, so a test can hold
+    /// an End open and then release it without waiting for the delay. With an older End still open,
+    /// a release goes to that one; a test with two open Ends uses `releaseHeldEndAt`. A release
+    /// that arrives before a delayed End reply is stored waits for it.
     void releaseHeldEnd()
     {
-        FakeReply* reply = nullptr;
+        ReleaseAction action;
+        QString failure;
         {
             QMutexLocker lock(&m_mutex);
-            reply = m_lastEndReply;
+            bool done = false;
+            for (int i = m_endHolds.size() - 1; i >= 0 && !done; --i) {
+                HoldSlot& slot = m_endHolds[i];
+                if (slot.reply && !slot.released) {
+                    slot.released = true;
+                    action.reply = slot.reply;
+                    done = true;
+                }
+            }
+            for (HoldSlot& slot : m_endHolds) {
+                if (!done && !slot.reply && !slot.released) {
+                    slot.released = true;
+                    done = true;
+                }
+            }
+            if (!done) {
+                if (m_endDelay > 0) {
+                    HoldSlot slot;
+                    slot.route = QStringLiteral("POST /api/sessions/{id}/end");
+                    slot.released = true;
+                    m_endHolds.append(slot);
+                }
+                else {
+                    failure = QStringLiteral("releaseHeldEnd: no held or delayed %1 request to release")
+                                  .arg(QStringLiteral("POST /api/sessions/{id}/end"));
+                }
+            }
         }
-        if (!reply) {
+        if (!failure.isEmpty()) {
+            failRelease(failure);
             return;
         }
-        QMetaObject::invokeMethod(reply, [reply]() { reply->complete(); }, Qt::QueuedConnection);
+        deliverRelease(action);
     }
 
     /// V-OUTBOX ordering probe: run as the next `/end` request arrives, before any answer, so a test
@@ -924,23 +1060,61 @@ protected:
     /// The reply an End request gets: its queued answer for this occurrence when one was queued,
     /// held open when this occurrence is in `m_holdEndOccurrences`, so a test can answer two
     /// identical End sends one at a time.
-    FakeReply* makeEndReply(int status, const QByteArray& body)
+    FakeReply* makeEndReply(int status, const QByteArray& body, const QString& route)
     {
-        QMutexLocker lock(&m_mutex);
-        const int occurrence = m_endRequests;
-        int replyStatus = status;
-        QByteArray replyBody = body;
-        if (!m_endQueue.isEmpty()) {
-            const QPair<int, QByteArray> queued = m_endQueue.takeFirst();
-            replyStatus = queued.first;
-            replyBody = queued.second;
+        ReleaseAction action;
+        FakeReply* reply = nullptr;
+        {
+            QMutexLocker lock(&m_mutex);
+            const int occurrence = m_endRequests;
+            int replyStatus = status;
+            QByteArray replyBody = body;
+            if (!m_endQueue.isEmpty()) {
+                const QPair<int, QByteArray> queued = m_endQueue.takeFirst();
+                replyStatus = queued.first;
+                replyBody = queued.second;
+            }
+            const bool hold = m_holdEndOccurrences.removeOne(occurrence);
+            reply = new FakeReply(replyStatus, replyBody, this, hold ? 600000 : m_endDelay);
+            HoldSlot* slot = nullptr;
+            if (hold) {
+                for (HoldSlot& candidate : m_endHolds) {
+                    if (candidate.occurrenceHeld && !candidate.reply) {
+                        slot = &candidate;
+                        break;
+                    }
+                }
+                if (!slot) {
+                    HoldSlot fresh;
+                    fresh.occurrenceHeld = true;
+                    m_endHolds.append(fresh);
+                    slot = &m_endHolds.last();
+                }
+            }
+            else {
+                for (HoldSlot& candidate : m_endHolds) {
+                    if (!candidate.occurrenceHeld && !candidate.reply) {
+                        slot = &candidate;
+                        break;
+                    }
+                }
+                if (!slot && m_endDelay > 0) {
+                    HoldSlot fresh;
+                    fresh.route = route;
+                    fresh.reply = reply;
+                    m_endHolds.append(fresh);
+                    return reply;
+                }
+            }
+            if (slot) {
+                slot->reply = reply;
+                slot->route = route;
+                if (slot->released) {
+                    action.reply = reply;
+                }
+            }
         }
-        const bool hold = m_holdEndOccurrences.removeOne(occurrence);
-        auto* reply = new FakeReply(replyStatus, replyBody, this, hold ? 600000 : m_endDelay);
-        m_lastEndReply = reply;
-        if (hold) {
-            m_heldEndReplies.append(reply);
-        }
+        deliverRelease(action);
         return reply;
     }
 
@@ -1070,14 +1244,15 @@ protected:
             bool hold = false;
             {
                 QMutexLocker lock(&m_mutex);
-                hold = m_holdWallet;
-                m_holdWallet = false;
+                hold = hasPendingHoldLocked(m_walletHolds);
             }
             auto* reply = new FakeReply(walletStatus, walletBody, this, hold ? 600000 : 0);
+            ReleaseAction deliver;
             if (hold) {
                 QMutexLocker lock(&m_mutex);
-                m_lastWalletReply = reply;
+                bindHoldLocked(m_walletHolds, reply, path, &deliver);
             }
+            deliverRelease(deliver);
             return reply;
         }
         if (path == QLatin1String("/api/sessions")) {
@@ -1109,14 +1284,15 @@ protected:
                 QMutexLocker lock(&m_mutex);
                 cancelStatus = m_cancelStatus;
                 cancelBody = m_cancelBody;
-                hold = m_holdCancel;
-                m_holdCancel = false;
+                hold = hasPendingHoldLocked(m_cancelHolds);
             }
             auto* reply = new FakeReply(cancelStatus, cancelBody, this, hold ? 600000 : 0);
+            ReleaseAction deliver;
             if (hold) {
                 QMutexLocker lock(&m_mutex);
-                m_lastCancelReply = reply;
+                bindHoldLocked(m_cancelHolds, reply, path, &deliver);
             }
+            deliverRelease(deliver);
             return reply;
         }
 
@@ -1138,8 +1314,7 @@ protected:
                         status = m_resumeStatus;
                         body = m_resumeBody;
                     }
-                    hold = m_holdResume;
-                    m_holdResume = false;
+                    hold = hasPendingHoldLocked(m_resumeHolds);
                 }
                 else {
                     status = m_endHoldStatus;
@@ -1147,10 +1322,12 @@ protected:
                 }
             }
             auto* reply = new FakeReply(status, body, this, hold ? 600000 : 0);
+            ReleaseAction deliver;
             if (hold) {
                 QMutexLocker lock(&m_mutex);
-                m_lastResumeReply = reply;
+                bindHoldLocked(m_resumeHolds, reply, path, &deliver);
             }
+            deliverRelease(deliver);
             return reply;
         }
 
@@ -1162,7 +1339,7 @@ protected:
                 }
                 m_endRequestsBySession[path.section(QLatin1Char('/'), 3, 3)] += 1;
             }
-            return makeEndReply(endStatus, endBody);
+            return makeEndReply(endStatus, endBody, path);
         }
 
         if (path.endsWith(QLatin1String("/end"))) {
@@ -1173,7 +1350,7 @@ protected:
                 }
                 m_endRequestsBySession[path.section(QLatin1Char('/'), 3, 3)] += 1;
             }
-            return makeEndReply(endStatus, endBody);
+            return makeEndReply(endStatus, endBody, path);
         }
         if (path.endsWith(QLatin1String("/evidence"))) {
             return new FakeReply(evidenceStatus, evidenceBody, this);
@@ -1213,18 +1390,21 @@ protected:
             int readStatus = 200;
             {
                 QMutexLocker lock(&m_mutex);
-                hold = m_holdSessionGet;
-                m_holdSessionGet = false;
+                hold = hasPendingHoldLocked(m_sessionGetHolds);
                 readStatus = m_sessionReadStatus;
             }
             auto* reply = new FakeReply(readStatus, readBody, this, hold ? 600000 : 0);
+            ReleaseAction deliver;
             if (hold) {
                 QMutexLocker lock(&m_mutex);
-                m_heldSessionGets.append(reply);
-                m_heldSessionGetPaths.append(path);
-                m_heldSessionGetStatuses.append(readStatus);
-                m_heldSessionGetBodies.append(readBody);
+                HoldSlot* slot = bindHoldLocked(m_sessionGetHolds, reply, path, &deliver);
+                if (slot) {
+                    slot->boundPath = path;
+                    slot->boundStatus = readStatus;
+                    slot->boundBody = readBody;
+                }
             }
+            deliverRelease(deliver);
             return reply;
         }
         if (path.endsWith(QLatin1String("/pairing"))) {
@@ -1239,6 +1419,122 @@ protected:
     }
 
 private:
+    /// Hand a release to the reply on the thread that owns it, so a status override and complete()
+    /// both run there in the same queued call.
+    static void deliverRelease(const ReleaseAction& action)
+    {
+        FakeReply* reply = action.reply;
+        if (!reply) {
+            return;
+        }
+        const bool hasStatus = action.hasStatus;
+        const int status = action.status;
+        QMetaObject::invokeMethod(
+            reply,
+            [reply, hasStatus, status]() {
+                if (hasStatus) {
+                    reply->setHttpStatus(status);
+                }
+                reply->complete();
+            },
+            Qt::QueuedConnection);
+    }
+
+    static bool hasPendingHoldLocked(const QList<HoldSlot>& holds)
+    {
+        for (const HoldSlot& slot : holds) {
+            if (!slot.reply) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Bind `reply` to the first hold slot still waiting for its request. Returns that slot and
+    /// fills `deliver` when the test released the slot before the request arrived.
+    static HoldSlot* bindHoldLocked(QList<HoldSlot>& holds, FakeReply* reply, const QString& route,
+                                    ReleaseAction* deliver)
+    {
+        for (HoldSlot& slot : holds) {
+            if (!slot.reply) {
+                slot.reply = reply;
+                slot.route = route;
+                if (slot.released) {
+                    deliver->reply = reply;
+                    deliver->hasStatus = slot.hasStatus;
+                    deliver->status = slot.status;
+                }
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    /// Release the newest stored, unreleased hold of one one-shot kind, or else the oldest hold
+    /// still waiting for its request. Fails the test when there is neither.
+    void releaseOneShot(QList<HoldSlot>& holds, const QString& who, const QString& route,
+                        bool hasStatus = false, int status = 0)
+    {
+        ReleaseAction action;
+        bool found = false;
+        QString shownRoute = route;
+        {
+            QMutexLocker lock(&m_mutex);
+            for (int i = holds.size() - 1; i >= 0; --i) {
+                HoldSlot& slot = holds[i];
+                if (slot.reply && !slot.released) {
+                    slot.released = true;
+                    slot.hasStatus = hasStatus;
+                    slot.status = status;
+                    action.reply = slot.reply;
+                    action.hasStatus = hasStatus;
+                    action.status = status;
+                    shownRoute = slot.route;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                for (HoldSlot& slot : holds) {
+                    if (!slot.reply && !slot.released) {
+                        slot.released = true;
+                        slot.hasStatus = hasStatus;
+                        slot.status = status;
+                        shownRoute = slot.route;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found && !holds.isEmpty()) {
+                shownRoute = holds.last().route;
+            }
+        }
+        if (!found) {
+            failRelease(QStringLiteral("%1: no unreleased held %2 request to release")
+                            .arg(who, shownRoute));
+            return;
+        }
+        deliverRelease(action);
+    }
+
+    static void failRelease(const QString& message)
+    {
+        QTest::qFail(qPrintable(message), __FILE__, __LINE__);
+    }
+
+    static QMutex& unmatchedReleaseMutex()
+    {
+        static QMutex mutex;
+        return mutex;
+    }
+
+    static QStringList& unmatchedReleases()
+    {
+        static QStringList list;
+        return list;
+    }
+
     /// The default read before this session's End: a body for no session this facade owns, so an
     /// ordinary poll neither resolves nor advances the attached session (the historical default).
     static QByteArray liveSessionBody(const QString&)
@@ -1293,15 +1589,13 @@ private:
     // is the refusal envelope.
     int m_seatHoldStatus = 200;
     QByteArray m_seatHoldBody;
-    bool m_holdCancel = false;
-    FakeReply* m_lastCancelReply = nullptr;
+    QList<HoldSlot> m_cancelHolds;
     int m_resumeStatus = 201;
     QByteArray m_resumeBody;
     QList<QPair<int, QByteArray>> m_resumeQueue;
     QList<QByteArray> m_resumeKeys;
     QList<QByteArray> m_resumeBodies;
-    bool m_holdResume = false;
-    FakeReply* m_lastResumeReply = nullptr;
+    QList<HoldSlot> m_resumeHolds;
     int m_endHoldStatus = 204;
     QByteArray m_endHoldBody;
     int m_loginStatus = 200;
@@ -1315,8 +1609,7 @@ private:
     QByteArray m_meBody;
     int m_walletStatus = 200;
     QByteArray m_walletBody;
-    bool m_holdWallet = false;
-    FakeReply* m_lastWalletReply = nullptr;
+    QList<HoldSlot> m_walletHolds;
     int m_logoutStatus = 204;
     int m_pairingStatus = 404;
     QByteArray m_pairingBody;
@@ -1325,7 +1618,6 @@ private:
     int m_sessionReadStatus = 200;
     int m_endStatus = 200;
     int m_endDelay = 0;
-    FakeReply* m_lastEndReply = nullptr;
     QByteArray m_endBody = QByteArrayLiteral("{\"status\":true}");
     bool m_endDefaultBody = true;
     std::function<bool()> m_endProbe;
@@ -1336,14 +1628,12 @@ private:
     QList<QPair<int, QByteArray>> m_endQueue;
     /// 1-based End request occurrences whose reply stays pending until released by the test.
     QList<int> m_holdEndOccurrences;
-    QList<FakeReply*> m_heldEndReplies;
-    /// Slice 3: one-shot hold for the next owned `GET /api/sessions/{id}`, and the answers it was
-    /// created with, so the test can tell what it released.
-    bool m_holdSessionGet = false;
-    QList<FakeReply*> m_heldSessionGets;
-    QStringList m_heldSessionGetPaths;
-    QList<int> m_heldSessionGetStatuses;
-    QList<QByteArray> m_heldSessionGetBodies;
+    /// End holds and delayed replies, in request/hold order. `occurrenceHeld` marks the slots
+    /// created by `holdEndOccurrence()`; the others belong to `releaseHeldEnd()`.
+    QList<HoldSlot> m_endHolds;
+    /// Slice 3: one-shot holds for the next owned `GET /api/sessions/{id}`, with the answers each
+    /// was created with so the test can tell what it released.
+    QList<HoldSlot> m_sessionGetHolds;
     int m_evidenceStatus = 200;
     QByteArray m_evidenceBody = QByteArrayLiteral("{\"stored\":1,\"duplicates\":0,\"rejected\":0}");
     int m_qualityStatus = 200;
@@ -2392,6 +2682,11 @@ private slots:
         m_fake = nullptr;
         m_dir.reset();
         m_backupRoot.reset();
+        const QStringList unmatched = FakeControlPlane::takeUnmatchedReleases();
+        if (!unmatched.isEmpty()) {
+            QFAIL(qPrintable(QStringLiteral("released a held request that was never sent: %1")
+                                 .arg(unmatched.join(QStringLiteral(", ")))));
+        }
     }
 
     // --- the facade compiles, links and starts in the right state ------------------------------
