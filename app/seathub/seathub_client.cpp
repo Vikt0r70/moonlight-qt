@@ -6031,43 +6031,55 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
     // `teardownCompleted()`. The flag is also atomic, which removes the unsynchronised
     // cross-thread read the security re-audit flagged on the same line (defect F-9).
     if (inControlPlaneSession() && claimEnd()) {
-        // O01: the customer's own quit (Cancel, End session, or the in-stream shortcut) is never a
-        // reported failure, whatever step the attempt last recorded - `m_lastFailedStep` also holds
-        // progress markers such as `rig_wait`, which say where a session was, not that it failed.
-        // A lost stream that was not recovered sends the End saved at the drop, as it was saved.
-        EndReport report = lost ? m_lostEnd.report : newEndReport();
-        if (!lost) {
-            report.attemptStep = m_lastFailedStep;
-            // ADR-0104: a termination's port test (a stage failure's was taken in
-            // `handleStageFailed`).
-            report.portTest = portTestJson(seathub::PortTestRelay::take());
-        }
-        const bool failed = lost ? m_lostEnd.failed
-                                 : !report.customerQuit && !report.attemptStep.isEmpty();
-        // V-OUTBOX (L06): every End caller saves the End to disk before the first POST, tagged to
-        // the account that pressed it. This is the ordinary in-stream quit path; the pre-engine
-        // path (`endAttachedSessionBeforeStream()`) saves the same record.
-        EndOutbox::Entry written = m_lostEnd.entry;
-        const bool durable = lost ? m_lostEnd.durable
-                                  : m_endOutbox.put(m_sessionId, m_accountId, failed, report,
-                                                    EndDelivery::Legacy, &written);
-        captureSentEndIntent(m_sessionId, EndDelivery::Legacy, durable ? &written : nullptr);
-        if (lost && m_sessionEnded && durable) {
-            // The server has already ended it: send the End once, keep nothing to resend.
-            m_endOutbox.removeIfMatches(written);
+        if (lost && m_sessionEnded) {
+            // The server has already ended this rental: delete the record saved at the drop
+            // instead of sending an End for a session that is over.
+            if (m_lostEnd.durable) {
+                m_endOutbox.removeIfMatches(m_lostEnd.entry);
+            }
             m_hasSentEndEntry = false;
+            setHomeStatus(QString::fromLatin1(kHomeReady));
         }
-        if (!durable) {
-            // V-OUTBOX: the disk record failed, so this End is remembered for this run instead.
-            // Play stays blocked and Home keeps the ending state until an answer confirms it; it is
-            // never presented as crash-durable.
-            rememberUnconfirmedEnd(m_sessionId, failed, report);
-            qCWarning(seathubClient)
-                << "end outbox write failed - this End has no durable record:" << m_sessionId;
+        else {
+            // O01: the customer's own quit (Cancel, End session, or the in-stream shortcut) is never
+            // a reported failure, whatever step the attempt last recorded - `m_lastFailedStep` also
+            // holds progress markers such as `rig_wait`, which say where a session was, not that it
+            // failed. A lost stream that was not recovered sends the End saved at the drop, as it
+            // was saved.
+            EndReport report = lost ? m_lostEnd.report : newEndReport();
+            if (!lost) {
+                report.attemptStep = m_lastFailedStep;
+                // ADR-0104: a termination's port test (a stage failure's was taken in
+                // `handleStageFailed`).
+                report.portTest = portTestJson(seathub::PortTestRelay::take());
+            }
+            const bool failed = lost ? m_lostEnd.failed
+                                     : !report.customerQuit && !report.attemptStep.isEmpty();
+            // V-OUTBOX (L06): every End caller saves the End to disk before the first POST, tagged
+            // to the account that pressed it. This is the ordinary in-stream quit path; the
+            // pre-engine path (`endAttachedSessionBeforeStream()`) saves the same record.
+            EndOutbox::Entry written = m_lostEnd.entry;
+            const bool durable = lost ? m_lostEnd.durable
+                                      : m_endOutbox.put(m_sessionId, m_accountId, failed, report,
+                                                        EndDelivery::Legacy, &written);
+            captureSentEndIntent(m_sessionId, EndDelivery::Legacy, durable ? &written : nullptr);
+            if (lost && m_sessionEnded && durable) {
+                // The server has already ended it: keep nothing to resend.
+                m_endOutbox.removeIfMatches(written);
+                m_hasSentEndEntry = false;
+            }
+            if (!durable) {
+                // V-OUTBOX: the disk record failed, so this End is remembered for this run instead.
+                // Play stays blocked and Home keeps the ending state until an answer confirms it;
+                // it is never presented as crash-durable.
+                rememberUnconfirmedEnd(m_sessionId, failed, report);
+                qCWarning(seathubClient)
+                    << "end outbox write failed - this End has no durable record:" << m_sessionId;
+            }
+            setHomeStatus(QString::fromLatin1(kHomeEnding));
+            m_teardown->teardown(m_sessionId, m_clientUuid, failed, report, EndDelivery::Legacy,
+                                 m_sentEndToken);
         }
-        setHomeStatus(QString::fromLatin1(kHomeEnding));
-        m_teardown->teardown(m_sessionId, m_clientUuid, failed, report, EndDelivery::Legacy,
-                             m_sentEndToken);
     }
 
     // The engine session is finished with - the signal that arrived here was its own. Released
