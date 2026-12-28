@@ -1119,6 +1119,76 @@ private slots:
         QCOMPARE(completed.count(), 1);
         QCOMPARE(failed.count(), 0);
     }
+
+    // --- 261228-gny: the reconnect wait's held-back mark on the End outbox ---------------------
+
+    void holdBack_hidesTheRentalsRecordFromEveryRead()
+    {
+        EndOutbox outbox(m_dir->path());
+        const QString account = QStringLiteral("acct-held-back");
+        const QString rental = QStringLiteral("s-held");
+        const QString other = QStringLiteral("s-other");
+        QVERIFY(outbox.put(rental, account, false, EndReport(), EndDelivery::Legacy));
+        QVERIFY(outbox.put(other, account, false, EndReport(), EndDelivery::Legacy));
+        QVERIFY(outbox.hasQueued(rental));
+
+        outbox.holdBack(rental);
+
+        QVERIFY2(!outbox.hasQueued(rental), "a held-back record is hidden from hasQueued");
+        const QList<EndOutbox::Entry> visible = outbox.entriesForAccount(account);
+        QCOMPARE(visible.size(), 1);
+        QCOMPARE(visible.first().sessionId, other);
+        QVERIFY2(outbox.hasQueuedForAccount(account),
+                 "another rental's record keeps the account's queue visible");
+        QVERIFY2(QFile::exists(m_dir->filePath(QStringLiteral("s-held.json"))),
+                 "the held-back record stays on disk for the next process");
+
+        outbox.holdBack(QString());
+        QVERIFY(outbox.hasQueued(rental));
+        QCOMPARE(outbox.entriesForAccount(account).size(), 2);
+    }
+
+    void holdBack_hidesTheChosenProtectedRecordToo_andRemoveIfMatchesStillRetiresIt()
+    {
+        EndOutbox outbox(m_dir->path());
+        const QString account = QStringLiteral("acct-held-protected");
+        const QString rental = QStringLiteral("s-held-protected");
+        QVERIFY(outbox.put(rental, account, false, EndReport(), EndDelivery::Protected));
+        outbox.holdBack(rental);
+
+        QVERIFY(!outbox.hasQueued(rental));
+        QVERIFY(!outbox.hasQueuedForAccount(account));
+        QVERIFY(outbox.entriesForAccount(account).isEmpty());
+
+        // A fresh reader (the next process, with no mark) sees it and sends it once.
+        EndOutbox reader(m_dir->path());
+        const QList<EndOutbox::Entry> entries = reader.entriesForAccount(account);
+        QCOMPARE(entries.size(), 1);
+
+        // The mark must not block the return path's cleanup of the held-back record.
+        QVERIFY(outbox.removeIfMatches(entries.first()));
+        QVERIFY(!reader.hasQueued(rental));
+    }
+
+    void holdBack_movesWithTheNewestRental()
+    {
+        EndOutbox outbox(m_dir->path());
+        const QString account = QStringLiteral("acct-held-two");
+        const QString first = QStringLiteral("s-held-first");
+        const QString second = QStringLiteral("s-held-second");
+        QVERIFY(outbox.put(first, account, false, EndReport(), EndDelivery::Legacy));
+        QVERIFY(outbox.put(second, account, false, EndReport(), EndDelivery::Legacy));
+
+        outbox.holdBack(first);
+        QCOMPARE(outbox.entriesForAccount(account).size(), 1);
+        QCOMPARE(outbox.entriesForAccount(account).first().sessionId, second);
+
+        // Only one rental can be waiting at a time; neighbour sessions stay hidden as expected
+        // while the newer one is held back.
+        outbox.holdBack(second);
+        QVERIFY(outbox.entriesForAccount(account).isEmpty());
+        QVERIFY(!outbox.hasQueuedForAccount(account));
+    }
 };
 
 QTEST_MAIN(TstTeardown)

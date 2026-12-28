@@ -7173,10 +7173,17 @@ void SeatHubClient::startFoundStream()
     if (m_reconnect.state() != seathub::StreamReconnect::State::Waiting) {
         return;
     }
-    // No engine starts under an open End question. The PC is asked again, inside the same window.
+    // No engine starts under an open End question. The host and its engine are already attached
+    // for this try; look again shortly, inside the same window, so closing the question without
+    // an answer starts the stream without asking the server or building another engine.
     if (seathub::endChoiceOpen()) {
         const quint64 id = m_reconnect.id();
-        QTimer::singleShot(kReconnectQuestionRecheckMs, this, [this, id]() { askForLostPc(id); });
+        QTimer::singleShot(kReconnectQuestionRecheckMs, this, [this, id]() {
+            if (m_reconnect.current(id)
+                && m_reconnect.state() == seathub::StreamReconnect::State::Waiting) {
+                startFoundStream();
+            }
+        });
         return;
     }
     if (!m_reconnect.claimStart(m_reconnect.id())) {

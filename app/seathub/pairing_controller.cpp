@@ -325,6 +325,12 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
 
     if (!result.ok) {
         if (result.statusCode == kHttpConflict) {
+            if (m_reconnect) {
+                // Reconnecting: a 409 means the rental ended or the server no longer knows this
+                // client's address. That ends the try, never a retry.
+                fail(result.toFailure(), QStringLiteral("refused"));
+                return;
+            }
             // No pairing target yet. This is the expected state for the first polls while the
             // host is still being prepared, so it is not logged as a problem.
             //
