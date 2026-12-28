@@ -1824,6 +1824,7 @@ private:
     seathub::StreamReconnect m_reconnect;
     QTimer* m_reconnectWindow = nullptr;
     int m_reconnectWindowMs = seathub::STREAM_RECONNECT_WINDOW_SECONDS * 1000;
+    bool m_hostDeferredForQuestion = false;
     std::atomic<bool> m_runPictureShown{false};
     std::atomic<bool> m_quitBeforeCode{false};
     bool m_endQuestionOpenAtRunEnd = false;

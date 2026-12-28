@@ -1216,6 +1216,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // Nor does a reconnect of the previous one, or the facts of its last engine run.
     cancelReconnect();
     m_lostEnd = LostStreamEnd();
+    m_hostDeferredForQuestion = false;
     m_endOutbox.holdBack(QString());
     m_runPictureShown.store(false, std::memory_order_relaxed);
     m_quitBeforeCode.store(false, std::memory_order_relaxed);
@@ -5907,6 +5908,7 @@ bool SeatHubClient::startReconnectIfLost()
     m_endOutbox.holdBack(m_sessionId);
 
     qCInfo(seathubClient) << "connection lost with code" << code << "- looking for the PC again";
+    m_hostDeferredForQuestion = false;
     const quint64 id = m_reconnect.begin();
     m_reconnectWindow->start(m_reconnectWindowMs);
     setAppState(QString::fromLatin1(kStateReconnecting));
@@ -7199,8 +7201,9 @@ void SeatHubClient::startFoundStream()
         });
         return;
     }
-    if (m_session->upstreamSession() == nullptr) {
+    if (m_hostDeferredForQuestion) {
         // No engine was built while the question was open; ask the PC once more inside this window.
+        m_hostDeferredForQuestion = false;
         askForLostPc(m_reconnect.id());
         return;
     }
@@ -7245,6 +7248,7 @@ void SeatHubClient::handleHostResolved(const QString& sessionId, const PairedHos
     if (m_reconnect.state() == seathub::StreamReconnect::State::Waiting && seathub::endChoiceOpen()) {
         // While the End question is open no engine is built for the try (plan 261228-gny). The host
         // is asked again when the question closes, inside the same window.
+        m_hostDeferredForQuestion = true;
         return;
     }
     // 08-62 (W-3): while the strict Cancel is unanswered the paired host is kept for this
