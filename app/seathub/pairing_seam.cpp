@@ -197,7 +197,9 @@ public:
             }
             result.ok = result.ok && !result.clientIdentity.isEmpty() && result.host;
             if (!result.ok) {
-                // No text means nothing answered (ask again); text means not the same PC.
+                // A failed check carries no identity. No text means nothing answered (ask again);
+                // text means not the same PC.
+                result.clientIdentity.clear();
                 result.engineError = result.unreachable ? QString()
                                                         : QStringLiteral("not the same PC");
             }

@@ -4268,9 +4268,6 @@ private slots:
         PairingController controller;
         auto* fake = new FakeNetworkAccessManager;
         auto* seam = new RecordingSeam;
-        seam->ok = false;
-        seam->uuid.clear();
-        seam->engineError.clear();
         seam->notAnswered = 2;
         wire(controller, fake);
         controller.setSeam(seam);
@@ -4316,9 +4313,6 @@ private slots:
         PairingController controller;
         auto* fake = new FakeNetworkAccessManager;
         auto* seam = new RecordingSeam;
-        seam->ok = false;
-        seam->uuid.clear();
-        seam->engineError.clear();
         seam->notAnswered = 6;
         wire(controller, fake);
         controller.setSeam(seam);

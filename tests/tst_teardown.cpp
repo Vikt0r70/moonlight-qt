@@ -1183,11 +1183,15 @@ private slots:
         QCOMPARE(outbox.entriesForAccount(account).size(), 1);
         QCOMPARE(outbox.entriesForAccount(account).first().sessionId, second);
 
-        // Only one rental can be waiting at a time; neighbour sessions stay hidden as expected
-        // while the newer one is held back.
+        // Only one rental can be waiting at a time: the mark moves to the newer rental, so the
+        // older one is visible again and the newer one is hidden.
         outbox.holdBack(second);
-        QVERIFY(outbox.entriesForAccount(account).isEmpty());
-        QVERIFY(!outbox.hasQueuedForAccount(account));
+        const QList<EndOutbox::Entry> remaining = outbox.entriesForAccount(account);
+        QCOMPARE(remaining.size(), 1);
+        QCOMPARE(remaining.first().sessionId, first);
+        QVERIFY(outbox.hasQueuedForAccount(account));
+        QVERIFY(outbox.hasQueued(first));
+        QVERIFY(!outbox.hasQueued(second));
     }
 };
 
