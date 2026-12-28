@@ -191,6 +191,7 @@ QObject* findTextItem(QObject* root, const QString& text)
 
 QObject* buttonNamed(QObject* screen, const QString& name);
 QObject* itemNamed(QObject* root, const QString& name);
+QList<QObject*> visibleButtons(QObject* root);
 // A Popup's own lines live in the window overlay, not under the screen item, so they are read from
 // the popup's contentItem instead (3.59.0/ADR-0203 AD-8).
 QQuickItem* popupContent(QObject* root, const QString& popupName);
@@ -726,6 +727,9 @@ public:
     }
     Q_INVOKABLE void interrupt() { ++m_interrupts; }
     int interrupts() const { return m_interrupts; }
+    // Plan 261228-gny task 10: the reconnecting screen's one action.
+    Q_INVOKABLE void stopReconnect() { ++m_reconnectStops; }
+    int reconnectStops() const { return m_reconnectStops; }
 
     // v2.0 03-06: the Arabic line and the support control, set the way the facade sets them.
     QString endReasonTextArabic() const { return m_endReasonTextArabic; }
@@ -1063,6 +1067,7 @@ private:
     FakeList m_topups;
     QStringList m_calls;
     int m_interrupts = 0;    int m_topUps = 0;
+    int m_reconnectStops = 0;
     int m_settingsOpens = 0;
     int m_starts = 0;
     int m_resumeHolds = 0;
@@ -1206,6 +1211,7 @@ private slots:
 
     void metricsAreParsedFromTheGeneratedTokens();
     void everyShellScreenLoads();
+    void reconnectingScreenShowsTheCopyAndStopTryingWorks();
     void homeScreenRendersEachHomeState();
     void homePlayNeverReadsResumeSessionWhateverTheFacadeClaims();
     void noCustomerResumeAfterRestart();
@@ -1433,6 +1439,7 @@ void TstUiScreens::everyShellScreenLoads()
                               QStringLiteral("SeatHubMenu.qml"),
                               QStringLiteral("RestoreSplash.qml"),
                               QStringLiteral("ConnectingScreen.qml"),
+                              QStringLiteral("ReconnectingScreen.qml"),
                               QStringLiteral("SeatHubIdentifierField.qml"),
                               QStringLiteral("SeatHubCountryPicker.qml"),
     };
@@ -1479,6 +1486,104 @@ void TstUiScreens::everyShellScreenLoads()
     // The retired language switcher must not be compiled in (ADR-0043, audit F18).
     QVERIFY2(!qrcText.contains(QStringLiteral("gui/SettingsView.qml")),
              "the retired 27-locale language switcher must not be in the resource");
+}
+
+void TstUiScreens::reconnectingScreenShowsTheCopyAndStopTryingWorks()
+{
+    // Plan 261228-gny task 10: the reconnecting screen shows the exact English and Arabic lines
+    // from copy.md (Reconnect), has one action, `Stop trying`, and no Cancel, Hold my seat or End
+    // hold. It is the `reconnecting` state's own screen in main.qml: the stream window has gone,
+    // and it disappears when the picture is back (the state returns to `streaming`).
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(
+        instantiate(&engine, QStringLiteral("ReconnectingScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    auto textOf = [&](const QString& name) {
+        QObject* item = screen->findChild<QObject*>(name);
+        return item ? item->property("text").toString() : QString();
+    };
+    QCOMPARE(textOf(QStringLiteral("reconnectingTitle")),
+             QStringLiteral("Connection lost"));
+    QCOMPARE(textOf(QStringLiteral("reconnectingTitleArabic")),
+             QStringLiteral("انقطع الاتصال"));
+    QCOMPARE(textOf(QStringLiteral("reconnectingBody")),
+             QStringLiteral("Getting you back to your PC. This can take up to 2 minutes."));
+    QCOMPARE(textOf(QStringLiteral("reconnectingBodyArabic")),
+             QStringLiteral("نحاول إعادتك إلى جهازك. قد يستغرق ذلك حتى دقيقتين."));
+    QCOMPARE(textOf(QStringLiteral("reconnectingNote")),
+             QStringLiteral("If we get you back, this time counts as play."));
+    QCOMPARE(textOf(QStringLiteral("reconnectingNoteArabic")),
+             QStringLiteral("إذا عدت إلى اللعب، يُحتسب هذا الوقت ضمن وقت اللعب."));
+    QCOMPARE(textOf(QStringLiteral("stopTryingButtonEnglish")),
+             QStringLiteral("Stop trying"));
+    QCOMPARE(textOf(QStringLiteral("stopTryingButtonArabic")),
+             QStringLiteral("إيقاف المحاولة"));
+
+    // One action only. No Cancel, Hold my seat or End hold, and no such wording anywhere.
+    QObject* stopButton = buttonNamed(screen.data(), QStringLiteral("stopTryingButton"));
+    QVERIFY2(stopButton, "Reconnecting must carry Stop trying");
+    QCOMPARE(visibleButtons(screen.data()), QList<QObject*>({ stopButton }));
+    QVERIFY2(!screen->findChild<QObject*>(QStringLiteral("cancelButton")),
+             "Reconnecting must not carry a Cancel control");
+    QVERIFY2(!screen->findChild<QObject*>(QStringLiteral("keepHoldButton")),
+             "Reconnecting must not carry Hold my seat");
+    QVERIFY2(!screen->findChild<QObject*>(QStringLiteral("endHoldButton")),
+             "Reconnecting must not carry End hold");
+    const QStringList forbidden = { QStringLiteral("Cancel"), QStringLiteral("Hold my seat"),
+                                    QStringLiteral("End hold") };
+    for (QObject* child : screen->findChildren<QObject*>()) {
+        const QString text = child->property("text").toString();
+        for (const QString& word : forbidden) {
+            QVERIFY2(!text.contains(word, Qt::CaseInsensitive),
+                     qPrintable(word + QStringLiteral(" must not appear on Reconnecting")));
+        }
+    }
+
+    // main.qml gives `reconnecting` this screen under the signed-in header, and `streaming` its own
+    // screen, so the view shows only while the state is reconnecting (not after the picture returns).
+    QFile mainFile(guiDir() + QStringLiteral("/main.qml"));
+    QVERIFY(mainFile.open(QIODevice::ReadOnly));
+    const QString main = QString::fromUtf8(mainFile.readAll());
+    QVERIFY2(main.contains(
+                 QStringLiteral("case \"reconnecting\": return window.withMenuView(reconnectingComponent)")),
+             "componentForState must route reconnecting to ReconnectingScreen");
+    QVERIFY(main.contains(QStringLiteral("id: reconnectingComponent")));
+    QVERIFY(main.contains(QStringLiteral("ReconnectingScreen {")));
+    QVERIFY(main.contains(QStringLiteral("case \"streaming\":  return streamingComponent")));
+
+    // Stop trying works by keyboard and by mouse.
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setSize(QSizeF(960, 640));
+    window.show();
+    window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QTest::qWait(50);
+
+    auto* buttonItem = qobject_cast<QQuickItem*>(stopButton);
+    QVERIFY(buttonItem);
+    QTRY_COMPARE(stopButton->property("visible").toBool(), true);
+    QTRY_COMPARE(stopButton->property("enabled").toBool(), true);
+    QVERIFY2(stopButton->property("activeFocusOnTab").toBool(),
+             "Stop trying must be reachable by Tab");
+    buttonItem->forceActiveFocus();
+    QTRY_VERIFY(buttonItem->hasActiveFocus());
+    QTest::keyClick(&window, Qt::Key_Space);
+    QTRY_COMPARE(client.reconnectStops(), 1);
+    QTest::keyClick(&window, Qt::Key_Return);
+    QTRY_COMPARE(client.reconnectStops(), 2);
+    QMetaObject::invokeMethod(stopButton, "clicked");
+    QTRY_COMPARE(client.reconnectStops(), 3);
 }
 
 namespace {
@@ -3846,7 +3951,8 @@ void TstUiScreens::theShellGivesEverySignedInViewTheHeaderAndNeitherSignInNorThe
     // Every signed-in view has it: Home (and Settings, which is a view inside home), Connecting,
     // and the error view.
     for (const QString& state : { QStringLiteral("home"), QStringLiteral("connecting"),
-                                  QStringLiteral("streaming"), QStringLiteral("error") }) {
+                                  QStringLiteral("reconnecting"), QStringLiteral("streaming"),
+                                  QStringLiteral("error") }) {
         QVERIFY2(shows(state, true), qPrintable(state + QStringLiteral(" must carry the header")));
     }
 
@@ -3856,6 +3962,7 @@ void TstUiScreens::theShellGivesEverySignedInViewTheHeaderAndNeitherSignInNorThe
     QVERIFY(!shows(QStringLiteral("restoring"), false));
     QVERIFY(!shows(QStringLiteral("restoring"), true));
     QVERIFY(!shows(QStringLiteral("home"), false));
+    QVERIFY(!shows(QStringLiteral("reconnecting"), false));
     QVERIFY(!shows(QStringLiteral("error"), false));
     QVERIFY2(!shows(QStringLiteral("a state nobody named"), true),
              "an unnamed state must not grow a header by accident");

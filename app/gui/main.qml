@@ -71,6 +71,7 @@ ApplicationWindow {
         // Profile or Settings there shows that view at once over the current one; Back returns to it.
         // The client's state is untouched by this, so the view underneath is exactly where it was.
         case "connecting": return window.withMenuView(connectingComponent)
+        case "reconnecting": return window.withMenuView(reconnectingComponent)
         case "streaming":  return streamingComponent
         case "error":      return window.withMenuView(errorComponent)
         }
@@ -97,6 +98,7 @@ ApplicationWindow {
         switch (state) {
         case "home":
         case "connecting":
+        case "reconnecting":
         case "streaming":
         case "error":
             return true
@@ -240,6 +242,17 @@ ApplicationWindow {
         id: connectingComponent
 
         ConnectingScreen {
+            client: seatHub
+        }
+    }
+
+    // Reconnecting: after a lost connection to a stream with picture, while the same PC is looked
+    // for. Its own file (`ReconnectingScreen.qml`) so a test can load it; the one action is
+    // `Stop trying` (plan 261228-gny, ADR-0090).
+    Component {
+        id: reconnectingComponent
+
+        ReconnectingScreen {
             client: seatHub
         }
     }
