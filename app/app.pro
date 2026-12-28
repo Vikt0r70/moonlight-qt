@@ -243,6 +243,7 @@ SOURCES += \
     seathub/token_store.cpp \
     seathub/session_websocket.cpp \
     seathub/pairing_controller.cpp \
+    seathub/stream_reconnect.cpp \
     seathub/pairing_seam.cpp \
     seathub/pairing_recovery.cpp \
     seathub/pairing_handshake.cpp \
@@ -328,6 +329,7 @@ HEADERS += \
     seathub/token_store.h \
     seathub/session_websocket.h \
     seathub/pairing_controller.h \
+    seathub/stream_reconnect.h \
     seathub/pairing_seam.h \
     seathub/pairing_recovery.h \
     seathub/pairing_handshake.h \

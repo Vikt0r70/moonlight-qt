@@ -116,6 +116,7 @@ public:
     /// the active-stream cost line even though `connectionStarted` never fired.
     bool requestEndChoiceConfirmedActive(QWindow* owner = nullptr) override;
     void stopAfterEndDispatched() override;
+    bool endQuestionOpenAtRunEnd() const override { return m_questionOpenAtRunEnd; }
     bool publishOverlaySurface(SDL_Surface* surface) override;
 
     /// ADR-0190 AD-1 (HUB-03/HUB-04): push one synthetic Ctrl+Alt+Shift+<letter> keydown, the
@@ -165,4 +166,6 @@ private:
     /// really started streaming. Set from that signal, cleared when a run begins - never inferred
     /// from `m_streaming` (which is already true while connecting) or from a window existing.
     bool m_runStreamStarted = false;
+    /// Read before the run's question is closed; see `endQuestionOpenAtRunEnd()`.
+    bool m_questionOpenAtRunEnd = false;
 };

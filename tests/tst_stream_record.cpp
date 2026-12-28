@@ -92,6 +92,11 @@ bool showEndChoiceOnQtOwner(QWindow*, bool, const std::function<void(const EndCh
 void dismissEndChoice()
 {
 }
+
+bool endChoiceOpen()
+{
+    return false;
+}
 } // namespace seathub
 
 PairingHandshakeResult runUpstreamPairingHandshake(const PairingTarget&)

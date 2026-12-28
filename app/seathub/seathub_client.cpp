@@ -62,6 +62,9 @@ const char* kStateSignedOut = "signed_out";
 const char* kStateHome = "home";
 const char* kStateConnecting = "connecting";
 const char* kStateStreaming = "streaming";
+/// The stream was lost and RentaPC is looking for the PC again. It counts as streaming for
+/// everything that must not happen during a stream (settings writes, the updater).
+const char* kStateReconnecting = "reconnecting";
 const char* kStateError = "error";
 // Widening the frozen wording requires an ADR-0070 amendment and a version bump.
 constexpr int kDiagnosticsNoticeVersion = 1;
@@ -580,7 +583,19 @@ SeatHubClient::SeatHubClient(QObject* parent)
                                                                    std::memory_order_relaxed);
                 }
             }
+            // The engine logs its termination code before it asks its own loop to quit, so a quit
+            // event with no code yet is the player or Windows closing the stream: never a drop.
+            else if (DeliveredStreamTime::classifyEngineLine(category, priority, text, &code)
+                         == DeliveredStreamTime::EngineLine::QuitEvent
+                     && m_lastTerminationCode.load(std::memory_order_relaxed)
+                            == kNoTerminationCode) {
+                m_quitBeforeCode.store(true, std::memory_order_relaxed);
+            }
         });
+
+    m_reconnectWindow = new QTimer(this);
+    m_reconnectWindow->setSingleShot(true);
+    connect(m_reconnectWindow, &QTimer::timeout, this, &SeatHubClient::finishLostStream);
 
     // V-COUNTDOWN: one tick per second keeps the held-retry and live-retry countdowns moving while
     // either is pending; it is stopped the moment neither is.
@@ -773,6 +788,7 @@ SeatHubClient::SeatHubClient(QObject* parent)
     m_pairingSeam->setWarmReturnCheck(&runUpstreamWarmReturnCheck);
     m_pairing->setSeam(m_pairingSeam);
     m_pairing->setControlPlane(m_controlPlane);
+    m_pairing->setRetryJitter([this](int baseMs) { return jitteredReconnectDelay(baseMs); });
     m_teardown->setControlPlane(m_controlPlane);
     m_liveness->setControlPlane(m_controlPlane);
     m_sse->setControlPlane(m_controlPlane);
@@ -1197,6 +1213,14 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // sessions in one run never tear down (defect F-9; `teardown_guard.h`).
     m_teardownGuard.reset();
 
+    // Nor does a reconnect of the previous one, or the facts of its last engine run.
+    cancelReconnect();
+    m_lostEnd = LostStreamEnd();
+    m_endOutbox.holdBack(QString());
+    m_runPictureShown.store(false, std::memory_order_relaxed);
+    m_quitBeforeCode.store(false, std::memory_order_relaxed);
+    m_endQuestionOpenAtRunEnd = false;
+
     // 06.1-19/J-07: a fresh Play starts with no termination code known yet for the
     // session it is about to attach, and no reconnect episode of its own - a code (or an ended
     // reconnect) left over from whatever this client streamed before must never leak into this
@@ -1268,7 +1292,10 @@ void SeatHubClient::setAppState(const QString& state)
     // tell how far the tracer reached is a screenshot, and "did the window hide before the
     // stream window existed" (D-01) is not something a screenshot can answer.
     qCInfo(seathubClient) << "app state" << m_appState << "->" << state;
-    const bool wasStreaming = m_appState == QLatin1String(kStateStreaming);
+    const auto inStream = [](const QString& s) {
+        return s == QLatin1String(kStateStreaming) || s == QLatin1String(kStateReconnecting);
+    };
+    const bool wasStreaming = inStream(m_appState);
     m_appState = state;
     // ADR-0189 AD-3: the Resume origin belongs to the attempt on Connecting only. Any other
     // state ends it, so a later attempt can never inherit it.
@@ -1276,7 +1303,7 @@ void SeatHubClient::setAppState(const QString& state)
         m_connectingFromHold = false;
         emit connectingFromHoldChanged();
     }
-    const bool isStreaming = m_appState == QLatin1String(kStateStreaming);
+    const bool isStreaming = inStream(m_appState);
 
     if (wasStreaming != isStreaming) {
         // Pitfall 6 / T-03-15: the settings page stops accepting writes for the duration.
@@ -1483,12 +1510,25 @@ void SeatHubClient::handleEndChoiceAnswered(const EndChoiceAnswer& answer)
     // End is already on the wire (an independent end, a retry, a stop), or the session guard was
     // claimed while this answer was in flight; adopting then would send a second End and spend a
     // retry claim that belongs to the end already dispatched.
-    if (m_endDispatchedForAttempt || (inControlPlaneSession() && !m_teardownGuard.markStarted())) {
+    // An answer given while the PC is being looked for: claiming it cancels that try.
+    const bool streamLost = m_appState == QLatin1String(kStateReconnecting);
+    const LostStreamEnd heldBack = m_lostEnd;
+    if (m_endDispatchedForAttempt || (inControlPlaneSession() && !claimEnd())) {
         qCInfo(seathubClient) << "end answer dropped: this attempt's End is already on the wire";
         return;
     }
     adoptEndChoice(answer);
     dispatchCustomerEnd();
+    if (streamLost) {
+        // The chosen End replaces the one saved when the connection dropped. No engine is left to
+        // stop; the stream's end is finished here.
+        if (heldBack.saved && heldBack.durable && m_hasSentEndEntry) {
+            m_endOutbox.removeIfMatches(heldBack.entry);
+        }
+        m_lostEnd = LostStreamEnd();
+        finishLostStream();
+        return;
+    }
     if (m_endStopRequested) {
         return;
     }
@@ -1642,7 +1682,7 @@ void SeatHubClient::endAttachedSessionBeforeStream(bool failed)
     if (m_endStopRequested) {
         return;
     }
-    if (m_teardownGuard.markStarted()) {
+    if (claimEnd()) {
         // V-OUTBOX (L06): the End is written to disk before the first POST, tagged to the account
         // that pressed it, so a crash or restart mid-teardown still re-sends it until the server
         // confirms. `put` never carries a credential - only the account id.
@@ -1692,7 +1732,7 @@ void SeatHubClient::endPreStreamSessionWithReport(const EndReport& report)
     // CUST-22 / ADR-0176 (R4 F13, R6 F2): this attempt ends here. Close the question before the
     // guard is claimed, so a refused or already-claimed End never leaves a live question.
     seathub::dismissEndChoice();
-    if (!m_teardownGuard.markStarted()) {
+    if (!claimEnd()) {
         // This session's teardown was already claimed - by `handleReadyForDeletion()` or by an
         // earlier call here for the same session - and is already running (T-06.6-50).
         return;
@@ -3413,7 +3453,7 @@ bool SeatHubClient::endAttachedSessionBeforePlay(){
         return true;
     }
     setRetryBusy(true);
-    if (m_teardownGuard.markStarted()) {
+    if (claimEnd()) {
         // T026 / E20: a pre-stream End already saved for this session is asked again exactly as it
         // was saved (`failed: true` plus its report); `put()` would overwrite it with this
         // Play's own End and change what the server was told.
@@ -3748,6 +3788,12 @@ void SeatHubClient::interrupt()
     // false` (C6: no charge either way, the server's call to make), and returns Home at once -
     // not once the network answers (`screens.md` §24).
     //
+    // With the stream lost there is no engine to stop: interrupting is giving the try up.
+    if (m_appState == QLatin1String(kStateReconnecting)) {
+        finishLostStream();
+        return;
+    }
+
     // O01: whichever branch runs, this is the customer's own quit. It is remembered for the
     // attempt, so the end that follows (the engine's, below) is never reported as a failure.
     markCustomerDeliberateEnd();
@@ -4888,6 +4934,10 @@ QVariantMap SeatHubClient::readAgentConfigFile(const QUrl& fileUrl)
 void SeatHubClient::signOut()
 {
     cancelPairingBeforeJournalClose(m_pairing);
+    // A running try stops with the account. The saved End stays on disk, no longer held back.
+    cancelReconnect();
+    m_lostEnd = LostStreamEnd();
+    m_endOutbox.holdBack(QString());
     finishPlay(QStringLiteral("signed_out"), QStringLiteral("cancelled"));
     // CR-02: a report still pending when the customer signs out (mid-teardown, or between
     // `handleVideoStatsParsed()` and a teardown outcome) is written to the outbox under the
@@ -5582,6 +5632,12 @@ void SeatHubClient::handleConnectionStarted()
         interruptCancelledEngine();
         return;
     }
+    // A try that was given up may still connect: stop it rather than return to a stream.
+    if (m_streamStarted && m_teardownGuard.started()
+        && m_appState != QLatin1String(kStateStreaming)) {
+        m_session->interrupt();
+        return;
+    }
     // ADR-0074 HI02: a segment of delivered stream time starts here, the instant the engine says
     // its connection started - before anything else in this handler (the HUD, the stage, the
     // sampler) takes any of the time. Only for the control-plane session the clock is bound to:
@@ -5604,6 +5660,9 @@ void SeatHubClient::handleConnectionStarted()
     const QElapsedTimer clock = m_playElapsed;
     m_hud.compositor().setStatsTap([this, generation, clock](const VideoStats& stats) {
         if (generation != m_playGeneration.load()) return;
+        if (stats.renderedFps.present && stats.renderedFps.value > 0) {
+            m_runPictureShown.store(true, std::memory_order_relaxed);
+        }
         m_sampler->feed(stats);
         evidence()->recorder.addSample(streamRecordNowMs(), stats);
         qint64 absent = -1;
@@ -5621,6 +5680,10 @@ void SeatHubClient::handleConnectionStarted()
     // rather than what was asked for.
     m_settings->noteConnectionStarted();
     advanceConnectStage(kStageStreamingNow);
+    if (m_reconnect.state() == seathub::StreamReconnect::State::Starting) {
+        noteReconnected();
+    }
+    m_stepBeforeDrop = m_lastFailedStep;
     setAppState(QString::fromLatin1(kStateStreaming));
 
     // C1 (D-05): the stream started on this client's side. Try again must never treat this
@@ -5704,6 +5767,12 @@ void SeatHubClient::handleDisplayLaunchError(const QString& text)
         noteStepOutcome(m_lastFailedStep, QStringLiteral("failed"),
                         classForStreamError(terminationCode),
                         m_playElapsed.isValid() ? m_playElapsed.elapsed() : -1, 1);
+        // A stream that showed a picture may yet be recovered, so the Play is closed only when
+        // its end is certain (`finishEndedStream()`).
+        if (m_runPictureShown.load(std::memory_order_relaxed)
+            || m_reconnect.state() != seathub::StreamReconnect::State::Idle) {
+            return;
+        }
     }
     finishPlay(QStringLiteral("terminated"), QStringLiteral("failed"),
                QStringLiteral("stream"), classForStreamError(terminationCode));
@@ -5735,6 +5804,11 @@ void SeatHubClient::handleSessionFinished(int portTestResult)
     // ADR-0074 HI02: the other end of the engine's cleanup (`quitStarting` is emitted only when
     // the app is quit after the session) - same fallback, same unreduced close, no-op normally.
     m_streamTime->closeOpenSegment();
+
+    // Read here: the lifecycle still holds its engine now, and no longer at `readyForDeletion`.
+    if (EngineSession* engine = qobject_cast<EngineSession*>(m_session->upstreamSession())) {
+        m_endQuestionOpenAtRunEnd = engine->endQuestionOpenAtRunEnd();
+    }
 
     m_hud.compositor().setStatsTap(nullptr);
     m_sampler->finish();
@@ -5772,6 +5846,152 @@ void SeatHubClient::handleReadyForDeletion()
         m_updates->sessionFinished();
         return;
     }
+    if (m_reconnect.state() != seathub::StreamReconnect::State::Idle) {
+        // The try's one new engine finished without ever connecting.
+        releaseEngineSession();
+        if (engineEndedForThisAttempt) {
+            m_engineSessionId.clear();
+        }
+        finishLostStream();
+        return;
+    }
+    if (engineEndedForThisAttempt && m_streamStarted && startReconnectIfLost()) {
+        return;
+    }
+    finishEndedStream(engineEndedForThisAttempt);
+}
+
+bool SeatHubClient::startReconnectIfLost()
+{
+    if (!inControlPlaneSession()) {
+        return false;
+    }
+    const int code = m_lastTerminationCode.load(std::memory_order_relaxed);
+    seathub::LostStreamFacts facts;
+    facts.pictureShown = m_runPictureShown.load(std::memory_order_relaxed);
+    facts.terminationCode = code == kNoTerminationCode ? seathub::kNoEngineTerminationCode : code;
+    facts.quitBeforeCode = m_quitBeforeCode.load(std::memory_order_relaxed);
+    facts.endMarked = m_customerQuit || m_manualEndObserved.load(std::memory_order_relaxed)
+        || m_endChoiceHas || m_endDispatchedForAttempt || m_endStopRequested;
+    // Any claim of this session's End also marks it ended or dispatched above, or comes from a
+    // path that runs before a stream; a second claim below would find the guard taken.
+    facts.endClaimed = m_teardownGuard.started();
+    facts.questionOpen = m_endQuestionOpenAtRunEnd;
+    facts.sessionOver = m_sessionEnded || m_pendingSignedOutNotice || !m_signedIn;
+    if (!seathub::shouldReconnect(facts)) {
+        return false;
+    }
+
+    // Everything below undoes only what this engine run owns. The Play, the liveness reports, the
+    // time limit, the session channel and the updater's block all carry on.
+    releaseEngineSession();
+    m_engineSessionId.clear();
+
+    // The End is saved now and held back: an app that dies during the try sends it on its next
+    // start, and nothing sends it while the try runs.
+    EndReport report = newEndReport();
+    report.attemptStep = m_lastFailedStep;
+    report.portTest = portTestJson(seathub::PortTestRelay::take());
+    m_lostEnd = LostStreamEnd();
+    m_lostEnd.saved = true;
+    m_lostEnd.code = code;
+    m_lostEnd.failed = !report.customerQuit && !report.attemptStep.isEmpty();
+    m_lostEnd.report = report;
+    m_lostEnd.durable = m_endOutbox.put(m_sessionId, m_accountId, m_lostEnd.failed, report,
+                                        EndDelivery::Legacy, &m_lostEnd.entry);
+    if (!m_lostEnd.durable) {
+        qCWarning(seathubClient)
+            << "end outbox write failed - a lost stream has no durable End:" << m_sessionId;
+    }
+    m_endOutbox.holdBack(m_sessionId);
+
+    qCInfo(seathubClient) << "connection lost with code" << code << "- looking for the PC again";
+    const quint64 id = m_reconnect.begin();
+    m_reconnectWindow->start(m_reconnectWindowMs);
+    setAppState(QString::fromLatin1(kStateReconnecting));
+    m_liveness->noteReconnecting();
+    // Queued: an End answer, a sign-out or a server answer already waiting is handled first.
+    QTimer::singleShot(0, this, [this, id]() { askForLostPc(id); });
+    return true;
+}
+
+void SeatHubClient::askForLostPc(quint64 id)
+{
+    if (!m_reconnect.current(id)
+        || m_reconnect.state() != seathub::StreamReconnect::State::Waiting) {
+        return;
+    }
+    const QString sessionId = m_sessionId;
+    onClientThread(m_pairing, [this, sessionId]() { m_pairing->startReconnect(sessionId); });
+}
+
+bool SeatHubClient::claimEnd()
+{
+    if (!m_teardownGuard.markStarted()) {
+        return false;
+    }
+    m_endOutbox.holdBack(QString());
+    cancelReconnect();
+    return true;
+}
+
+void SeatHubClient::cancelReconnect()
+{
+    if (m_reconnect.state() == seathub::StreamReconnect::State::Idle) {
+        return;
+    }
+    m_reconnect.finish();
+    m_reconnectWindow->stop();
+    cancelPairingBeforeJournalClose(m_pairing);
+    // Given up while the try's stream is still starting: stop it. Its own end releases it.
+    if (m_session->active()) {
+        m_session->interrupt();
+    } else {
+        releaseEngineSession();
+    }
+}
+
+void SeatHubClient::stopReconnect()
+{
+    finishLostStream();
+}
+
+void SeatHubClient::finishLostStream()
+{
+    if (m_appState != QLatin1String(kStateReconnecting)) {
+        return;
+    }
+    cancelReconnect();
+    seathub::dismissEndChoice();
+    finishEndedStream(false);
+}
+
+void SeatHubClient::noteReconnected()
+{
+    m_reconnect.finish();
+    m_reconnectWindow->stop();
+    // No End is owed for this drop. A record that cannot be deleted stays held back, so it is
+    // never sent while the rental runs; the claim of the real End releases the mark.
+    if (!m_lostEnd.durable || m_endOutbox.removeIfMatches(m_lostEnd.entry)) {
+        m_endOutbox.holdBack(QString());
+    }
+    m_lostEnd = LostStreamEnd();
+    m_engineFailed = false;
+    m_firstNativeFaultCode.store(kNoTerminationCode, std::memory_order_relaxed);
+    setEngineEndMessage(QString());
+    m_lastFailedStep = m_stepBeforeDrop;
+    m_liveness->noteReconnected();
+}
+
+void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
+{
+    const bool lost = m_lostEnd.saved;
+    const bool reconnecting = m_appState == QLatin1String(kStateReconnecting);
+    if (m_streamStarted && (lost || m_engineFailed)) {
+        finishPlay(QStringLiteral("terminated"), QStringLiteral("failed"), QStringLiteral("stream"),
+                   classForStreamError(lost ? m_lostEnd.code
+                                            : m_lastTerminationCode.load(std::memory_order_relaxed)));
+    }
     finishPlay(m_streamStarted ? QStringLiteral("ended") : QStringLiteral("cancelled"),
                m_streamStarted ? QStringLiteral("ok") : QStringLiteral("cancelled"),
                m_streamStarted ? QStringLiteral("stream") : m_lastFailedStep,
@@ -5779,7 +5999,7 @@ void SeatHubClient::handleReadyForDeletion()
     // SDL destruction is proven by the time this arrives (D-03), so the Qt window may come
     // back and the appState may leave "streaming". SessionSegue.qml performs the actual
     // `window.visible = true`.
-    if (m_appState == QLatin1String(kStateStreaming)
+    if (m_appState == QLatin1String(kStateStreaming) || reconnecting
         || (m_appState == QLatin1String(kStateConnecting) && engineEndedForThisAttempt)) {
         setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
                                 : QString::fromLatin1(kStateHome));
@@ -5810,22 +6030,33 @@ void SeatHubClient::handleReadyForDeletion()
     // `POST /api/sessions/{id}/end`, no rig-side disable or unpair, no local clear, and no
     // `teardownCompleted()`. The flag is also atomic, which removes the unsynchronised
     // cross-thread read the security re-audit flagged on the same line (defect F-9).
-    if (inControlPlaneSession() && m_teardownGuard.markStarted()) {
+    if (inControlPlaneSession() && claimEnd()) {
         // O01: the customer's own quit (Cancel, End session, or the in-stream shortcut) is never a
         // reported failure, whatever step the attempt last recorded - `m_lastFailedStep` also holds
         // progress markers such as `rig_wait`, which say where a session was, not that it failed.
-        EndReport report = newEndReport();
-        report.attemptStep = m_lastFailedStep;
-        // ADR-0104: a termination's port test (a stage failure's was taken in `handleStageFailed`).
-        report.portTest = portTestJson(seathub::PortTestRelay::take());
-        const bool failed = !report.customerQuit && !report.attemptStep.isEmpty();
+        // A lost stream that was not recovered sends the End saved at the drop, as it was saved.
+        EndReport report = lost ? m_lostEnd.report : newEndReport();
+        if (!lost) {
+            report.attemptStep = m_lastFailedStep;
+            // ADR-0104: a termination's port test (a stage failure's was taken in
+            // `handleStageFailed`).
+            report.portTest = portTestJson(seathub::PortTestRelay::take());
+        }
+        const bool failed = lost ? m_lostEnd.failed
+                                 : !report.customerQuit && !report.attemptStep.isEmpty();
         // V-OUTBOX (L06): every End caller saves the End to disk before the first POST, tagged to
         // the account that pressed it. This is the ordinary in-stream quit path; the pre-engine
         // path (`endAttachedSessionBeforeStream()`) saves the same record.
-        EndOutbox::Entry written;
-        const bool durable = m_endOutbox.put(m_sessionId, m_accountId, failed, report,
-                                             EndDelivery::Legacy, &written);
+        EndOutbox::Entry written = m_lostEnd.entry;
+        const bool durable = lost ? m_lostEnd.durable
+                                  : m_endOutbox.put(m_sessionId, m_accountId, failed, report,
+                                                    EndDelivery::Legacy, &written);
         captureSentEndIntent(m_sessionId, EndDelivery::Legacy, durable ? &written : nullptr);
+        if (lost && m_sessionEnded && durable) {
+            // The server has already ended it: send the End once, keep nothing to resend.
+            m_endOutbox.removeIfMatches(written);
+            m_hasSentEndEntry = false;
+        }
         if (!durable) {
             // V-OUTBOX: the disk record failed, so this End is remembered for this run instead.
             // Play stays blocked and Home keeps the ending state until an answer confirms it; it is
@@ -5860,6 +6091,7 @@ void SeatHubClient::handleReadyForDeletion()
 
     // D-41: a release that arrived during the session is offered now, not during it.
     m_updates->sessionFinished();
+    m_lostEnd = LostStreamEnd();
 }
 
 void SeatHubClient::openSettings()
@@ -6237,6 +6469,11 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
                 // The engine is running: it stops it, and its own end path carries the customer home.
                 m_session->interrupt();
             }
+        }
+        else if (m_appState == QLatin1String(kStateReconnecting)) {
+            finishPlay(QStringLiteral("server_ended"), QStringLiteral("ok"),
+                       QStringLiteral("stream"));
+            finishLostStream();
         }
         else if (connectingSession()) {
             // No engine has started, so there is nothing to interrupt and the customer would sit on a
@@ -6689,6 +6926,13 @@ void SeatHubClient::startSignedOutSequence()
         return;
     }
 
+    // A lost stream is given up first; `finishEndedStream()` runs this sequence again.
+    if (m_appState == QLatin1String(kStateReconnecting)) {
+        m_pendingSignedOutNotice = true;
+        finishLostStream();
+        return;
+    }
+
     if (m_signedOutNoticeTimer->isActive()) {
         // Already showing the notice and waiting it out: a second `revoked()` (or fallback-read
         // 401) during the wait starts no second sign-out.
@@ -6757,8 +7001,9 @@ void SeatHubClient::handleHorizonReached()
     if (!inControlPlaneSession()) {
         return;
     }
+    const bool streamLost = m_appState == QLatin1String(kStateReconnecting);
     if (m_appState != QLatin1String(kStateStreaming)
-            && m_appState != QLatin1String(kStateConnecting)) {
+            && m_appState != QLatin1String(kStateConnecting) && !streamLost) {
         return;
     }
 
@@ -6768,6 +7013,10 @@ void SeatHubClient::handleHorizonReached()
                m_streamStarted ? QStringLiteral("stream") : m_lastFailedStep);
     m_liveness->stop();
     m_sessionChannel->close();
+    if (streamLost) {
+        finishLostStream();
+        return;
+    }
     m_session->interrupt();
 }
 
@@ -6849,6 +7098,15 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
         return;
     }
 
+    if (m_appState == QLatin1String(kStateReconnecting)) {
+        startFoundStream();
+        return;
+    }
+    // A result that arrives after this Play's stream has run belongs to a try that was given up.
+    if (m_streamStarted) {
+        return;
+    }
+
     // Pairing is done, so the stream may start. The engine session was attached by
     // `handleHostResolved()`, which the seam emitted ahead of this; when it could not be built -
     // a host that is not a paired record, or an application list that names no single application
@@ -6859,6 +7117,9 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
     // initialization inside `start()` and report readyForDeletion synchronously; that end must be
     // attributed to this attempt and land Home rather than leaving Connecting.
     m_engineSessionId = m_sessionId;
+    // The engine session is attached and about to start: connecting is now under way (D-11). Said
+    // before the start, which blocks for the whole stream in production.
+    m_liveness->setStage(QStringLiteral("connecting"));
     if (!m_session->start(m_hostWindow)) {
         m_engineSessionId.clear();
         const EngineLaunchReason launchReason = m_engineLaunchReason == EngineLaunchReason::Started
@@ -6905,9 +7166,35 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
 
     // DEF-02/F2: this attempt's engine was recorded before `start()` above, so an end that
     // arrives for an older attempt can never be mistaken for the one currently on Connecting.
+}
 
-    // The engine session is attached and about to start: connecting is now under way (D-11).
-    m_liveness->setStage(QStringLiteral("connecting"));
+void SeatHubClient::startFoundStream()
+{
+    if (m_reconnect.state() != seathub::StreamReconnect::State::Waiting) {
+        return;
+    }
+    // No engine starts under an open End question. The PC is asked again, inside the same window.
+    if (seathub::endChoiceOpen()) {
+        const quint64 id = m_reconnect.id();
+        QTimer::singleShot(kReconnectQuestionRecheckMs, this, [this, id]() { askForLostPc(id); });
+        return;
+    }
+    if (!m_reconnect.claimStart(m_reconnect.id())) {
+        return;
+    }
+    // The finished run's facts must not judge the new one. The drop's own evidence (engine
+    // message, first fault) stays until the new stream connects.
+    m_lastTerminationCode.store(kNoTerminationCode, std::memory_order_relaxed);
+    m_runPictureShown.store(false, std::memory_order_relaxed);
+    m_quitBeforeCode.store(false, std::memory_order_relaxed);
+    m_endQuestionOpenAtRunEnd = false;
+    seathub::PortTestRelay::reset();
+
+    m_engineSessionId = m_sessionId;
+    if (!m_session->start(m_hostWindow)) {
+        m_engineSessionId.clear();
+        finishLostStream();
+    }
 }
 
 void SeatHubClient::handleHostResolved(const QString& sessionId, const PairedHostPtr& host)
@@ -6924,6 +7211,10 @@ void SeatHubClient::handleHostResolved(const QString& sessionId, const PairedHos
     if (sessionId != m_sessionId || m_sessionEnded) {
         qCInfo(seathubClient) << "dropping a paired host resolved for a session that is no longer "
                                  "attached or has already ended:" << sessionId;
+        return;
+    }
+    if (m_streamStarted && m_reconnect.state() != seathub::StreamReconnect::State::Waiting) {
+        // A try that was given up: build no engine for it.
         return;
     }
     // 08-62 (W-3): while the strict Cancel is unanswered the paired host is kept for this
@@ -7069,6 +7360,12 @@ void SeatHubClient::handlePairingFailed(const SeatHubFailure& failure)
         else {
             qCInfo(seathubClient) << "ignoring a pairing failure after the Cancel tap";
         }
+        return;
+    }
+
+    // The PC was not found again: no failure screen, the lost stream simply ends.
+    if (m_appState == QLatin1String(kStateReconnecting)) {
+        finishLostStream();
         return;
     }
 

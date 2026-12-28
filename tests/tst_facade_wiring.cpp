@@ -189,6 +189,11 @@ void dismissEndChoice()
 {
     ++g_dismissEndChoiceCalls;
 }
+bool g_endChoiceOpen = false;
+bool endChoiceOpen()
+{
+    return g_endChoiceOpen;
+}
 } // namespace seathub
 
 // Plan 09 correction: the facade's own recovered-pairing record is produced through the REAL
@@ -2501,6 +2506,92 @@ private:
     {
         client.session()->attachSession(nullptr);
         delete engine;
+    }
+
+    // --- a short network drop is reconnected (plan 261228-gny) ----------------------------------
+
+    /// The pairing answer for the rig's own session.
+    static QByteArray reconnectAuthBody(const QString& state, bool warmReturn)
+    {
+        QJsonObject ports;
+        ports.insert(QStringLiteral("https"), 47984);
+        ports.insert(QStringLiteral("control"), 47989);
+        ports.insert(QStringLiteral("rtsp"), 48010);
+        QJsonObject body;
+        body.insert(QStringLiteral("session_id"), QStringLiteral("s-live"));
+        body.insert(QStringLiteral("pairing_pin"), QStringLiteral("4821"));
+        body.insert(QStringLiteral("host_address"), QStringLiteral("127.0.0.1"));
+        body.insert(QStringLiteral("ports"), ports);
+        body.insert(QStringLiteral("state"), state);
+        body.insert(QStringLiteral("warm_return"), warmReturn);
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    }
+
+    /// The engines one Play may build, handed out one per engine build. Declare it before the client.
+    struct ReconnectRig
+    {
+        ReconnectRig()
+        {
+            g_warmCheckArmed = true;
+            g_warmChecks = 0;
+            g_plainHandshakeRuns = 0;
+            g_engineCreateReason = EngineLaunchReason::Started;
+        }
+        ~ReconnectRig()
+        {
+            g_engineFactoryHook = {};
+            g_engineCreateReason = EngineLaunchReason::CreateFailed;
+            g_warmCheckArmed = false;
+            g_warmChecks = 0;
+            g_plainHandshakeRuns = 0;
+            HeldRigTrust::clear();
+        }
+        FakeEngineSession* engine(int i) const { return engines[i].get(); }
+
+        std::unique_ptr<FakeEngineSession> engines[4] = {
+            std::make_unique<FakeEngineSession>(), std::make_unique<FakeEngineSession>(),
+            std::make_unique<FakeEngineSession>(), std::make_unique<FakeEngineSession>()};
+        int built = 0;
+    };
+
+    /// One Play through the real chain, to a stream that has drawn a picture.
+    void beginPictureStream(SeatHubClient& client, ReconnectRig& rig)
+    {
+        HeldRigTrust::remember(QByteArrayLiteral("pinned earlier in this run"));
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        client.teardown()->setVerifyIntervalMs(1);
+        g_engineFactoryHook = [&client, &rig]() {
+            client.session()->attachSession(rig.engine(rig.built));
+            ++rig.built;
+        };
+        m_fake->answerPairing(200, reconnectAuthBody(QStringLiteral("READY"), true));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-live\"}"));
+        client.beginSession(QStringLiteral("s-live"));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(0)->runs.isEmpty(), 20000);
+        emit rig.engine(0)->connectionStarted();
+        emitStatsBlock(60.0);
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+    }
+
+    /// A stream ending as the real engine ends it after losing the connection with `code`.
+    static void loseTheStream(FakeEngineSession* engine, int code)
+    {
+        emit engine->displayLaunchError(QStringLiteral("Connection terminated"));
+        emitConnectionTerminated(code);
+        emit engine->sessionFinished(0);
+        emit engine->readyForDeletion();
+    }
+
+    int endRequests() const
+    {
+        return m_fake->requestPaths().count(QStringLiteral("/api/sessions/s-live/end"));
+    }
+
+    bool savedEndOnDisk() const
+    {
+        const QDir outbox(QDir(m_dir->path()).filePath(QStringLiteral("end-outbox")));
+        return !outbox.entryList({QStringLiteral("s-live.*")}, QDir::Files).isEmpty();
     }
 
 private slots:
@@ -15508,6 +15599,30 @@ private slots:
     // --- Moonlight ends the stream (SC30, ADR-0090) ----------------------------------------------
     // SeatHub starts no reconnect, draws no text of its own, and ends the rental once through the
     // existing End path.
+
+    void aDroppedConnectionIsReconnectedToTheSamePcWithOneNewStreamAndNoEnd()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+
+        // The network comes back to the same session on the same PC.
+        m_fake->answerPairing(200, reconnectAuthBody(QStringLiteral("ACTIVE"), false));
+        loseTheStream(rig.engine(0), -1);
+
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->connectionStarted();
+
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-live"));
+        QCOMPARE(rig.built, 2);
+        QCOMPARE(g_warmChecks, 2);
+        QCOMPARE(g_plainHandshakeRuns, 0);
+        QCOMPARE(endRequests(), 0);
+        QVERIFY(!savedEndOnDisk());
+    }
 
     void aMoonlightEndedStreamQueuesOneEndAndReturnsToPlay()
     {

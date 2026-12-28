@@ -504,8 +504,17 @@ bool EndOutbox::hasQueued(const QString& sessionId) const
         return false;
     }
     QMutexLocker locker(&m_mutex);
+    if (sessionId == m_heldBack) {
+        return false;
+    }
     return QFile::exists(pathFor(sessionId)) || QFile::exists(protectedPathFor(sessionId))
            || QFile::exists(waitingReleasePathFor(sessionId));
+}
+
+void EndOutbox::holdBack(const QString& sessionId)
+{
+    QMutexLocker locker(&m_mutex);
+    m_heldBack = sessionId;
 }
 
 bool EndOutbox::hasQueuedForAccount(const QString& accountId) const
@@ -550,7 +559,7 @@ QList<EndOutbox::Entry> EndOutbox::entriesForAccount(const QString& accountId) c
             continue;
         }
         const QString sessionId = object.value(QStringLiteral("session_id")).toString();
-        if (sessionId.isEmpty()) {
+        if (sessionId.isEmpty() || sessionId == m_heldBack) {
             continue;
         }
         Entry entry;

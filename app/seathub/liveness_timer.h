@@ -68,7 +68,7 @@ public:
     explicit LivenessTimer(QObject* parent = nullptr);
 
     QString reportedState() const { return m_reportedState; }
-    /// D-11/3.1.0: SeatHub's own stage, one of the eight the contract names, or empty before
+    /// D-11/3.1.0: SeatHub's own stage, one of those the contract names, or empty before
     /// `start()` has ever run.
     QString stage() const { return m_stage; }
     bool isRunning() const;
@@ -132,6 +132,13 @@ public:
     /// signal carries it directly). Sets `engine_error` and stage `ending` in one call and
     /// reports at once, with the same posting guarantee as `reportFailure`.
     void noteTermination(int code);
+
+    /// The connection to the PC was lost and RentaPC is looking for it: stage and state
+    /// `reconnecting`, reported at once.
+    void noteReconnecting();
+    /// The new stream connected: stage and state `streaming` with no engine error, failing ports
+    /// or port test left over from the drop, reported at once.
+    void noteReconnected();
 
 signals:
     void reportedStateChanged();

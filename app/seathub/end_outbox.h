@@ -119,6 +119,11 @@ public:
     /// Every entry queued for `accountId`, oldest filename first.
     QList<Entry> entriesForAccount(const QString& accountId) const;
 
+    /// Hide one session's records from every read above while this run is still trying to get its
+    /// stream back, so nothing resends the End meanwhile. In memory only: a restarted app sees the
+    /// record and sends it. An empty id releases it.
+    void holdBack(const QString& sessionId);
+
     /// One queued strict Cancel (3.53.0, ADR-0187 AD-1). It deliberately carries no answer: the
     /// Cancel asks nothing, so there is nothing to remember beyond "this session was cancelled".
     struct CancelEntry {
@@ -156,4 +161,5 @@ private:
     mutable QMutex m_mutex;
     QString m_directory;
     Observer m_observer;
+    QString m_heldBack;
 };

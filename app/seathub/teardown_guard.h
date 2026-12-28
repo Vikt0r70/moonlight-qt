@@ -45,6 +45,9 @@ public:
         return m_started.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
     }
 
+    /// Whether the claim is already taken. Reads only; it claims nothing.
+    bool started() const { return m_started.load(std::memory_order_acquire); }
+
 private:
     std::atomic<bool> m_started{false};
 };

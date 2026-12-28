@@ -239,6 +239,7 @@ void MoonlightEngineSession::run(QWindow* window)
     m_streaming = false;
 
     SDL_DelEventWatch(&seathub::EndChoiceDialog::watchEvent, nullptr);
+    m_questionOpenAtRunEnd = seathub::endChoiceOpen();
     seathub::EndChoiceDialog::endRun();
     seathub::QuitKeyHook::uninstall(&handleQuitKey);
     g_quitKeyTarget = nullptr;
@@ -373,6 +374,15 @@ void dismissEndChoice()
 {
 #ifdef _WIN32
     EndChoiceDialog::dismissWithoutAnswer();
+#endif
+}
+
+bool endChoiceOpen()
+{
+#ifdef _WIN32
+    return EndChoiceDialog::isOpen();
+#else
+    return false;
 #endif
 }
 

@@ -143,7 +143,19 @@ bool PairingController::deadlineExceeded() const
 
 void PairingController::start(const QString& sessionId)
 {
+    begin(sessionId, false);
+}
+
+void PairingController::startReconnect(const QString& sessionId)
+{
+    begin(sessionId, true);
+}
+
+void PairingController::begin(const QString& sessionId, bool reconnect)
+{
     LogShipper::clearRedactions();
+    m_reconnect = reconnect;
+    m_retryDelayMs = 0;
     // A new attempt: whatever the previous one still has in flight no longer belongs here.
     ++m_attempt;
     if (m_cancelAuthorization) m_cancelAuthorization();
@@ -159,7 +171,10 @@ void PairingController::start(const QString& sessionId)
     m_polls = 0;
     m_conflictPolls = 0;
     m_transportFailureSeen = false;
-    m_lastTarget = PairingTarget();
+    // A reconnect keeps the last target: the check after a bad end still needs the rig's address.
+    if (!reconnect) {
+        m_lastTarget = PairingTarget();
+    }
     m_handshakeStarted = false;
     m_handshakeInFlight = false;
     m_inFlightSessionId.clear();
@@ -220,7 +235,13 @@ void PairingController::pollNow()
 
 void PairingController::scheduleNextPoll()
 {
-    m_pollTimer->start(m_pollIntervalMs);
+    if (!m_reconnect) {
+        m_pollTimer->start(m_pollIntervalMs);
+        return;
+    }
+    const int delay = m_retryDelayMs > 0 ? m_retryDelayMs : m_pollIntervalMs;
+    m_retryDelayMs = qMin(delay * 8 / 5, m_pollIntervalMs * 5);
+    m_pollTimer->start(m_retryJitter ? m_retryJitter(delay) : delay);
 }
 
 void PairingController::deadlineExpired()
@@ -332,6 +353,14 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
             return;
         }
 
+        // While reconnecting, the path to the rig may simply not be verified again yet.
+        if (m_reconnect && result.statusCode == kHttpPreconditionFailed
+            && result.kind == QLatin1String(kRefusalKind)
+            && result.refusalReason == QLatin1String("port_unverified")) {
+            scheduleNextPoll();
+            return;
+        }
+
         if (result.statusCode == kHttpPreconditionFailed
             && result.kind == QLatin1String(kRefusalKind)) {
             // A refused start. Fail here, before any PairingTarget exists, so no port is dialled
@@ -377,6 +406,14 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
         return;
     }
 
+    // Only the session that was streaming can be reconnected.
+    if (m_reconnect
+        && (authorization.state != QLatin1String("ACTIVE") || authorization.hostAddress.isEmpty())) {
+        fail(SeatHubFailure::local(QString::fromLatin1(kNoAuthorization)),
+             QStringLiteral("not_ready"));
+        return;
+    }
+
     if (kWaitingStates.contains(authorization.state)) {
         // J-16 / 06.1's ADR item 3: a 200 answer whose state is REQUESTED, ALLOCATED or
         // PREPARING is the rig still getting ready, told the modern way. Handled exactly like
@@ -396,7 +433,7 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
     // that is not a waiting state). Until then a not-ready answer, a lost poll and a 5xx all poll
     // again with no limit. Set before the in-flight check so a Play the server has moved to a
     // pairing target stays limited as before; a later READY answer changes nothing while set.
-    if (!m_deadlineLimitApplies) {
+    if (!m_reconnect && !m_deadlineLimitApplies) {
         m_deadlineLimitApplies = true;
         m_clock.restart();
         // V9: the deadline runs on its own timer from here, so a stalled poll cannot hide it.
@@ -419,9 +456,12 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
         return;
     }
 
-    emit authorizationGranted();
+    // Not while reconnecting: the facade reads this as the start of a first pairing.
+    if (!m_reconnect) {
+        emit authorizationGranted();
+    }
 
-    if (authorization.pairingPin.isEmpty()) {
+    if (!m_reconnect && authorization.pairingPin.isEmpty()) {
         // `pairing_pin` is null until the host is ready to pair. Poll again rather than seating
         // an empty PIN into the engine.
         scheduleNextPoll();
@@ -464,9 +504,12 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
     target.reconnecting = authorization.state == QLatin1String("ACTIVE");
     LogShipper::setRedactions({target.hostAddress});
 
+    target.samePcOnly = m_reconnect;
+
     // The engine seam gets the address and the PIN. Nothing else in this process does.
     m_lastTarget = target;
-    m_handshakeStarted = true;
+    // A same-PC check leaves nothing pending on the rig, so cancel() has nothing to clear.
+    m_handshakeStarted = !m_reconnect;
     m_handshakeInFlight = true;
     m_inFlightSessionId = target.sessionId;
     // `attempt` is the current one (checked at the top): the handshake's result is held to it.
@@ -492,6 +535,13 @@ void PairingController::handleSeamResult(quint64 attempt, bool ok, const QString
     m_handshakeInFlight = false;
     m_pollTimer->stop();
     m_deadlineTimer->stop();
+
+    if (!ok && m_reconnect && engineError.isEmpty()) {
+        // Nothing answered: ask again.
+        setState(QString::fromLatin1(kStateAuthorizing));
+        scheduleNextPoll();
+        return;
+    }
 
     if (!ok) {
         // The engine's own sentence is diagnostic only - it is never what the customer reads

@@ -45,6 +45,7 @@
 #include "drop_check.h"
 #include "evidence_journal.h"
 #include "stream_quality_sampler.h"
+#include "stream_reconnect.h"
 #include "stream_record.h"
 #include "log_tee.h"
 #include "moonlight_engine_session.h"
@@ -495,6 +496,12 @@ public:
 
     /// D-02: end the active stream immediately.
     Q_INVOKABLE void interrupt();
+
+    /// `Stop trying` on the Reconnecting screen: give the lost stream up and end the session.
+    Q_INVOKABLE void stopReconnect();
+
+    /// Test seam: how long one reconnect try runs (`STREAM_RECONNECT_WINDOW_SECONDS` by default).
+    void setReconnectWindowMs(int milliseconds) { m_reconnectWindowMs = milliseconds; }
 
     /// CUST-22 / ADR-0176: every deliberate exit asks one question first. The in-stream Q key, the
     /// End action and closing the RentaPC window route here; the answer is saved with the End and
@@ -1189,6 +1196,29 @@ private:
     /// teardown - the in-stream End's own sequence, so a network blip is retried, not lost (E20).
     void endPreStreamSessionWithReport(const EndReport& report);
 
+    /// The one claim of this session's End (`m_teardownGuard`). A successful claim also drops the
+    /// reconnect's held-back mark and cancels a running try, before any outbox write or read.
+    bool claimEnd();
+    /// A started stream's engine has finished: if the connection was lost and nothing has ended
+    /// the rental, save the End, show Reconnecting and look for the PC. False leaves the ordinary
+    /// end to run.
+    bool startReconnectIfLost();
+    /// Stops the try (window timer, pairing reads, a built engine that never started).
+    void cancelReconnect();
+    /// The try is over without the stream: close the End question and finish the ended stream,
+    /// sending the saved End unless one is already claimed.
+    void finishLostStream();
+    /// What follows a finished stream: leave the stream screens and send the one End.
+    void finishEndedStream(bool engineEndedForThisAttempt);
+    /// The new stream of a try connected: the drop is over and no End is owed for it.
+    void noteReconnected();
+    /// Starts the try's pairing reads, if `id` is still the waiting try.
+    void askForLostPc(quint64 id);
+    /// The PC answered and proved itself: start the try's one new stream.
+    void startFoundStream();
+    /// How soon the PC is asked again when it answered under an open End question.
+    static constexpr int kReconnectQuestionRecheckMs = 1000;
+
 
     /// D-05/C4/C7: shared by `retry()` and `start()` - a session still attached here that never
     /// streamed is ended first (idempotent if C2 already started it), with `retryBusy` held until
@@ -1789,6 +1819,27 @@ private:
     /// ADR-0066 decision 9: the jitter source for the reconnect/outbox backoff. Empty uses 0-20%
     /// random; tests set it for deterministic delays.
     std::function<double()> m_reconnectJitterProvider;
+    /// The one reconnect try after a lost connection, its window, and the facts of the engine run
+    /// in front of it (cleared before each new start).
+    seathub::StreamReconnect m_reconnect;
+    QTimer* m_reconnectWindow = nullptr;
+    int m_reconnectWindowMs = seathub::STREAM_RECONNECT_WINDOW_SECONDS * 1000;
+    std::atomic<bool> m_runPictureShown{false};
+    std::atomic<bool> m_quitBeforeCode{false};
+    bool m_endQuestionOpenAtRunEnd = false;
+    /// What `m_lastFailedStep` said before the drop, restored when the stream comes back.
+    QString m_stepBeforeDrop;
+    /// The End saved when the connection was lost, held back from the resend while the try runs.
+    struct LostStreamEnd
+    {
+        bool saved = false;       ///< built for the current try and not yet spent
+        bool durable = false;     ///< the outbox write succeeded
+        int code = 0;             ///< the engine's code for the drop
+        EndOutbox::Entry entry;
+        bool failed = false;
+        EndReport report;
+    };
+    LostStreamEnd m_lostEnd;
     /// V-OUTBOX (L06): the durable End outbox, and its own re-send pace (V42).
     EndOutbox m_endOutbox;
     /// ADR-0105: the per-Play evidence capsule (mutex-guarded; written from the main thread and

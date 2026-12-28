@@ -105,6 +105,10 @@ public:
     /// POST dispatched. The adapter retries a refused quit event on its own next SDL event.
     virtual void stopAfterEndDispatched() {}
 
+    /// Whether the End question was on screen when the last `run()` finished. A question still
+    /// open then means the customer was ending the session, so no reconnect may follow.
+    virtual bool endQuestionOpenAtRunEnd() const { return false; }
+
     /// ADR-0190 AD-1/AD-2 (HUB-03/HUB-04): act as one of the fork's own shortcut combos.
     ///
     /// `letter` is the capital letter the engine's combo table names (`input.cpp:68-112`):
@@ -193,5 +197,8 @@ bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
 /// and on non-Windows builds. Called when an attempt ends or a new one starts, so a stale question
 /// can never outlive its stream.
 void dismissEndChoice();
+
+/// Whether an End question is on screen right now, in either form. False on non-Windows builds.
+bool endChoiceOpen();
 
 } // namespace seathub

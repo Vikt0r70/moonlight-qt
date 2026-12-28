@@ -73,6 +73,10 @@ struct PairingTarget {
     /// for a NEW session allocated from a free return hold, which keeps the one pairing retry. The
     /// seam grants no retry when this is true (the reconnect flow has its own re-submission budget).
     bool reconnecting = false;
+    /// The stream dropped and RentaPC is looking for the same PC again: the seam only checks that
+    /// the PC answers with the certificate this app run already holds and still has the session's
+    /// app running. It never pairs, clears or retries.
+    bool samePcOnly = false;
 };
 
 // The engine's pairing entry point, as this controller needs it.
@@ -103,6 +107,9 @@ public:
     /// see `pairing_seam.h` for why that is this client's certificate fingerprint and not the
     /// Sunshine-assigned UUID, which no route available to this process returns - or `ok` false
     /// with the engine's own failure text, which is diagnostic only and is never rendered (D-51).
+    ///
+    /// With `target.samePcOnly`: `ok` means the same PC answered, `ok` false with empty text means
+    /// nothing answered (ask again), and `ok` false with text means it is not the same PC.
     virtual void pair(const PairingTarget& target,
                       std::function<void(bool ok, const QString& clientUuid,
                                          const QString& engineError)> done) = 0;
@@ -171,6 +178,13 @@ public:
 
     /// Begin the silent pairing for `sessionId`. No prompt, no dialog, no PIN on screen.
     Q_INVOKABLE void start(const QString& sessionId);
+    /// Look for the same PC again after the stream lost its connection. The session must still be
+    /// `ACTIVE`; no PIN is used. There is no deadline here: the caller owns the window and calls
+    /// `cancel()`. Reads repeat with a growing delay while nothing answers. A server refusal, any
+    /// other session state or a different PC ends in `pairingFailed`.
+    void startReconnect(const QString& sessionId);
+    /// Adds the random spread to a reconnect retry delay.
+    void setRetryJitter(std::function<int(int)> jitter) { m_retryJitter = std::move(jitter); }
     /// Stop polling and forget the session. Called from teardown and from `signOut()`. Ends the
     /// attempt: anything still in flight for it (a poll reply, a handshake result) is dropped when
     /// it arrives, and the rig-side clear it asks of the seam is fenced to this attempt there.
@@ -251,6 +265,11 @@ private:
     void setState(const QString& state);
     void fail(const SeatHubFailure& failure, const QString& attemptFailureClass = QString());
     void scheduleNextPoll();
+    void begin(const QString& sessionId, bool reconnect);
+
+    bool m_reconnect = false;
+    int m_retryDelayMs = 0;
+    std::function<int(int)> m_retryJitter;
 
     ControlPlaneClient* m_client = nullptr;
     PairingSeam* m_seam = nullptr;
