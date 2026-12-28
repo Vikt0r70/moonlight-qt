@@ -16236,11 +16236,12 @@ private slots:
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
         QCOMPARE(endRequests(), 0);
         QCOMPARE(protectedEndRequests(), 0);
-        // Closing the question without an answer continues the same window.
+        // Closing the question without an answer continues the same window: the PC is asked once
+        // more because no engine was built while the question was open.
         const int pollsWhenAnswered = pairingRequests();
         seathub::g_endChoiceOpen = false;
+        QTRY_VERIFY_WITH_TIMEOUT(pairingRequests() > pollsWhenAnswered, 4000);
         QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 4000);
-        QCOMPARE(pairingRequests(), pollsWhenAnswered);
         emit rig.engine(1)->connectionStarted();
         feedOneSample(client);
         QCOMPARE(client.appState(), QStringLiteral("streaming"));

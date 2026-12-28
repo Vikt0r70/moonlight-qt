@@ -7199,6 +7199,11 @@ void SeatHubClient::startFoundStream()
         });
         return;
     }
+    if (m_session->upstreamSession() == nullptr) {
+        // No engine was built while the question was open; ask the PC once more inside this window.
+        askForLostPc(m_reconnect.id());
+        return;
+    }
     if (!m_reconnect.claimStart(m_reconnect.id())) {
         return;
     }
@@ -7235,6 +7240,11 @@ void SeatHubClient::handleHostResolved(const QString& sessionId, const PairedHos
     }
     if (m_streamStarted && m_reconnect.state() != seathub::StreamReconnect::State::Waiting) {
         // A try that was given up: build no engine for it.
+        return;
+    }
+    if (m_reconnect.state() == seathub::StreamReconnect::State::Waiting && seathub::endChoiceOpen()) {
+        // While the End question is open no engine is built for the try (plan 261228-gny). The host
+        // is asked again when the question closes, inside the same window.
         return;
     }
     // 08-62 (W-3): while the strict Cancel is unanswered the paired host is kept for this
