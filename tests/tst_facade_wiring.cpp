@@ -517,6 +517,14 @@ public:
         return count;
     }
 
+    /// Observes every path this fake answers, on the fake's own thread. Lets a test keep
+    /// counting after the fake's owning control plane has torn down and deleted it.
+    void setPathObserver(std::function<void(const QString&)> observer)
+    {
+        QMutexLocker lock(&m_mutex);
+        m_pathObserver = std::move(observer);
+    }
+
     // What `GET /api/me`, `GET /api/wallet` and `POST /api/auth/logout` answer. Status 0 is a
     // transport failure.
     void answerMe(int status, const QByteArray& body)
@@ -1159,6 +1167,9 @@ protected:
         {
             QMutexLocker lock(&m_mutex);
             m_paths.append(path);
+            if (m_pathObserver) {
+                m_pathObserver(path);
+            }
             m_queries[path].append(request.url().query(QUrl::FullyEncoded));
             m_auth.insert(path, request.rawHeader("Authorization"));
             m_traceparents.append(request.rawHeader("traceparent"));
@@ -1586,6 +1597,7 @@ private:
 
     mutable QMutex m_mutex;
     QStringList m_paths;
+    std::function<void(const QString&)> m_pathObserver;
     QHash<QString, QStringList> m_queries;
     QHash<QString, QPair<int, QByteArray>> m_lists;
     int m_listDelay = 0;
@@ -16307,11 +16319,23 @@ private slots:
 
     void anAppThatDiesDuringTheWaitLeavesTheSavedEndForTheNextStartAndSendsNothingMeanwhile()
     {
+        // The first control plane owns its fake and deletes it with itself, so the checks across
+        // that teardown count through an observer that outlives the fake.
+        auto endsSeen = std::make_shared<std::atomic<int>>(0);
+        auto protectedEndsSeen = std::make_shared<std::atomic<int>>(0);
         {
             ReconnectRig rig;
             SeatHubClient client;
             beginPictureStream(client, rig);
             QVERIFY(!QTest::currentTestFailed());
+            m_fake->setPathObserver([endsSeen, protectedEndsSeen](const QString& path) {
+                if (path == QLatin1String("/api/sessions/s-live/end")) {
+                    ++*endsSeen;
+                }
+                if (path.endsWith(QLatin1String("/end-before-stream"))) {
+                    ++*protectedEndsSeen;
+                }
+            });
             m_fake->answerPairing(0, QByteArray());
             loseTheStream(rig.engine(0), -1);
             QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
@@ -16324,13 +16348,13 @@ private slots:
             QCOMPARE(endRequests(), 0);
             QCOMPARE(protectedEndRequests(), 0);
             QVERIFY(savedEndOnDisk());
+            m_fake = nullptr;
         }
-        QCOMPARE(endRequests(), 0);
-        QCOMPARE(protectedEndRequests(), 0);
+        QCOMPARE(endsSeen->load(), 0);
+        QCOMPARE(protectedEndsSeen->load(), 0);
         QTest::qWait(50);
-        QCOMPARE(endRequests(), 0);
+        QCOMPARE(endsSeen->load(), 0);
         QVERIFY(savedEndOnDisk());
-        m_fake->answerEnd(200);
         SeatHubClient second;
         second.setReconnectJitterProvider([]() { return 0.0; });
         reachHome(second, 90);
