@@ -340,6 +340,7 @@ private:
 class FakeShellClient : public QObject
 {
     Q_OBJECT
+    Q_PROPERTY(QString appState READ appState WRITE setAppState NOTIFY appStateChanged)
     Q_PROPERTY(QString homeStatus READ homeStatus NOTIFY homeStatusChanged)
     Q_PROPERTY(QString endReasonText READ endReasonText NOTIFY endReasonTextChanged)
     Q_PROPERTY(QString identity READ identity NOTIFY identityChanged)
@@ -725,6 +726,15 @@ public:
         emit failureChanged();
         emit connectFailedChanged();
     }
+    QString appState() const { return m_appState; }
+    void setAppState(const QString& state)
+    {
+        if (m_appState == state) {
+            return;
+        }
+        m_appState = state;
+        emit appStateChanged();
+    }
     Q_INVOKABLE void interrupt() { ++m_interrupts; }
     int interrupts() const { return m_interrupts; }
     // Plan 261228-gny task 10: the reconnecting screen's one action.
@@ -978,6 +988,7 @@ signals:
     void connectFailedChanged();
     void retrySecondsChanged();
     void liveSessionChanged();
+    void appStateChanged();
     void homeStatusChanged();
     void publicContentChanged();
     void publicContentStatusChanged();
@@ -1000,6 +1011,7 @@ private:
     bool m_signedOutNotice = false;
     bool m_diagnosticsNoticePending = false;
     int m_acknowledgements = 0;
+    QString m_appState = QStringLiteral("home");
     QString m_homeStatus = QStringLiteral("ready");
     QString m_endReasonText;
     // v2.0 03-06: the Arabic run and the support control.
@@ -1212,6 +1224,7 @@ private slots:
     void metricsAreParsedFromTheGeneratedTokens();
     void everyShellScreenLoads();
     void reconnectingScreenShowsTheCopyAndStopTryingWorks();
+    void sessionSegueKeepsTheLauncherOnAReconnectUntilThePictureReturns();
     void homeScreenRendersEachHomeState();
     void homePlayNeverReadsResumeSessionWhateverTheFacadeClaims();
     void noCustomerResumeAfterRestart();
@@ -1499,11 +1512,41 @@ void TstUiScreens::reconnectingScreenShowsTheCopyAndStopTryingWorks()
     registerTokenSingletons(&engine);
 
     FakeShellClient client;
-    QString error;
-    QScopedPointer<QObject> screen(
-        instantiate(&engine, QStringLiteral("ReconnectingScreen.qml"), &error));
-    QVERIFY2(screen, qPrintable(error));
-    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+    client.setAppState(QStringLiteral("reconnecting"));
+    const QString hostQml = QStringLiteral(
+        "import QtQuick\n"
+        "import QtQuick.Window\n"
+        "import \"%1\"\n"
+        "Window {\n"
+        "    id: host\n"
+        "    width: 960; height: 640; visible: true\n"
+        "    property var shell: null\n"
+        "    Loader {\n"
+        "        id: viewLoader\n"
+        "        objectName: \"realLoader\"\n"
+        "        anchors.fill: parent\n"
+        "        sourceComponent: host.shell && host.shell.appState === \"reconnecting\"\n"
+        "                         ? reconnectingComponent : streamingComponent\n"
+        "    }\n"
+        "    Component { id: reconnectingComponent; ReconnectingScreen { client: host.shell } }\n"
+        "    Component { id: streamingComponent; Item { objectName: \"streamingPlaceholder\" } }\n"
+        "}\n").arg(QUrl::fromLocalFile(guiDir()).toString());
+    QQmlComponent hostComponent(&engine);
+    hostComponent.setData(hostQml.toUtf8(), QUrl::fromLocalFile(guiDir() + QStringLiteral("/Host.qml")));
+    QScopedPointer<QObject> host(hostComponent.create());
+    QVERIFY2(host, qPrintable(hostComponent.errorString()));
+    auto* hostWindow = qobject_cast<QQuickWindow*>(host.data());
+    QVERIFY(hostWindow);
+    hostWindow->show();
+    hostWindow->requestActivate();
+    QVERIFY(QTest::qWaitForWindowExposed(hostWindow));
+    host->setProperty("shell", QVariant::fromValue(static_cast<QObject*>(&client)));
+    QObject* loader = host->findChild<QObject*>(QStringLiteral("realLoader"));
+    QVERIFY(loader);
+    QObject* screen = nullptr;
+    QTRY_VERIFY((screen = loader->property("item").value<QObject*>()) != nullptr);
+    QVERIFY(screen);
+    hostWindow->requestActivate();
 
     auto textOf = [&](const QString& name) {
         QObject* item = screen->findChild<QObject*>(name);
@@ -1527,9 +1570,9 @@ void TstUiScreens::reconnectingScreenShowsTheCopyAndStopTryingWorks()
              QStringLiteral("إيقاف المحاولة"));
 
     // One action only. No Cancel, Hold my seat or End hold, and no such wording anywhere.
-    QObject* stopButton = buttonNamed(screen.data(), QStringLiteral("stopTryingButton"));
+    QObject* stopButton = buttonNamed(screen, QStringLiteral("stopTryingButton"));
     QVERIFY2(stopButton, "Reconnecting must carry Stop trying");
-    QCOMPARE(visibleButtons(screen.data()), QList<QObject*>({ stopButton }));
+    QCOMPARE(visibleButtons(screen), QList<QObject*>({ stopButton }));
     QVERIFY2(!screen->findChild<QObject*>(QStringLiteral("cancelButton")),
              "Reconnecting must not carry a Cancel control");
     QVERIFY2(!screen->findChild<QObject*>(QStringLiteral("keepHoldButton")),
@@ -1558,16 +1601,7 @@ void TstUiScreens::reconnectingScreenShowsTheCopyAndStopTryingWorks()
     QVERIFY(main.contains(QStringLiteral("ReconnectingScreen {")));
     QVERIFY(main.contains(QStringLiteral("case \"streaming\":  return streamingComponent")));
 
-    // Stop trying works by keyboard and by mouse.
-    auto* item = qobject_cast<QQuickItem*>(screen.data());
-    QVERIFY(item);
-    QQuickWindow window;
-    window.resize(960, 640);
-    item->setParentItem(window.contentItem());
-    item->setSize(QSizeF(960, 640));
-    window.show();
-    window.requestActivate();
-    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    // Stop trying works by keyboard and by mouse in the real Loader-hosted screen.
     QTest::qWait(50);
 
     auto* buttonItem = qobject_cast<QQuickItem*>(stopButton);
@@ -1579,16 +1613,52 @@ void TstUiScreens::reconnectingScreenShowsTheCopyAndStopTryingWorks()
     // WR-05: no forced focus and no direct slot call. The loaded screen focuses its one action;
     // keyboard Return/keypad Enter and a real mouse click at the visible button must all act.
     QTRY_VERIFY(buttonItem->hasActiveFocus());
-    QTest::keyClick(&window, Qt::Key_Space);
+    QTest::keyClick(hostWindow, Qt::Key_Space);
     QTRY_COMPARE(client.reconnectStops(), 1);
-    QTest::keyClick(&window, Qt::Key_Return);
+    QTest::keyClick(hostWindow, Qt::Key_Return);
     QTRY_COMPARE(client.reconnectStops(), 2);
-    QTest::keyClick(&window, Qt::Key_Enter);
+    QTest::keyClick(hostWindow, Qt::Key_Enter);
     QTRY_COMPARE(client.reconnectStops(), 3);
     const QPoint clickPoint = buttonItem->mapToScene(
         QPointF(buttonItem->width() / 2.0, buttonItem->height() / 2.0)).toPoint();
-    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, clickPoint);
+    QTest::mouseClick(hostWindow, Qt::LeftButton, Qt::NoModifier, clickPoint);
     QTRY_COMPARE(client.reconnectStops(), 4);
+
+    // The picture returning changes the state to `streaming`; the Loader drops the screen.
+    client.setAppState(QStringLiteral("streaming"));
+    QTRY_VERIFY(host->findChild<QObject*>(QStringLiteral("streamingPlaceholder")));
+    QTRY_VERIFY(loader->property("item").value<QObject*>()
+                == host->findChild<QObject*>(QStringLiteral("streamingPlaceholder")));
+}
+
+void TstUiScreens::sessionSegueKeepsTheLauncherOnAReconnectUntilThePictureReturns()
+{
+    // CR-03 / second review: the real SessionSegue does not hide the launcher on the replacement
+    // engine's early connectionStarted while the facade is still `reconnecting`; it hides only
+    // when picture evidence moves the facade to `streaming`, and restores on readyForDeletion.
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    QQmlComponent component(&engine,
+                            QUrl::fromLocalFile(guiDir() + QStringLiteral("/SessionSegue.qml")));
+    QScopedPointer<QObject> segue(component.create());
+    QVERIFY2(segue, qPrintable(component.errorString()));
+
+    FakeShellClient client;
+    client.setAppState(QStringLiteral("reconnecting"));
+    QQuickWindow window;
+    window.resize(960, 640);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    segue->setProperty("window", QVariant::fromValue<QObject*>(&window));
+    segue->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client)));
+
+    QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
+    QVERIFY2(window.isVisible(), "a replacement start must keep the reconnecting shell visible");
+    client.setAppState(QStringLiteral("streaming"));
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isVisible(), 5000);
+    QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
+    QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
 }
 
 namespace {
@@ -6775,12 +6845,27 @@ void TstUiScreens::theWindowSequenceRestoresOnlyAfterTheEngineIsDone()
     // (`\n    }`), which the first version of this pattern got wrong: it required `}` at column
     // zero, so every "body" ran to the end of the file and every assertion about which handler a
     // line lives in was quietly meaningless.
+    // Brace-balanced body scan: CR-03/WR-05 added a conditional hide inside connectionStarted,
+    // so the old first-closing-brace regex stopped before the line it was asserting.
     const auto bodyOf = [&source](const QString& name) -> QString {
-        const QRegularExpression re(
-            QStringLiteral("function\\s+%1\\s*\\([^)]*\\)\\s*\\{(.*?)\\n\\s*\\}").arg(name),
-            QRegularExpression::DotMatchesEverythingOption);
+        const QRegularExpression re(QStringLiteral("function\\s+%1\\s*\\([^)]*\\)\\s*\\{").arg(name));
         const QRegularExpressionMatch match = re.match(source);
-        return match.hasMatch() ? match.captured(1) : QString();
+        if (!match.hasMatch()) {
+            return QString();
+        }
+        const int open = match.capturedEnd() - 1;
+        int depth = 0;
+        for (int i = open; i < source.size(); ++i) {
+            if (source.at(i) == QLatin1Char('{')) {
+                ++depth;
+            } else if (source.at(i) == QLatin1Char('}')) {
+                --depth;
+                if (depth == 0) {
+                    return source.mid(open + 1, i - open - 1);
+                }
+            }
+        }
+        return QString();
     };
 
     // D-01: the hide is on `connectionStarted`, which the engine emits before it creates its SDL
@@ -6809,9 +6894,10 @@ void TstUiScreens::theWindowSequenceRestoresOnlyAfterTheEngineIsDone()
     QVERIFY2(!sessionFinished.contains(QStringLiteral("visible")),
              "D-03: at sessionFinished SDL destruction is still pending, so no restore yet");
 
-    // And there is exactly one of each, so "the window comes back" cannot be satisfied twice or
-    // somewhere unnamed.
-    QCOMPARE(source.count(QStringLiteral("window.visible = false")), 1);
+    // Two hides are intentional after CR-03/WR-05: connectionStarted hides the first stream, and
+    // the appState `streaming` transition hides the launcher only when the reconnecting try has
+    // real picture evidence. The restore stays single.
+    QCOMPARE(source.count(QStringLiteral("window.visible = false")), 2);
     QCOMPARE(source.count(QStringLiteral("window.visible = true")), 1);
 
     // The forwarding handler must not hide or restore behind the named function's back.

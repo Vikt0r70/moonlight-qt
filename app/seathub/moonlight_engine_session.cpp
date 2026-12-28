@@ -38,7 +38,6 @@ bool handleQuitKey()
     return true;
 }
 
-namespace {
 constexpr int kPictureReturnEventCode = 0x53485231;
 int SDLCALL pictureReturnWatch(void* userdata, SDL_Event* event)
 {

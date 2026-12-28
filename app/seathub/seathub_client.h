@@ -18,6 +18,7 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
+#include <QRectF>
 #include <QString>
 #include <QTimer>
 #include <QUrl>
@@ -82,6 +83,11 @@ class SeatHubClient : public QObject
     /// ReconnectingScreen. During the blocking Windows stream start Qt's wait loop excludes user
     /// input; the native message filter compares real mouse clicks with this rectangle.
     Q_PROPERTY(QRectF reconnectStopRect READ reconnectStopRect WRITE setReconnectStopRect NOTIFY reconnectStopRectChanged)
+    /// True only while Stop trying has keyboard focus on the Reconnecting screen; native Return or
+    /// Space during the blocking startup is accepted only then.
+    Q_PROPERTY(bool reconnectStopFocused READ reconnectStopFocused WRITE setReconnectStopFocused NOTIFY reconnectStopFocusedChanged)
+    /// Test seam for display scaling (0 uses the window's own devicePixelRatio).
+    Q_PROPERTY(qreal reconnectStopScaleOverride READ reconnectStopScaleOverride WRITE setReconnectStopScaleOverride NOTIFY reconnectStopScaleOverrideChanged)
 
     /// The engine lifecycle this client drives.
     Q_PROPERTY(SessionLifecycle* session READ session CONSTANT)
@@ -392,6 +398,24 @@ public:
         }
         m_reconnectStopRect = rect;
         emit reconnectStopRectChanged();
+    }
+    bool reconnectStopFocused() const { return m_reconnectStopFocused; }
+    void setReconnectStopFocused(bool focused)
+    {
+        if (m_reconnectStopFocused == focused) {
+            return;
+        }
+        m_reconnectStopFocused = focused;
+        emit reconnectStopFocusedChanged();
+    }
+    qreal reconnectStopScaleOverride() const { return m_reconnectStopScaleOverride; }
+    void setReconnectStopScaleOverride(qreal scale)
+    {
+        if (qFuzzyCompare(m_reconnectStopScaleOverride, scale)) {
+            return;
+        }
+        m_reconnectStopScaleOverride = scale;
+        emit reconnectStopScaleOverrideChanged();
     }
     SessionLifecycle* session() const { return m_session; }
     SettingsBridge* settings() const { return m_settings; }
@@ -794,6 +818,8 @@ public:
 signals:
     void appStateChanged();
     void reconnectStopRectChanged();
+    void reconnectStopFocusedChanged();
+    void reconnectStopScaleOverrideChanged();
     void stageTextChanged();
     void queuePlaceTextChanged();
     void connectStageChanged();
@@ -1229,8 +1255,6 @@ private:
     void finishLostStream();
     /// What follows a finished stream: leave the stream screens and send the one End.
     void finishEndedStream(bool engineEndedForThisAttempt);
-    /// The new stream of a try connected: the drop is over and no End is owed for it.
-    void noteReconnected();
     /// The replacement run supplied picture evidence: finish the return once, on the facade thread.
     void applyPictureReturn();
     /// The first positive picture sample of the replacement run, safe on the render thread.
@@ -1245,11 +1269,9 @@ private:
     /// Clears a pending fresh session read before starting; false while the read is still out.
     bool reconnectReadAllowsStart();
     void vetoReconnectForServerState(bool terminalServerEnded, bool localExpired);
-    void finishReconnectAfterEngineRelease();
     bool reconnectExpired() const;
     /// Starts the try's pairing reads, if `id` is still the waiting try.
     void askForLostPc(quint64 id);
-    void askForLostPcForTag(quint64 id);
     /// The PC answered and proved itself: start the try's one new stream.
     void startFoundStream();
     /// How soon the PC is asked again when it answered under an open End question.
@@ -1907,9 +1929,11 @@ private:
     // begins. A reconnect outcome queued on the old signals after Stop must not fall through into
     // first-play failure routing.
     bool m_reconnectSession = false;
-    quint64 m_reconnectReadSeq = 0;
+    QTimer* m_reconnectReadRetry = nullptr;
     StartupInputFilter* m_startupInputFilter = nullptr;
     QRectF m_reconnectStopRect;
+    bool m_reconnectStopFocused = false;
+    qreal m_reconnectStopScaleOverride = 0.0;
     /// V-OUTBOX (L06): the durable End outbox, and its own re-send pace (V42).
     EndOutbox m_endOutbox;
     /// ADR-0105: the per-Play evidence capsule (mutex-guarded; written from the main thread and

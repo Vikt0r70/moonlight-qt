@@ -30,6 +30,9 @@ Item {
         publishStopRect()
         if (stopTryingButton) {
             stopTryingButton.forceActiveFocus()
+            if (root.client) {
+                root.client.reconnectStopFocused = stopTryingButton.activeFocus
+            }
         }
     }
 
@@ -158,6 +161,9 @@ Item {
             onYChanged: root.publishStopRect()
             onWidthChanged: root.publishStopRect()
             onHeightChanged: root.publishStopRect()
+            onActiveFocusChanged: if (root.client) {
+                root.client.reconnectStopFocused = activeFocus
+            }
 
             function stopTrying() {
                 if (root.client) {

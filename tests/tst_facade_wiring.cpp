@@ -16716,17 +16716,51 @@ private slots:
         QCOMPARE(rig.built, 2);
     }
 
-    void aRealClickOrReturnDuringTheHeldStartupStopsTheTry_data()
+    void aFailedFreshReadAfterAPushIsRetriedInsideTheWindow()
     {
-        QTest::addColumn<bool>("mouse");
-        QTest::newRow("mouse click") << true;
-        QTest::newRow("Return key") << false;
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        client.pairing()->setPollIntervalMs(200);
+        // The first authoritative read after the push fails at the transport. The try must keep
+        // asking on its retry delay instead of waiting for another push or the window end.
+        m_fake->answerSessionReadStatus(0);
+        seathub::g_endChoiceOpen = true;
+        loseTheStream(rig.engine(0), -1);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        // Let the PC answer finish before pushing, so the push is a fresh authoritative read
+        // against an already-found host rather than a race with the pairing poll itself.
+        QTRY_VERIFY_WITH_TIMEOUT(g_warmChecks >= 2, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(pairingRequests() >= 2, 5000);
+        QTest::qWait(50);
+        const int readsBeforePush =
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live"));
+        emit client.sse()->sessionState(sessionIn(QStringLiteral("ACTIVE"), QStringLiteral("s-live")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live")) > readsBeforePush,
+            5000);
+        QVERIFY(rig.engine(1)->runs.isEmpty());
+        const int readsAfterPush =
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live"));
+        m_fake->answerSessionReadStatus(200);
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("ACTIVE"));
+        // Only the retry timer can produce the next read while the End question keeps the engine
+        // off; no second push is sent.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live")) > readsAfterPush,
+            5000);
+        QVERIFY(rig.engine(1)->runs.isEmpty());
+        seathub::g_endChoiceOpen = false;
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 8000);
+        emit rig.engine(1)->connectionStarted();
+        feedOneSample(client);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("streaming"), 5000);
     }
 
-    void aRealClickOrReturnDuringTheHeldStartupStopsTheTry()
+    void theLauncherStaysHiddenWhenTheReplacementPictureComesBack()
     {
-#ifdef Q_OS_WIN
-        QFETCH(bool, mouse);
         QWindow host;
         host.resize(960, 640);
         host.show();
@@ -16734,25 +16768,135 @@ private slots:
         ReconnectRig rig;
         SeatHubClient client;
         client.setHostWindow(&host);
-        client.setProperty("reconnectStopRect", QRectF(10, 10, 120, 50));
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        host.hide();
+        QVERIFY(!host.isVisible());
+        armTheReconnectAnswer();
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->connectionStarted();
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(!host.isVisible());
+        feedOneSample(client);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("streaming"), 5000);
+        // CR-03: the picture return moves the state to streaming, and SessionSegue hides the
+        // launcher; nothing may call show() on it while the engine is playing.
+        QTest::qWait(50);
+        QVERIFY2(!host.isVisible(), "the launcher appeared over the returned stream");
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+    }
+
+    void aLateConnectAfterTheTryWasGivenUpNeverBecomesAStream_data()
+    {
+        QTest::addColumn<QString>("cause");
+        QTest::newRow("30 s startup limit") << QStringLiteral("timeout");
+        QTest::newRow("revoked login") << QStringLiteral("revoked");
+        QTest::newRow("server ended the rental") << QStringLiteral("server_end");
+        QTest::newRow("time limit ran out") << QStringLiteral("expiry");
+    }
+
+    void aLateConnectAfterTheTryWasGivenUpNeverBecomesAStream()
+    {
+        QFETCH(QString, cause);
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        if (cause == QStringLiteral("timeout")) {
+            client.setReconnectStartupBoundMs(25);
+        }
+        rig.engine(1)->duringRun = [&client, &rig, cause]() {
+            if (cause == QStringLiteral("timeout")) {
+                for (int i = 0; i < 30; ++i) {
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    QThread::msleep(2);
+                }
+            } else if (cause == QStringLiteral("revoked")) {
+                emit client.sse()->revoked();
+                for (int i = 0; i < 20; ++i) {
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    QThread::msleep(2);
+                }
+            } else if (cause == QStringLiteral("server_end")) {
+                report(client, sessionIn(QStringLiteral("CANCELLED"), QStringLiteral("s-live")));
+            } else if (cause == QStringLiteral("expiry")) {
+                QMetaObject::invokeMethod(&client, "handleHorizonReached", Qt::DirectConnection);
+            }
+            // The engine's real order: a late connectionStarted arrives before the run ends.
+            emit rig.engine(1)->connectionStarted();
+            feedOneSample(client);
+        };
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QVERIFY2(client.appState() != QStringLiteral("streaming"),
+                 qPrintable(QStringLiteral("late connect after %1 entered streaming").arg(cause)));
+        QVERIFY(client.liveness()->stage() != QStringLiteral("streaming"));
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(client.appState() != QStringLiteral("reconnecting")
+                                     && client.appState() != QStringLiteral("streaming"),
+                                 5000);
+        if (cause == QStringLiteral("server_end")) {
+            QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+            QCOMPARE(endRequests(), 0);
+        } else {
+            QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+        }
+        QCOMPARE(rig.built, 2);
+    }
+
+    void aRealClickOrReturnDuringTheHeldStartupStopsTheTry_data()
+    {
+        QTest::addColumn<bool>("mouse");
+        QTest::addColumn<double>("scale");
+        QTest::newRow("mouse click") << true << 1.0;
+        QTest::newRow("mouse click at 150% scaling") << true << 1.5;
+        QTest::newRow("Return key") << false << 1.0;
+    }
+
+    void aRealClickOrReturnDuringTheHeldStartupStopsTheTry()
+    {
+#ifdef Q_OS_WIN
+        QFETCH(bool, mouse);
+        QFETCH(double, scale);
+        QWindow host;
+        host.resize(960, 640);
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setHostWindow(&host);
+        client.setProperty("reconnectStopRect", QRectF(100, 100, 100, 50));
+        client.setProperty("reconnectStopScaleOverride", scale);
+        client.setProperty("reconnectStopFocused", true);
         beginPictureStream(client, rig);
         QVERIFY(!QTest::currentTestFailed());
         armTheReconnectAnswer();
         const HWND hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(host.winId()));
         QVERIFY(hwnd);
-        rig.engine(1)->duringRun = [&rig, hwnd, mouse]() {
+        rig.engine(1)->duringRun = [&rig, hwnd, mouse, scale]() {
             // CR-07: post a real native click/key message while the engine's blocking startup owns
-            // the GUI thread; the adapter's native filter must see it before Qt drops user input.
+            // the GUI thread. The engine pumps exactly this way: ExcludeUserInputEvents, never
+            // AllEvents/qWait.
             if (mouse) {
-                PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 20));
-                PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(20, 20));
+                const int x = static_cast<int>(120 * scale);
+                const int y = static_cast<int>(120 * scale);
+                PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+                PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
             } else {
                 PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
                 PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0);
             }
             for (int i = 0; i < 100 && rig.engine(1)->interrupts.load() == 0; ++i) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
-                QTest::qWait(5);
+                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                QCoreApplication::sendPostedEvents();
+                QThread::msleep(2);
             }
         };
         loseTheStream(rig.engine(0), -1);

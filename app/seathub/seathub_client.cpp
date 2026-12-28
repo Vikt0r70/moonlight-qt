@@ -51,12 +51,19 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <windowsx.h>
+#pragma comment(lib, "user32.lib")
 #endif
 
-// CR-07: the engine's Windows connection wait pumps Qt events with ExcludeUserInputEvents, so a
-// real Stop trying click or Return press during the blocking replacement start never reaches Qt.
-// This filter sees the native messages before Qt drops them and records the Stop at once.
-class StartupInputFilter : public QObject, public QAbstractNativeEventFilter
+// CR-07: the engine's Windows connection wait pumps Qt events with ExcludeUserInputEvents, so Qt
+// sets a real Stop click/key aside before any Qt native event filter sees it. A thread-local
+// WH_GETMESSAGE hook (installed on the GUI thread only for the blocking start) sees the message
+// while PeekMessage retrieves it and swallows it. Mouse coordinates in the MSG are physical
+// pixels; the QML rectangle is logical, so compare after applying the window's devicePixelRatio.
+#ifdef Q_OS_WIN
+static thread_local class StartupInputFilter* g_activeStartupInputFilter = nullptr;
+#endif
+
+class StartupInputFilter : public QObject
 {
 public:
     explicit StartupInputFilter(SeatHubClient* client, QObject* parent = nullptr)
@@ -64,38 +71,97 @@ public:
     {
     }
 
-    bool nativeEventFilter(const QByteArray& eventType, void* message, qintptr* result) override
+    ~StartupInputFilter() override
     {
-        Q_UNUSED(result);
+        uninstall();
+    }
+
+    bool install()
+    {
+#ifdef Q_OS_WIN
+        if (m_hook) {
+            return true;
+        }
         if (!m_client) {
             return false;
         }
-#ifdef Q_OS_WIN
-        if (eventType == "windows_generic_MSG" || eventType == "windows_dispatcher_MSG") {
-            MSG* msg = static_cast<MSG*>(message);
-            if (m_client->startupStopArmed()
-                && m_client->startupInputBelongsToHostWindow(reinterpret_cast<quintptr>(msg->hwnd))) {
-                if (msg->message == WM_LBUTTONDOWN) {
-                    const QPointF point(GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam));
-                    if (m_client->m_reconnectStopRect.contains(point)) {
-                        m_client->requestStopDuringStartup();
-                        return true;
-                    }
-                } else if (msg->message == WM_KEYDOWN
-                           && (msg->wParam == VK_RETURN || msg->wParam == VK_SPACE)) {
-                    m_client->requestStopDuringStartup();
-                    return true;
-                }
-            }
+        g_activeStartupInputFilter = this;
+        m_hook = SetWindowsHookExW(WH_GETMESSAGE, &StartupInputFilter::getMessageProc, nullptr,
+                                   GetCurrentThreadId());
+        if (!m_hook) {
+            g_activeStartupInputFilter = nullptr;
+            return false;
         }
+        return true;
 #else
-        Q_UNUSED(eventType);
-        Q_UNUSED(message);
-#endif
         return false;
+#endif
+    }
+
+    void uninstall()
+    {
+#ifdef Q_OS_WIN
+        if (m_hook) {
+            UnhookWindowsHookEx(m_hook);
+            m_hook = nullptr;
+        }
+        if (g_activeStartupInputFilter == this) {
+            g_activeStartupInputFilter = nullptr;
+        }
+#endif
     }
 
 private:
+#ifdef Q_OS_WIN
+    static LRESULT CALLBACK getMessageProc(int code, WPARAM wParam, LPARAM lParam)
+    {
+        StartupInputFilter* filter = g_activeStartupInputFilter;
+        if (code == HC_ACTION && filter && filter->handleMessage(
+                reinterpret_cast<MSG*>(lParam))) {
+            return 1;
+        }
+        return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+
+    bool handleMessage(MSG* msg)
+    {
+        if (!m_client || !msg || !m_client->startupStopArmed()
+            || !m_client->startupInputBelongsToHostWindow(
+                reinterpret_cast<quintptr>(msg->hwnd))) {
+            return false;
+        }
+        if (msg->message == WM_LBUTTONDOWN || msg->message == WM_LBUTTONUP) {
+            qreal dpr = m_client->m_reconnectStopScaleOverride;
+            if (dpr <= 0.0 && m_client->m_hostWindow) {
+                dpr = m_client->m_hostWindow->devicePixelRatio();
+            }
+            if (dpr <= 0.0) {
+                dpr = 1.0;
+            }
+            const QRectF logical = m_client->m_reconnectStopRect;
+            const QRectF physical(logical.x() * dpr, logical.y() * dpr,
+                                  logical.width() * dpr, logical.height() * dpr);
+            const QPointF point(GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam));
+            if (physical.contains(point)) {
+                if (msg->message == WM_LBUTTONDOWN) {
+                    m_client->requestStopDuringStartup();
+                }
+                return true;
+            }
+        } else if ((msg->message == WM_KEYDOWN || msg->message == WM_KEYUP)
+                   && (msg->wParam == VK_RETURN || msg->wParam == VK_SPACE)) {
+            if (m_client->reconnectStopFocused()) {
+                if (msg->message == WM_KEYDOWN) {
+                    m_client->requestStopDuringStartup();
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    HHOOK m_hook = nullptr;
+#endif
     QPointer<SeatHubClient> m_client;
 };
 
@@ -655,9 +721,17 @@ SeatHubClient::SeatHubClient(QObject* parent)
     connect(m_startupBoundTimer, &QTimer::timeout, this, &SeatHubClient::abandonReconnectStartup);
 
     m_startupInputFilter = new StartupInputFilter(this, this);
-    if (QCoreApplication* application = QCoreApplication::instance()) {
-        application->installNativeEventFilter(m_startupInputFilter);
-    }
+    m_reconnectReadRetry = new QTimer(this);
+    m_reconnectReadRetry->setSingleShot(false);
+    connect(m_reconnectReadRetry, &QTimer::timeout, this, [this]() {
+        if (m_appState == QLatin1String(kStateReconnecting)
+            && m_reconnect.state() == seathub::StreamReconnect::State::Waiting
+            && m_reconnectPcFound && m_reconnectReadPending) {
+            onClientThread(m_pairing, [this]() { m_pairing->pollNow(); });
+        } else {
+            m_reconnectReadRetry->stop();
+        }
+    });
 
     // V-COUNTDOWN: one tick per second keeps the held-retry and live-retry countdowns moving while
     // either is pending; it is stopped the moment neither is.
@@ -1034,9 +1108,7 @@ SeatHubClient::SeatHubClient(QObject* parent)
 SeatHubClient::~SeatHubClient()
 {
     if (m_startupInputFilter) {
-        if (QCoreApplication* application = QCoreApplication::instance()) {
-            application->removeNativeEventFilter(m_startupInputFilter);
-        }
+        m_startupInputFilter->uninstall();
         delete m_startupInputFilter;
         m_startupInputFilter = nullptr;
     }
@@ -1300,6 +1372,12 @@ void SeatHubClient::beginSession(const QString& sessionId)
     m_serverGraceDeadline = QDateTime();
     m_reconnectDeadlineLocal = QDateTime();
     m_reconnectReadPending = false;
+    if (m_reconnectReadRetry) {
+        m_reconnectReadRetry->stop();
+    }
+    if (m_startupInputFilter) {
+        m_startupInputFilter->uninstall();
+    }
     m_reconnectPcFound = false;
     m_reconnectSession = false;
     m_tryAbandoned.store(false, std::memory_order_relaxed);
@@ -5792,9 +5870,11 @@ void SeatHubClient::handleConnectionStarted()
         m_session->interrupt();
         return;
     }
-    // CR-03/CR-05/CR-07/CR-08: a stopped, abandoned or server-ended replacement start cannot
-    // become a stream; reject it before the picture tap or any state change is installed.
-    if (m_reconnect.state() == seathub::StreamReconnect::State::Starting
+    // CR-03/CR-05/CR-07/CR-08 and second-review CR-02: a stopped, abandoned or server-ended
+    // replacement start cannot become a stream, whatever the reconnect state says now (giving up
+    // calls m_reconnect.finish(), so the state is already Idle). Reject it before the picture tap
+    // or any state change is installed.
+    if (m_appState != QLatin1String(kStateStreaming)
         && (m_startupStopRequested.load(std::memory_order_relaxed)
             || m_tryAbandoned.load(std::memory_order_relaxed)
             || m_reconnectAbandoned.load(std::memory_order_relaxed) || m_sessionEnded)) {
@@ -6018,16 +6098,28 @@ void SeatHubClient::handleReadyForDeletion()
         m_updates->sessionFinished();
         return;
     }
-    if (m_reconnectAbandoned.load(std::memory_order_relaxed)
-        || m_reconnect.state() != seathub::StreamReconnect::State::Idle) {
+    const bool abandoned = m_reconnectAbandoned.exchange(false, std::memory_order_relaxed)
+                           || m_tryAbandoned.exchange(false, std::memory_order_relaxed);
+    if (abandoned || m_reconnect.state() != seathub::StreamReconnect::State::Idle) {
         // The try's one new engine finished without ever connecting (or after Stop/refusal/timeout
-        // abandoned it). Its release is the single point where the pending drop finishes.
+        // abandoned it). Its release is the single point where the pending drop finishes, even if
+        // a late rejected connection changed the visible state away from `reconnecting`.
+        if (m_startupInputFilter) {
+            m_startupInputFilter->uninstall();
+        }
+        if (m_reconnectReadRetry) {
+            m_reconnectReadRetry->stop();
+        }
         releaseEngineSession();
         if (engineEndedForThisAttempt) {
             m_engineSessionId.clear();
         }
-        m_reconnectAbandoned.store(false, std::memory_order_relaxed);
-        finishLostStream();
+        if (m_appState == QLatin1String(kStateReconnecting)) {
+            finishLostStream();
+        } else if (m_lostEnd.saved) {
+            seathub::dismissEndChoice();
+            finishEndedStream(false);
+        }
         return;
     }
     if (engineEndedForThisAttempt && m_streamStarted && startReconnectIfLost()) {
@@ -6101,6 +6193,10 @@ bool SeatHubClient::startReconnectIfLost()
 
     qCInfo(seathubClient) << "connection lost with code" << code << "- looking for the PC again";
     m_hostDeferredForQuestion = false;
+    m_reconnectReadPending = false;
+    if (m_reconnectReadRetry) {
+        m_reconnectReadRetry->stop();
+    }
     const quint64 id = m_reconnect.begin();
     m_reconnectWindow->start(m_reconnectWindowMs);
     setAppState(QString::fromLatin1(kStateReconnecting));
@@ -6138,22 +6234,6 @@ void SeatHubClient::askForLostPc(quint64 id)
     });
 }
 
-void SeatHubClient::askForLostPcForTag(quint64 id)
-{
-    if (!m_reconnect.current(id)
-        || m_reconnect.state() != seathub::StreamReconnect::State::Waiting) {
-        return;
-    }
-    if (reconnectExpired()) {
-        finishLostStream();
-        return;
-    }
-    const QString sessionId = m_sessionId;
-    onClientThread(m_pairing, [this, sessionId, id]() {
-        m_pairing->startReconnect(sessionId, id);
-    });
-}
-
 bool SeatHubClient::claimEnd()
 {
     if (!m_teardownGuard.markStarted()) {
@@ -6172,6 +6252,12 @@ void SeatHubClient::cancelReconnect()
     m_reconnect.finish();
     m_reconnectWindow->stop();
     m_startupBoundTimer->stop();
+    if (m_reconnectReadRetry) {
+        m_reconnectReadRetry->stop();
+    }
+    if (m_startupInputFilter) {
+        m_startupInputFilter->uninstall();
+    }
     cancelPairingBeforeJournalClose(m_pairing);
     // Given up while the try's stream is still starting: stop it. Its own end releases it.
     if (m_session->active()) {
@@ -6190,9 +6276,17 @@ void SeatHubClient::stopReconnect()
         && m_session && m_session->active()) {
         // CR-08: the replacement engine is still on the stack. Invalidate its success now and keep
         // the rental blocked (Home, updater, liveness) until its `readyForDeletion` releases it.
+        m_returnAwaitingPicture.store(false, std::memory_order_acq_rel);
+        m_returnPictureRecorded.store(false, std::memory_order_relaxed);
         m_tryAbandoned.store(true, std::memory_order_relaxed);
         m_reconnectAbandoned.store(true, std::memory_order_relaxed);
         m_startupStopRequested.store(true, std::memory_order_relaxed);
+        if (m_reconnectReadRetry) {
+            m_reconnectReadRetry->stop();
+        }
+        if (m_startupInputFilter) {
+            m_startupInputFilter->uninstall();
+        }
         m_reconnect.finish();
         m_reconnectWindow->stop();
         m_startupBoundTimer->stop();
@@ -6288,9 +6382,6 @@ void SeatHubClient::applyPictureReturn()
     setEngineEndMessage(QString());
     m_lastFailedStep = m_stepBeforeDrop;
     setAppState(QString::fromLatin1(kStateStreaming));
-    if (m_hostWindow && m_session && m_session->upstreamSession()) {
-        m_hostWindow->show();
-    }
 }
 
 void SeatHubClient::finishLostStream()
@@ -6301,9 +6392,17 @@ void SeatHubClient::finishLostStream()
     if (m_reconnect.state() == seathub::StreamReconnect::State::Starting
         && m_session && m_session->active()) {
         // CR-08: the engine is still starting. Invalidate success and let its release finish once.
+        m_returnAwaitingPicture.store(false, std::memory_order_acq_rel);
+        m_returnPictureRecorded.store(false, std::memory_order_relaxed);
         m_tryAbandoned.store(true, std::memory_order_relaxed);
         m_reconnectAbandoned.store(true, std::memory_order_relaxed);
         m_startupStopRequested.store(true, std::memory_order_relaxed);
+        if (m_reconnectReadRetry) {
+            m_reconnectReadRetry->stop();
+        }
+        if (m_startupInputFilter) {
+            m_startupInputFilter->uninstall();
+        }
         m_reconnect.finish();
         m_reconnectWindow->stop();
         m_startupBoundTimer->stop();
@@ -6314,21 +6413,6 @@ void SeatHubClient::finishLostStream()
     cancelReconnect();
     seathub::dismissEndChoice();
     finishEndedStream(false);
-}
-
-void SeatHubClient::noteReconnected()
-{
-    // Kept as the single GUI-side completion; picture evidence calls the thread-safe helper above.
-    applyPictureReturn();
-}
-
-void SeatHubClient::finishReconnectAfterEngineRelease()
-{
-    if (m_appState == QLatin1String(kStateReconnecting)) {
-        cancelReconnect();
-        seathub::dismissEndChoice();
-        finishEndedStream(false);
-    }
 }
 
 void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
@@ -6723,6 +6807,9 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         return;
     }
     m_reconnectReadPending = false;
+    if (m_reconnectReadRetry) {
+        m_reconnectReadRetry->stop();
+    }
     QDateTime sessionGrace = QDateTime::fromString(session.graceDeadlineAt, Qt::ISODateWithMs);
     if (!sessionGrace.isValid()) {
         sessionGrace = QDateTime::fromString(session.graceDeadlineAt, Qt::ISODate);
@@ -7191,9 +7278,11 @@ void SeatHubClient::handleSseSessionState(const SessionInfo& session)
             return;
         }
         m_reconnectReadPending = true;
-        ++m_reconnectReadSeq;
         if (m_reconnectPcFound) {
             QTimer::singleShot(0, this, [this]() { startFoundStream(); });
+            if (m_reconnectReadRetry && m_pairing) {
+                m_reconnectReadRetry->start(qMax(1, m_pairing->pollIntervalMs()));
+            }
         }
     }
     onClientThread(m_pairing, [this]() { m_pairing->pollNow(); });
@@ -7564,6 +7653,9 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
 
     if (m_appState == QLatin1String(kStateReconnecting)) {
         m_reconnectPcFound = true;
+        if (m_reconnectReadPending && m_reconnectReadRetry && m_pairing) {
+            m_reconnectReadRetry->start(qMax(1, m_pairing->pollIntervalMs()));
+        }
         startFoundStream();
         return;
     }
@@ -7694,8 +7786,17 @@ void SeatHubClient::startFoundStream()
     m_engineFailed = false;
     seathub::PortTestRelay::reset();
 
+    if (m_reconnectReadRetry) {
+        m_reconnectReadRetry->stop();
+    }
     m_engineSessionId = m_sessionId;
+    if (m_startupInputFilter) {
+        m_startupInputFilter->install();
+    }
     if (!m_session->start(m_hostWindow)) {
+        if (m_startupInputFilter) {
+            m_startupInputFilter->uninstall();
+        }
         m_engineSessionId.clear();
         m_startupBoundTimer->stop();
         m_returnAwaitingPicture.store(false, std::memory_order_relaxed);
