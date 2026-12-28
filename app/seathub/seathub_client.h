@@ -65,15 +65,23 @@
 #include "token_store.h"
 #include "update_feed_client.h"
 
+class StartupInputFilter;
+
 class SeatHubClient : public QObject
 {
     Q_OBJECT
+    friend class StartupInputFilter;
 
     /// One of: "restoring" | "signed_out" | "home" | "connecting" | "streaming" | "error" (D-35).
     /// "restoring" is the state the client is constructed in: the stored credential is being read
     /// and confirmed (`restoreSession()`), and the view shows the restore splash - never the
     /// sign-in form - until that resolves to "home" or "signed_out".
     Q_PROPERTY(QString appState READ appState NOTIFY appStateChanged)
+
+    /// The Stop trying control's rectangle, in window coordinates, published by
+    /// ReconnectingScreen. During the blocking Windows stream start Qt's wait loop excludes user
+    /// input; the native message filter compares real mouse clicks with this rectangle.
+    Q_PROPERTY(QRectF reconnectStopRect READ reconnectStopRect WRITE setReconnectStopRect NOTIFY reconnectStopRectChanged)
 
     /// The engine lifecycle this client drives.
     Q_PROPERTY(SessionLifecycle* session READ session CONSTANT)
@@ -376,6 +384,15 @@ public:
     ~SeatHubClient() override;
 
     QString appState() const { return m_appState; }
+    QRectF reconnectStopRect() const { return m_reconnectStopRect; }
+    void setReconnectStopRect(const QRectF& rect)
+    {
+        if (m_reconnectStopRect == rect) {
+            return;
+        }
+        m_reconnectStopRect = rect;
+        emit reconnectStopRectChanged();
+    }
     SessionLifecycle* session() const { return m_session; }
     SettingsBridge* settings() const { return m_settings; }
     UpdateFeedClient* updates() const { return m_updates; }
@@ -502,6 +519,7 @@ public:
 
     /// Test seam: how long one reconnect try runs (`STREAM_RECONNECT_WINDOW_SECONDS` by default).
     void setReconnectWindowMs(int milliseconds) { m_reconnectWindowMs = milliseconds; }
+    void setReconnectStartupBoundMs(int milliseconds) { m_startupBoundMs = milliseconds; }
 
     /// CUST-22 / ADR-0176: every deliberate exit asks one question first. The in-stream Q key, the
     /// End action and closing the RentaPC window route here; the answer is saved with the End and
@@ -775,6 +793,7 @@ public:
 
 signals:
     void appStateChanged();
+    void reconnectStopRectChanged();
     void stageTextChanged();
     void queuePlaceTextChanged();
     void connectStageChanged();
@@ -1212,12 +1231,33 @@ private:
     void finishEndedStream(bool engineEndedForThisAttempt);
     /// The new stream of a try connected: the drop is over and no End is owed for it.
     void noteReconnected();
+    /// The replacement run supplied picture evidence: finish the return once, on the facade thread.
+    void applyPictureReturn();
+    /// The first positive picture sample of the replacement run, safe on the render thread.
+    void noteReturnPictureOnAnyThread();
+    /// Abandons a try that is inside the blocking engine start: records the stop, rejects any late
+    /// success, interrupts the engine, and keeps the rental blocked until `readyForDeletion`.
+    void abandonReconnectStartup();
+    /// Called by the native input filter while the replacement start blocks the facade thread.
+    void requestStopDuringStartup();
+    bool startupStopArmed() const;
+    bool startupInputBelongsToHostWindow(quintptr nativeHwnd) const;
+    /// Clears a pending fresh session read before starting; false while the read is still out.
+    bool reconnectReadAllowsStart();
+    void vetoReconnectForServerState(bool terminalServerEnded, bool localExpired);
+    void finishReconnectAfterEngineRelease();
+    bool reconnectExpired() const;
     /// Starts the try's pairing reads, if `id` is still the waiting try.
     void askForLostPc(quint64 id);
+    void askForLostPcForTag(quint64 id);
     /// The PC answered and proved itself: start the try's one new stream.
     void startFoundStream();
     /// How soon the PC is asked again when it answered under an open End question.
     static constexpr int kReconnectQuestionRecheckMs = 1000;
+    /// Last-resort cap on one replacement engine start (plan's 30 s startup allowance).
+    static constexpr int kReconnectStartupBoundMs = 30000;
+    void handleReconnectPairingCompleted(quint64 tag, const QString& clientUuid);
+    void handleReconnectPairingFailed(quint64 tag, const SeatHubFailure& failure);
 
 
     /// D-05/C4/C7: shared by `retry()` and `start()` - a session still attached here that never
@@ -1824,6 +1864,7 @@ private:
     seathub::StreamReconnect m_reconnect;
     QTimer* m_reconnectWindow = nullptr;
     int m_reconnectWindowMs = seathub::STREAM_RECONNECT_WINDOW_SECONDS * 1000;
+    int m_startupBoundMs = kReconnectStartupBoundMs;
     bool m_hostDeferredForQuestion = false;
     std::atomic<bool> m_runPictureShown{false};
     std::atomic<bool> m_quitBeforeCode{false};
@@ -1841,6 +1882,34 @@ private:
         EndReport report;
     };
     LostStreamEnd m_lostEnd;
+    /// The End record a picture return must retire, shared with the render thread that sees the
+    /// first real picture while the facade thread is blocked in the engine loop.
+    struct ReturnEndCleanup
+    {
+        bool durable = false;
+        EndOutbox::Entry entry;
+    };
+    std::mutex m_returnEndMutex;
+    std::shared_ptr<ReturnEndCleanup> m_returnEnd;
+    std::atomic<bool> m_returnAwaitingPicture{false};
+    std::atomic<bool> m_returnPictureRecorded{false};
+    std::atomic<bool> m_tryAbandoned{false};
+    std::atomic<bool> m_reconnectAbandoned{false};
+    std::atomic<bool> m_startupStopRequested{false};
+    QTimer* m_startupBoundTimer = nullptr;
+    bool m_horizonExpired = false;
+    QDateTime m_serverGraceDeadline;
+    QDateTime m_reconnectDeadlineLocal;
+    bool m_reconnectReadPending = false;
+    bool m_reconnectPcFound = false;
+    bool m_pairingOutcomeFromReconnect = false;
+    // WR-02: true from the moment a lost stream starts looking for its PC until the next Play
+    // begins. A reconnect outcome queued on the old signals after Stop must not fall through into
+    // first-play failure routing.
+    bool m_reconnectSession = false;
+    quint64 m_reconnectReadSeq = 0;
+    StartupInputFilter* m_startupInputFilter = nullptr;
+    QRectF m_reconnectStopRect;
     /// V-OUTBOX (L06): the durable End outbox, and its own re-send pace (V42).
     EndOutbox m_endOutbox;
     /// ADR-0105: the per-Play evidence capsule (mutex-guarded; written from the main thread and

@@ -79,6 +79,10 @@
 #include <QTimer>
 #include <QUrlQuery>
 #include <QWindow>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#pragma comment(lib, "user32.lib")
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -15743,6 +15747,15 @@ private slots:
         QVERIFY(savedEndOnDisk());
 
         emit rig.engine(1)->connectionStarted();
+        // CR-01: connectionStarted is not a picture. Until this run renders a frame, the drop stays
+        // pending, the saved End is kept, and no clean streaming state/liveness is reported.
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(savedEndOnDisk());
+        QVERIFY(!client.hasSavedEnd());
+        QCOMPARE(client.liveness()->stage(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
+        QVERIFY(client.liveness()->hasEngineError());
+
         feedOneSample(client);
         QCOMPARE(client.appState(), QStringLiteral("streaming"));
         QCOMPARE(client.attachedSessionId(), QStringLiteral("s-live"));
@@ -15801,7 +15814,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
         QCOMPARE(rig.built, 1);
         QCOMPARE(pairingRequests(), 2);
-        QVERIFY(!savedEndOnDisk());
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
         QVERIFY(!client.hasSavedEnd());
         letTheQueueRun();
         QCOMPARE(endRequests(), 1);
@@ -15993,10 +16006,12 @@ private slots:
         QCOMPARE(protectedEndRequests(), 0);
         QVERIFY(seathub::g_endChoiceAnswer != nullptr);
         seathub::g_endChoiceOpen = false;
-        seathub::g_endChoiceAnswer(EndChoiceAnswer{false, -1, false});
+        QVERIFY(seathub::g_showEndChoiceActive);
+        seathub::g_endChoiceAnswer(
+            EndChoiceAnswer{false, -1, seathub::g_showEndChoiceActive});
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
-        QTRY_COMPARE_WITH_TIMEOUT(protectedEndRequests(), 1, 5000);
-        QCOMPARE(endRequests(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QCOMPARE(protectedEndRequests(), 0);
         QCOMPARE(rig.built, 1);
         QVERIFY(seathub::g_dismissEndChoiceCalls >= 1);
     }
@@ -16009,8 +16024,10 @@ private slots:
         QVERIFY(!QTest::currentTestFailed());
         armTheReconnectAnswer();
         FakeEngineSession* engine = rig.engine(0);
+        // WR-08: production loss order, with the terminal answer injected before release.
         emit engine->displayLaunchError(QStringLiteral("Connection terminated"));
         emitConnectionTerminated(-1);
+        emit engine->sessionFinished(0);
         report(client, sessionIn(QStringLiteral("CANCELLED"), QStringLiteral("s-live")));
         emit engine->readyForDeletion();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
@@ -16027,8 +16044,10 @@ private slots:
         QVERIFY(!QTest::currentTestFailed());
         armTheReconnectAnswer();
         FakeEngineSession* engine = rig.engine(0);
+        // WR-08: production loss order; revocation queued before the engine's release.
         emit engine->displayLaunchError(QStringLiteral("Connection terminated"));
         emitConnectionTerminated(-1);
+        emit engine->sessionFinished(0);
         emit client.sse()->revoked();
         emit engine->readyForDeletion();
         QTRY_VERIFY_WITH_TIMEOUT(client.appState() != QStringLiteral("reconnecting")
@@ -16052,6 +16071,152 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
         QCOMPARE(rig.built, 1);
+    }
+
+    void aTimeLimitBetweenTheLossCodeAndEngineReleaseIsNotReconnected()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        FakeEngineSession* engine = rig.engine(0);
+        // CR-04: expiry fires after the loss code and before the engine releases; it must latch
+        // and stop the pending return from reopening the search.
+        emit engine->displayLaunchError(QStringLiteral("Connection terminated"));
+        emitConnectionTerminated(-1);
+        emit engine->sessionFinished(0);
+        QMetaObject::invokeMethod(&client, "handleHorizonReached", Qt::DirectConnection);
+        emit engine->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QCOMPARE(rig.built, 1);
+        QCOMPARE(pairingRequests(), 1);
+    }
+
+    void theReplacementEnginesStageFailureEndsHomeWithOneEnd()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        loseTheStream(rig.engine(0), -1);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        // CR-02: Moonlight reports a connection-stage failure and then releases the engine. The
+        // player must land on Home with one End, not on the first-play error screen with a
+        // stranded End and active reporting.
+        emit rig.engine(1)->stageFailed(QStringLiteral("connect"), -1, QString());
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+        QCOMPARE(rig.built, 2);
+        QCOMPARE(pairingRequests(), 2);
+        QVERIFY(!client.liveness()->hasEngineError() || client.liveness()->stage() != QStringLiteral("streaming"));
+    }
+
+    void aTerminalPushDuringTheReplacementStartVetoesTheReturn()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        rig.engine(1)->duringRun = [&client, &rig]() {
+            // CR-03: the server ends the rental while the replacement engine is starting.
+            emit rig.engine(1)->sessionFinished(0);
+            report(client, sessionIn(QStringLiteral("CANCELLED"), QStringLiteral("s-live")));
+            emit rig.engine(1)->readyForDeletion();
+        };
+        loseTheStream(rig.engine(0), -1);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+        QCOMPARE(endRequests(), 0);
+        QCOMPARE(rig.built, 2);
+        QVERIFY(rig.engine(1)->interrupts.load() >= 1);
+    }
+
+    void aSignOutDuringTheReplacementStartDoesNotReturnToPlay()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        rig.engine(1)->duringRun = [&client, &rig]() {
+            emit rig.engine(1)->sessionFinished(0);
+            emit client.sse()->revoked();
+        };
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(client.appState() != QStringLiteral("reconnecting")
+                                     && client.appState() != QStringLiteral("streaming"),
+                                 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+        QCOMPARE(rig.built, 2);
+    }
+
+    void theQuestionOpenedDuringAReplacementStartUsesTheRentalsActiveTerms()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        rig.engine(1)->duringRun = [&client]() {
+            // CR-09: while the replacement is attached/starting, its own run flag is fresh false;
+            // the rental's started fact must still route Q/X to the active question.
+            client.requestEndChoice(nullptr);
+        };
+        loseTheStream(rig.engine(0), -1);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QTRY_COMPARE(rig.engine(1)->confirmedActiveRequests.load(), 1);
+        QCOMPARE(rig.engine(1)->endChoiceRequests.load(), 0);
+        client.stopReconnect();
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+    }
+
+    void stoppingTheTryThenDeliveringItsFailureDoesNotReplaceHome()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerPairing(0, QByteArray());
+        loseTheStream(rig.engine(0), -1);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        client.stopReconnect();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        // WR-02: the pairing failure queued from the cancelled reconnect arrives after Stop.
+        emit client.pairing()->pairingFailed(SeatHubFailure::generic());
+        letTheQueueRun();
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(endRequests(), 1);
+    }
+
+    void signingOutDuringTheWaitSendsTheSavedEndOnce()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerPairing(0, QByteArray());
+        loseTheStream(rig.engine(0), -1);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(savedEndOnDisk());
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+        letTheQueueRun();
+        QCOMPARE(endRequests(), 1);
     }
 
     void aQuitEventLoggedFirstIsNotReconnected()
@@ -16160,7 +16325,13 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
         emit rig.engine(1)->connectionStarted();
-        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+        // CR-01: no rendered frame means no return. The drop stays pending, the original End is
+        // kept and no streaming state is reported.
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(savedEndOnDisk());
+        QVERIFY(!client.hasSavedEnd());
+        QCOMPARE(client.liveness()->stage(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
         loseTheStream(rig.engine(1), -1);
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
@@ -16271,17 +16442,24 @@ private slots:
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
         QVERIFY(client.requestShellClose(nullptr));
         QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+        // WR-04: an active rental's question draws the active terms; the answer the dialog sends
+        // carries the terms it displayed. This test previously injected `activeTerms=false` and
+        // checked the Protected route, which let a broken active Hold replay pass.
+        QVERIFY(seathub::g_showEndChoiceActive);
         seathub::g_endChoiceOpen = true;
-        seathub::g_endChoiceAnswer(EndChoiceAnswer{hold, hold ? 30 : -1, false});
+        seathub::g_endChoiceAnswer(
+            EndChoiceAnswer{hold, hold ? 30 : -1, seathub::g_showEndChoiceActive});
         seathub::g_endChoiceOpen = false;
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
-        QTRY_COMPARE_WITH_TIMEOUT(protectedEndRequests(), 1, 5000);
-        QCOMPARE(endRequests(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QCOMPARE(protectedEndRequests(), 0);
         QCOMPARE(rig.built, 1);
         QVERIFY(rig.engine(1)->runs.isEmpty());
         QVERIFY(seathub::g_dismissEndChoiceCalls >= 1);
         const QJsonObject body =
-            QJsonDocument::fromJson(lastProtectedEndBody()).object();
+            QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end")))
+                .object();
+        QCOMPARE(body.value(QStringLiteral("active_end_confirmed")).toBool(), true);
         QCOMPARE(body.value(QStringLiteral("hold")).toBool(), hold);
         if (hold) {
             QVERIFY(body.contains(QStringLiteral("hold_minutes")));
@@ -16290,7 +16468,8 @@ private slots:
         letTheQueueRun();
         QCOMPARE(rig.built, 1);
         QVERIFY(rig.engine(1)->runs.isEmpty());
-        QCOMPARE(protectedEndRequests(), 1);
+        QCOMPARE(endRequests(), 1);
+        QCOMPARE(protectedEndRequests(), 0);
     }
 
     void theWindowEndingWhileTheEndQuestionIsOpenClosesItAndSendsOneEnd()
@@ -16382,77 +16561,95 @@ private slots:
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
         QVERIFY(client.requestShellClose(nullptr));
         QCOMPARE(seathub::g_showEndChoiceCalls, 1);
+        QVERIFY(seathub::g_showEndChoiceActive);
         seathub::g_endChoiceOpen = true;
-        seathub::g_endChoiceAnswer(EndChoiceAnswer{true, 30, false});
+        seathub::g_endChoiceAnswer(
+            EndChoiceAnswer{true, 30, seathub::g_showEndChoiceActive});
         seathub::g_endChoiceOpen = false;
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
-        QTRY_COMPARE_WITH_TIMEOUT(protectedEndRequests(), 1, 5000);
-        QCOMPARE(endRequests(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QCOMPARE(protectedEndRequests(), 0);
         QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 5000);
         QVERIFY(client.hasSavedEnd());
-        // The network returns: the Hold is delivered and confirmed, with no further sends.
-        m_fake->answerEnd(200);
-        client.onNetworkBack();
         const QString outboxFile =
             QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-live.protected"));
+        QVERIFY(QFile::exists(outboxFile));
+        // The network returns: the active Hold is delivered and confirmed, with no further sends.
+        m_fake->answerEnd(200);
+        client.onNetworkBack();
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(outboxFile), 10000);
         QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 10000);
-        const int confirmedCount = protectedEndRequests();
-        QVERIFY(confirmedCount >= 1);
         const QList<QByteArray> bodies =
-            m_fake->bodiesFor(QStringLiteral("/api/sessions/s-live/end-before-stream"));
-        QVERIFY(!bodies.isEmpty());
+            m_fake->bodiesFor(QStringLiteral("/api/sessions/s-live/end"));
+        QVERIFY(bodies.size() >= 2);
         for (const QByteArray& raw : bodies) {
             const QJsonObject body = QJsonDocument::fromJson(raw).object();
+            QCOMPARE(body.value(QStringLiteral("active_end_confirmed")).toBool(), true);
             QCOMPARE(body.value(QStringLiteral("hold")).toBool(), true);
             QCOMPARE(body.value(QStringLiteral("hold_minutes")).toInt(), 30);
         }
+        const int confirmedCount = bodies.size();
         letTheQueueRun();
-        QCOMPARE(protectedEndRequests(), confirmedCount);
-        QCOMPARE(endRequests(), 0);
+        QCOMPARE(m_fake->bodiesFor(QStringLiteral("/api/sessions/s-live/end")).size(),
+                 confirmedCount);
+        QCOMPARE(protectedEndRequests(), 0);
         QVERIFY(!client.hasSavedEnd());
     }
 
     void anUndeletableSavedEndIsNotSentWhileTheRentalRunsAndTheLaterEndStillGoesOnce()
     {
-        ReconnectRig rig;
-        SeatHubClient client;
-        beginPictureStream(client, rig);
-        QVERIFY(!QTest::currentTestFailed());
-        m_fake->answerPairing(0, QByteArray());
-        loseTheStream(rig.engine(0), -1);
-        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
-        QVERIFY(savedEndOnDisk());
         const QString outboxFile =
             QDir(m_dir->path()).filePath(QStringLiteral("end-outbox/s-live.json"));
-        QVERIFY(QFile::setPermissions(outboxFile,
-                                      QFileDevice::ReadOwner | QFileDevice::ReadUser));
-        // Let the PC answer: the second stream starts, but the saved record cannot be deleted,
-        // so the held-back mark stays.
-        armTheReconnectAnswer();
-        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
-        emit rig.engine(1)->connectionStarted();
-        feedOneSample(client);
-        QCOMPARE(client.appState(), QStringLiteral("streaming"));
-        QVERIFY(savedEndOnDisk());
-        QVERIFY(!client.hasSavedEnd());
-        QCOMPARE(endRequests(), 0);
-        QCOMPARE(protectedEndRequests(), 0);
-        client.onNetworkBack();
-        client.retryNow();
-        letTheQueueRun();
-        QCOMPARE(endRequests(), 0);
-        QCOMPARE(protectedEndRequests(), 0);
+        {
+            ReconnectRig rig;
+            SeatHubClient client;
+            beginPictureStream(client, rig);
+            QVERIFY(!QTest::currentTestFailed());
+            m_fake->answerPairing(0, QByteArray());
+            loseTheStream(rig.engine(0), -1);
+            QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+            QVERIFY(savedEndOnDisk());
+            QVERIFY(QFile::setPermissions(outboxFile,
+                                          QFileDevice::ReadOwner | QFileDevice::ReadUser));
+            // Let the PC answer: the second stream starts, but the saved record cannot be deleted,
+            // so the held-back mark stays and this process sends nothing for the rental.
+            armTheReconnectAnswer();
+            QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+            emit rig.engine(1)->connectionStarted();
+            feedOneSample(client);
+            QCOMPARE(client.appState(), QStringLiteral("streaming"));
+            QVERIFY(savedEndOnDisk());
+            QVERIFY(!client.hasSavedEnd());
+            QCOMPARE(endRequests(), 0);
+            QCOMPARE(protectedEndRequests(), 0);
+            client.onNetworkBack();
+            client.retryNow();
+            letTheQueueRun();
+            QCOMPARE(endRequests(), 0);
+            QCOMPARE(protectedEndRequests(), 0);
+            // WR-04: leave the old record undeletable through the player's later offline choice.
+            m_fake->answerEnd(0);
+            loseTheStream(rig.engine(1), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(endRequests() >= 1, 5000);
+            QVERIFY(savedEndOnDisk());
+            letTheQueueRun();
+            const int failedAttempts = endRequests();
+            QTRY_VERIFY_WITH_TIMEOUT(endRequests() >= failedAttempts, 5000);
+            m_fake = nullptr;
+        }
+        // Restart after the offline choice: the later End is delivered once when the network is up.
         QVERIFY(QFile::setPermissions(outboxFile,
                                       QFileDevice::ReadOwner | QFileDevice::WriteOwner
                                           | QFileDevice::ReadUser | QFileDevice::WriteUser));
-        // The player's later End is delivered once and clears the saved record.
-        loseTheStream(rig.engine(1), 0);
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
-        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
-        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
-        QVERIFY(!client.hasSavedEnd());
+        SeatHubClient restarted;
+        restarted.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(restarted, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QTRY_VERIFY_WITH_TIMEOUT(endRequests() >= 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 10000);
         QCOMPARE(protectedEndRequests(), 0);
+        QVERIFY(!restarted.hasSavedEnd());
         letTheQueueRun();
         QCOMPARE(endRequests(), 1);
     }
@@ -16493,10 +16690,19 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
         client.stopReconnect();
+        // CR-08: Stop invalidates the starting stream at once, but the rental stays blocked until
+        // the engine actually releases; no Home/End while Moonlight still owns the session.
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
+        QVERIFY(savedEndOnDisk());
+        QVERIFY(rig.engine(1)->interrupts.load() >= 1);
+        QCOMPARE(rig.engine(1)->stops.load(), 0);
+        QCOMPARE(protectedEndRequests(), 0);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
         QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
-        QVERIFY(rig.engine(1)->interrupts.load() >= 1);
         QCOMPARE(rig.engine(1)->stops.load(), 0);
         QCOMPARE(protectedEndRequests(), 0);
         const int interruptsBefore = rig.engine(1)->interrupts.load();
@@ -16508,6 +16714,59 @@ private slots:
         QCOMPARE(protectedEndRequests(), 0);
         QVERIFY(rig.engine(1)->interrupts.load() >= interruptsBefore);
         QCOMPARE(rig.built, 2);
+    }
+
+    void aRealClickOrReturnDuringTheHeldStartupStopsTheTry_data()
+    {
+        QTest::addColumn<bool>("mouse");
+        QTest::newRow("mouse click") << true;
+        QTest::newRow("Return key") << false;
+    }
+
+    void aRealClickOrReturnDuringTheHeldStartupStopsTheTry()
+    {
+#ifdef Q_OS_WIN
+        QFETCH(bool, mouse);
+        QWindow host;
+        host.resize(960, 640);
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setHostWindow(&host);
+        client.setProperty("reconnectStopRect", QRectF(10, 10, 120, 50));
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        const HWND hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(host.winId()));
+        QVERIFY(hwnd);
+        rig.engine(1)->duringRun = [&rig, hwnd, mouse]() {
+            // CR-07: post a real native click/key message while the engine's blocking startup owns
+            // the GUI thread; the adapter's native filter must see it before Qt drops user input.
+            if (mouse) {
+                PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 20));
+                PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(20, 20));
+            } else {
+                PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+                PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0);
+            }
+            for (int i = 0; i < 100 && rig.engine(1)->interrupts.load() == 0; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                QTest::qWait(5);
+            }
+        };
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.engine(1)->interrupts.load() >= 1, 5000);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+#else
+        QSKIP("native Windows message path");
+#endif
     }
 
     void anUpdateStaysBlockedWhileReconnectingAndIsFreeOnceTheRentalIsOver()
@@ -16602,8 +16861,17 @@ private slots:
         QVERIFY(!client.updates()->installDownloaded());
         QCOMPARE(quits, 0);
 
-        // Give up: the rental is over, and the staged update is free.
+        // CR-08: give up while the replacement engine is still active. The updater stays blocked
+        // until the engine releases, then the staged update is free.
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
         client.stopReconnect();
+        QTest::qWait(30);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(client.updates()->blockedBySession());
+        QVERIFY(!client.updates()->installDownloaded());
+        QCOMPARE(quits, 0);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
         QTRY_VERIFY_WITH_TIMEOUT(!client.updates()->blockedBySession(), 5000);
         QVERIFY(client.updates()->installDownloaded());
