@@ -16865,12 +16865,39 @@ private slots:
 #ifdef Q_OS_WIN
         QFETCH(bool, mouse);
         QFETCH(double, scale);
+        struct ReplayWatch : QObject
+        {
+            SeatHubClient* client = nullptr;
+            int mouseEvents = 0;
+            int keyEvents = 0;
+            bool eventFilter(QObject*, QEvent* event) override
+            {
+                const QEvent::Type type = event->type();
+                if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonRelease) {
+                    ++mouseEvents;
+                    if (type == QEvent::MouseButtonPress && client) {
+                        client->stopReconnect();
+                    }
+                } else if (type == QEvent::KeyPress || type == QEvent::KeyRelease) {
+                    ++keyEvents;
+                    if (type == QEvent::KeyPress && client) {
+                        client->stopReconnect();
+                    }
+                }
+                return false;
+            }
+        };
         QWindow host;
         host.resize(960, 640);
         host.show();
         QVERIFY(QTest::qWaitForWindowExposed(&host));
+        host.requestActivate();
+        QTest::qWait(30);
         ReconnectRig rig;
         SeatHubClient client;
+        ReplayWatch replay;
+        replay.client = &client;
+        host.installEventFilter(&replay);
         client.setHostWindow(&host);
         client.setProperty("reconnectStopRect", QRectF(100, 100, 100, 50));
         client.setProperty("reconnectStopScaleOverride", scale);
@@ -16880,7 +16907,8 @@ private slots:
         armTheReconnectAnswer();
         const HWND hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(host.winId()));
         QVERIFY(hwnd);
-        rig.engine(1)->duringRun = [&rig, hwnd, mouse, scale]() {
+        bool duringRunReturned = false;
+        rig.engine(1)->duringRun = [&rig, &duringRunReturned, hwnd, mouse, scale]() {
             // CR-07: post a real native click/key message while the engine's blocking startup owns
             // the GUI thread. The engine pumps exactly this way: ExcludeUserInputEvents, never
             // AllEvents/qWait.
@@ -16898,12 +16926,108 @@ private slots:
                 QCoreApplication::sendPostedEvents();
                 QThread::msleep(2);
             }
+            duringRunReturned = true;
         };
         loseTheStream(rig.engine(0), -1);
         QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
         QTRY_VERIFY_WITH_TIMEOUT(rig.engine(1)->interrupts.load() >= 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(duringRunReturned, 5000);
+        // WR-01/WR-03: the blocking start has returned; Qt would replay any input it had saved.
+        // The hook must have dropped the press as WM_NULL, so nothing reaches the window and Stop
+        // runs once, with no premature Home or End before the engine is released.
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        QCOMPARE(replay.mouseEvents, 0);
+        QCOMPARE(replay.keyEvents, 0);
+        QCOMPARE(rig.engine(1)->interrupts.load(), 1);
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
         QCOMPARE(endRequests(), 0);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+#else
+        QSKIP("native Windows message path");
+#endif
+    }
+
+    void aClickOutsideStopOrReturnWithoutFocusIsNotSwallowed_data()
+    {
+        QTest::addColumn<bool>("mouse");
+        QTest::addColumn<bool>("focus");
+        QTest::newRow("click outside Stop") << true << true;
+        QTest::newRow("Return without focus") << false << false;
+    }
+
+    void aClickOutsideStopOrReturnWithoutFocusIsNotSwallowed()
+    {
+#ifdef Q_OS_WIN
+        QFETCH(bool, mouse);
+        QFETCH(bool, focus);
+        struct ArrivalWatch : QObject
+        {
+            int mouseEvents = 0;
+            int keyEvents = 0;
+            bool eventFilter(QObject*, QEvent* event) override
+            {
+                if (event->type() == QEvent::MouseButtonPress) {
+                    ++mouseEvents;
+                } else if (event->type() == QEvent::KeyPress) {
+                    ++keyEvents;
+                }
+                return false;
+            }
+        };
+        QWindow host;
+        host.resize(960, 640);
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        host.requestActivate();
+        QTest::qWait(30);
+        ReconnectRig rig;
+        SeatHubClient client;
+        ArrivalWatch arrival;
+        host.installEventFilter(&arrival);
+        client.setHostWindow(&host);
+        client.setProperty("reconnectStopRect", QRectF(100, 100, 100, 50));
+        client.setProperty("reconnectStopScaleOverride", 1.0);
+        client.setProperty("reconnectStopFocused", focus);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        const HWND hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(host.winId()));
+        QVERIFY(hwnd);
+        bool duringRunReturned = false;
+        rig.engine(1)->duringRun = [&rig, &duringRunReturned, hwnd, mouse]() {
+            if (mouse) {
+                // 10, 10 is outside the Stop rectangle (100, 100, 100, 50): the click must reach
+                // Qt, not be swallowed as a Stop.
+                PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+                PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+            } else {
+                PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+                PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0);
+            }
+            for (int i = 0; i < 100; ++i) {
+                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                QCoreApplication::sendPostedEvents();
+                QThread::msleep(2);
+            }
+            duringRunReturned = true;
+        };
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(duringRunReturned, 10000);
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        QCOMPARE(rig.engine(1)->interrupts.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
+        if (mouse) {
+            QTRY_VERIFY_WITH_TIMEOUT(arrival.mouseEvents > 0, 1000);
+        } else {
+            QTRY_VERIFY_WITH_TIMEOUT(arrival.keyEvents > 0, 1000);
+        }
         emit rig.engine(1)->sessionFinished(0);
         emit rig.engine(1)->readyForDeletion();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);

@@ -44,6 +44,9 @@ Item {
         spacing: Metrics.s6
         width: Math.min(parent.width - Metrics.s16, 420)
 
+        onXChanged: root.publishStopRect()
+        onYChanged: root.publishStopRect()
+
         Text {
             objectName: "reconnectingTitle"
             width: parent.width

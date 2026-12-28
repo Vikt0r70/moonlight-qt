@@ -116,9 +116,13 @@ private:
     static LRESULT CALLBACK getMessageProc(int code, WPARAM wParam, LPARAM lParam)
     {
         StartupInputFilter* filter = g_activeStartupInputFilter;
-        if (code == HC_ACTION && filter && filter->handleMessage(
-                reinterpret_cast<MSG*>(lParam))) {
-            return 1;
+        if (code == HC_ACTION && filter) {
+            MSG* msg = reinterpret_cast<MSG*>(lParam);
+            if (msg && filter->handleMessage(msg)) {
+                // WH_GETMESSAGE cannot remove a message by returning non-zero: PeekMessage still
+                // returns it. Replace it with WM_NULL so Qt never sees or queues the Stop input.
+                msg->message = WM_NULL;
+            }
         }
         return CallNextHookEx(nullptr, code, wParam, lParam);
     }
@@ -6083,6 +6087,9 @@ void SeatHubClient::handleReadyForDeletion()
     // check keeps an older engine's end from acting on a newer attempt that is already connecting.
     const bool engineEndedForThisAttempt =
         !m_engineSessionId.isEmpty() && m_engineSessionId == m_sessionId;
+    if (m_startupInputFilter) {
+        m_startupInputFilter->uninstall();
+    }
     if (m_cancelRequested) {
         // CR-01: the engine of a cancelled attempt is released, but no End, teardown or second
         // return Home may follow the customer's own Cancel.
@@ -6098,15 +6105,14 @@ void SeatHubClient::handleReadyForDeletion()
         m_updates->sessionFinished();
         return;
     }
-    const bool abandoned = m_reconnectAbandoned.exchange(false, std::memory_order_relaxed)
-                           || m_tryAbandoned.exchange(false, std::memory_order_relaxed);
+    const bool reconnectAbandoned =
+        m_reconnectAbandoned.exchange(false, std::memory_order_relaxed);
+    const bool tryAbandoned = m_tryAbandoned.exchange(false, std::memory_order_relaxed);
+    const bool abandoned = reconnectAbandoned || tryAbandoned;
     if (abandoned || m_reconnect.state() != seathub::StreamReconnect::State::Idle) {
         // The try's one new engine finished without ever connecting (or after Stop/refusal/timeout
         // abandoned it). Its release is the single point where the pending drop finishes, even if
         // a late rejected connection changed the visible state away from `reconnecting`.
-        if (m_startupInputFilter) {
-            m_startupInputFilter->uninstall();
-        }
         if (m_reconnectReadRetry) {
             m_reconnectReadRetry->stop();
         }
@@ -6255,7 +6261,7 @@ void SeatHubClient::cancelReconnect()
     if (m_reconnectReadRetry) {
         m_reconnectReadRetry->stop();
     }
-    if (m_startupInputFilter) {
+    if (m_startupInputFilter && (!m_session || !m_session->active())) {
         m_startupInputFilter->uninstall();
     }
     cancelPairingBeforeJournalClose(m_pairing);
@@ -6269,6 +6275,10 @@ void SeatHubClient::cancelReconnect()
 
 void SeatHubClient::stopReconnect()
 {
+    if (m_reconnectAbandoned.load(std::memory_order_relaxed)
+        && m_session && m_session->active()) {
+        return;
+    }
     if (m_appState != QLatin1String(kStateReconnecting)) {
         return;
     }
@@ -6276,6 +6286,8 @@ void SeatHubClient::stopReconnect()
         && m_session && m_session->active()) {
         // CR-08: the replacement engine is still on the stack. Invalidate its success now and keep
         // the rental blocked (Home, updater, liveness) until its `readyForDeletion` releases it.
+        // The Stop hook stays installed and armed to swallow any repeat/replayed Stop input until
+        // that release, so Qt cannot run Stop a second time.
         m_returnAwaitingPicture.store(false, std::memory_order_acq_rel);
         m_returnPictureRecorded.store(false, std::memory_order_relaxed);
         m_tryAbandoned.store(true, std::memory_order_relaxed);
@@ -6283,9 +6295,6 @@ void SeatHubClient::stopReconnect()
         m_startupStopRequested.store(true, std::memory_order_relaxed);
         if (m_reconnectReadRetry) {
             m_reconnectReadRetry->stop();
-        }
-        if (m_startupInputFilter) {
-            m_startupInputFilter->uninstall();
         }
         m_reconnect.finish();
         m_reconnectWindow->stop();
@@ -6310,17 +6319,22 @@ void SeatHubClient::requestStopDuringStartup()
     if (!startupStopArmed()) {
         return;
     }
-    m_startupStopRequested.store(true, std::memory_order_relaxed);
-    m_tryAbandoned.store(true, std::memory_order_relaxed);
-    m_reconnectAbandoned.store(true, std::memory_order_relaxed);
     stopReconnect();
 }
 
 bool SeatHubClient::startupStopArmed() const
 {
-    return m_appState == QLatin1String(kStateReconnecting)
-        && m_reconnect.state() == seathub::StreamReconnect::State::Starting
-        && m_session && m_session->active();
+    if (m_appState != QLatin1String(kStateReconnecting) || !m_session || !m_session->active()) {
+        return false;
+    }
+    if (m_reconnect.state() == seathub::StreamReconnect::State::Starting) {
+        return true;
+    }
+    // Keep swallowing Stop input while the abandoned engine is still releasing, so Qt cannot
+    // replay a press after start() returns and run Stop a second time before readyForDeletion.
+    return m_reconnectAbandoned.load(std::memory_order_relaxed)
+        || m_tryAbandoned.load(std::memory_order_relaxed)
+        || m_startupStopRequested.load(std::memory_order_relaxed);
 }
 
 bool SeatHubClient::startupInputBelongsToHostWindow(quintptr nativeHwnd) const
@@ -6386,12 +6400,17 @@ void SeatHubClient::applyPictureReturn()
 
 void SeatHubClient::finishLostStream()
 {
+    if (m_reconnectAbandoned.load(std::memory_order_relaxed)
+        && m_session && m_session->active()) {
+        return;
+    }
     if (m_appState != QLatin1String(kStateReconnecting)) {
         return;
     }
     if (m_reconnect.state() == seathub::StreamReconnect::State::Starting
         && m_session && m_session->active()) {
         // CR-08: the engine is still starting. Invalidate success and let its release finish once.
+        // Leave the Stop hook installed so replay cannot reach Qt before that release.
         m_returnAwaitingPicture.store(false, std::memory_order_acq_rel);
         m_returnPictureRecorded.store(false, std::memory_order_relaxed);
         m_tryAbandoned.store(true, std::memory_order_relaxed);
@@ -6399,9 +6418,6 @@ void SeatHubClient::finishLostStream()
         m_startupStopRequested.store(true, std::memory_order_relaxed);
         if (m_reconnectReadRetry) {
             m_reconnectReadRetry->stop();
-        }
-        if (m_startupInputFilter) {
-            m_startupInputFilter->uninstall();
         }
         m_reconnect.finish();
         m_reconnectWindow->stop();
