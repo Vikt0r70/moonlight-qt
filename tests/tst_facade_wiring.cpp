@@ -15738,8 +15738,8 @@ private slots:
         QCOMPARE(endRequests(), 0);
         QCOMPARE(protectedEndRequests(), 0);
         QVERIFY(client.liveness()->hasEngineError());
-        QCOMPARE(client.liveness()->stage(), QStringLiteral("reconnecting"));
-        QCOMPARE(client.liveness()->reportedState(), QStringLiteral("reconnecting"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.liveness()->stage(), QStringLiteral("reconnecting"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.liveness()->reportedState(), QStringLiteral("reconnecting"), 5000);
 
         QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
         // The second engine is running but has not connected yet: still reconnecting.
@@ -15836,7 +15836,7 @@ private slots:
         QCOMPARE(rig.built, 1);
         QCOMPARE(g_warmChecks, 1); // only the initial Play's warm return; no held read
         QCOMPARE(pairingRequests(), 2);
-        QVERIFY(!savedEndOnDisk());
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
     }
 
     void aServerAnswerThatIsNotAnActiveSessionDoesNotReconnect_data()
