@@ -292,6 +292,7 @@ private:
     std::shared_ptr<PairingProgress> m_progress;
     QTimer* m_deadline = nullptr;
     int m_deadlineMs = kDeadlineMs;
+    bool m_currentSamePcOnly = false;
     /// Started by `pair()` beside the deadline: `handshakeMs` and the retry's remaining budget.
     QElapsedTimer m_clock;
     /// `PairingRetryBudget::pinShapeOk` of the current `pair()` target, so the deadline can speak

@@ -344,12 +344,28 @@ public:
     int responseDelayMs = 0;
     // Reconnect: answer "nothing answered" this many times before the `ok`/`engineError` answer.
     int notAnswered = 0;
+    // CR-10: hold the completion until the test explicitly delivers it while the controller lives.
+    bool holdResponse = false;
+    std::function<void(bool, const QString&, const QString&)> heldDone;
+
+    void deliverHeld()
+    {
+        auto done = std::move(heldDone);
+        heldDone = {};
+        if (done) {
+            done(ok, uuid, engineError);
+        }
+    }
 
     void pair(const PairingTarget& target,
               std::function<void(bool, const QString&, const QString&)> done) override
     {
         ++calls;
         lastTarget = target;
+        if (holdResponse) {
+            heldDone = std::move(done);
+            return;
+        }
         // Delivered asynchronously, like a real handshake.
         QTimer::singleShot(responseDelayMs, [done, this]() {
             if (notAnswered > 0) {
@@ -4337,15 +4353,39 @@ private slots:
         QVERIFY(!controller.deadlineExceeded());
     }
 
+    void reconnect_jitterNeverPushesTheLastRetryPastFiveSeconds()
+    {
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        seam->notAnswered = 5;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1000);
+        // WR-03: the worst jitter at the 5 s cap must still schedule no later than 5 s. Earlier
+        // steps are shortened to 1 ms so only the capped step is inspected.
+        controller.setRetryJitter([](int baseMs) { return baseMs == 5000 ? 6000 : 1; });
+        fake->statuses = { 200 };
+        fake->bodies = { authorizationBody(QString(), QStringLiteral("ACTIVE")) };
+
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(seam->calls, 5, 2000);
+        int scheduled = 0;
+        for (QTimer* timer : controller.findChildren<QTimer*>()) {
+            if (timer->isActive() && timer->interval() > 0) {
+                scheduled = qMax(scheduled, timer->interval());
+            }
+        }
+        QCOMPARE(scheduled, 5000);
+        controller.cancel();
+    }
+
     void reconnect_cancelSendsNoRigClear()
     {
         PairingController controller;
         auto* fake = new FakeNetworkAccessManager;
         auto* seam = new RecordingSeam;
-        seam->ok = false;
-        seam->uuid.clear();
-        seam->engineError.clear();
-        seam->responseDelayMs = 200;
+        seam->holdResponse = true;
         wire(controller, fake);
         controller.setSeam(seam);
         controller.setPollIntervalMs(1);
@@ -4357,6 +4397,9 @@ private slots:
         controller.startReconnect(QString::fromLatin1(kSessionId));
         QTRY_COMPARE(seam->calls, 1);
         controller.cancel();
+        // CR-10: deliver the completion explicitly while the controller is alive; cancellation must
+        // make it inert.
+        seam->deliverHeld();
         QTest::qWait(30);
 
         // A reconnect never ran a PIN handshake, so there is no half-open pending session to clear.

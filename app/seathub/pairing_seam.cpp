@@ -441,8 +441,16 @@ ProductionPairingSeam::ProductionPairingSeam(QObject* parent)
         const PairingProgress::Snapshot progress = m_progress ? m_progress->snapshot()
                                                                : PairingProgress::Snapshot();
         PairingHandshakeResult timedOut = progressRecord(progress, m_pinShapeOk, m_clock.elapsed());
-        timedOut.engineError = QStringLiteral("the pairing handshake did not finish inside %1 ms")
-                                   .arg(m_deadlineMs);
+        timedOut.engineError = m_currentSamePcOnly
+            ? QString()
+            : QStringLiteral("the pairing handshake did not finish inside %1 ms").arg(m_deadlineMs);
+        timedOut.ok = false;
+        if (m_currentSamePcOnly) {
+            timedOut.unreachable = true;
+            timedOut.samePcCheck = true;
+            timedOut.clientIdentity.clear();
+            timedOut.host.reset();
+        }
         // 06.6-18/T-06.6-53: this timer is restarted by every `pair()` call, so whenever it fires
         // it is timing out whichever handshake is current - `m_generation` always names that one.
         finish(m_generation, timedOut);
@@ -505,6 +513,7 @@ void ProductionPairingSeam::pair(const PairingTarget& target,
     m_currentGeneration->store(generation);
 
     m_pending = true;
+    m_currentSamePcOnly = target.samePcOnly;
     // 06.6-18/T-06.6-52: recorded before the handshake starts, so a late `hostResolved` always
     // carries the session it actually paired for, whatever this object's caller does meanwhile.
     m_sessionId = target.sessionId;

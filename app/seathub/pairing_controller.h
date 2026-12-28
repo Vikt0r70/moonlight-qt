@@ -182,7 +182,7 @@ public:
     /// `ACTIVE`; no PIN is used. There is no deadline here: the caller owns the window and calls
     /// `cancel()`. Reads repeat with a growing delay while nothing answers. A server refusal, any
     /// other session state or a different PC ends in `pairingFailed`.
-    void startReconnect(const QString& sessionId);
+    void startReconnect(const QString& sessionId, quint64 tag = 0);
     /// Adds the random spread to a reconnect retry delay.
     void setRetryJitter(std::function<int(int)> jitter) { m_retryJitter = std::move(jitter); }
     /// Stop polling and forget the session. Called from teardown and from `signOut()`. Ends the
@@ -232,6 +232,10 @@ signals:
     void pairingCompleted(const QString& clientUuid);
     /// Pairing failed closed. Always a SeatHub failure, never engine text in `error`.
     void pairingFailed(const SeatHubFailure& failure);
+    /// Reconnect-mode outcomes carry the try's own tag, so a queued answer from a try that was
+    /// already stopped can never act on the screen or rental that replaced it.
+    void reconnectCompleted(quint64 tag, const QString& clientUuid);
+    void reconnectFailed(quint64 tag, const SeatHubFailure& failure);
     /// Closed attempt classification for authorization failures; never carries response text.
     void stepFailed(const QString& step, const QString& failureClass, qint64 elapsedMs);
     /// A refused start was recorded (M002 T012). Emitted once per refusal, after the line is logged.
@@ -268,6 +272,8 @@ private:
     void begin(const QString& sessionId, bool reconnect);
 
     bool m_reconnect = false;
+    quint64 m_reconnectTag = 0;
+    quint64 m_sessionReadSeq = 0;
     int m_retryDelayMs = 0;
     std::function<int(int)> m_retryJitter;
 

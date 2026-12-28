@@ -146,14 +146,16 @@ void PairingController::start(const QString& sessionId)
     begin(sessionId, false);
 }
 
-void PairingController::startReconnect(const QString& sessionId)
+void PairingController::startReconnect(const QString& sessionId, quint64 tag)
 {
+    m_reconnectTag = tag;
     begin(sessionId, true);
 }
 
 void PairingController::begin(const QString& sessionId, bool reconnect)
 {
     LogShipper::clearRedactions();
+    if (!reconnect) m_reconnectTag = 0;
     m_reconnect = reconnect;
     m_retryDelayMs = 0;
     // A new attempt: whatever the previous one still has in flight no longer belongs here.
@@ -225,10 +227,16 @@ void PairingController::cancel()
 
 void PairingController::pollNow()
 {
-    // `pollAuthorization()` itself is a no-op while idle (`m_sessionId` empty) or once pairing has
-    // finished (`m_finished`) - both its own top-of-function guard, so nothing further is needed
-    // here for either case. Stopping any pending tick first means an interval timer that was about
-    // to fire moments from now cannot also run a second, redundant poll right behind this one.
+    // A push after the same-PC check but before the engine starts must still get an authoritative
+    // session read: the PC answer does not freeze the rental's state. Only a reconnect can ask
+    // for that fresh read after its handshake finished.
+    if (m_reconnect && m_finished && !m_sessionId.isEmpty() && m_client != nullptr) {
+        const QPointer<PairingController> guard(this);
+        m_client->fetchSession(m_sessionId, [guard](const ControlPlaneResult& result) {
+            if (guard) guard->handleSessionRead(guard->m_attempt, result);
+        });
+        return;
+    }
     m_pollTimer->stop();
     pollAuthorization();
 }
@@ -239,9 +247,11 @@ void PairingController::scheduleNextPoll()
         m_pollTimer->start(m_pollIntervalMs);
         return;
     }
+    const int maxDelay = m_pollIntervalMs * 5;
     const int delay = m_retryDelayMs > 0 ? m_retryDelayMs : m_pollIntervalMs;
-    m_retryDelayMs = qMin(delay * 8 / 5, m_pollIntervalMs * 5);
-    m_pollTimer->start(m_retryJitter ? m_retryJitter(delay) : delay);
+    m_retryDelayMs = qMin(delay * 8 / 5, maxDelay);
+    const int jittered = m_retryJitter ? m_retryJitter(delay) : delay;
+    m_pollTimer->start(qBound(0, qMin(jittered, maxDelay), maxDelay));
 }
 
 void PairingController::deadlineExpired()
@@ -304,7 +314,7 @@ void PairingController::handleSessionRead(quint64 attempt, const ControlPlaneRes
     // After pairing has finished (or was cancelled) the engine owns what the customer sees, and a
     // reply for an earlier attempt - an earlier session, or the same session started again - must
     // never speak for this one.
-    if (attempt != m_attempt || m_finished || !result.ok) {
+    if (attempt != m_attempt || (m_finished && !m_reconnect) || !result.ok) {
         return;
     }
 
@@ -519,8 +529,11 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
     m_handshakeInFlight = true;
     m_inFlightSessionId = target.sessionId;
     // `attempt` is the current one (checked at the top): the handshake's result is held to it.
-    m_seam->pair(target, [this, attempt](bool ok, const QString& uuid, const QString& engineError) {
-        handleSeamResult(attempt, ok, uuid, engineError);
+    // The callback is owned by the seam and can outlive this controller (CR-10).
+    const QPointer<PairingController> guard(this);
+    m_seam->pair(target, [guard, attempt](bool ok, const QString& uuid,
+                                          const QString& engineError) {
+        if (guard) guard->handleSeamResult(attempt, ok, uuid, engineError);
     });
 }
 
@@ -571,6 +584,7 @@ void PairingController::handleSeamResult(quint64 attempt, bool ok, const QString
     setState(QString::fromLatin1(kStateReady));
     qCInfo(seathubPairing) << "silent pairing complete";
     emit pairingCompleted(clientUuid);
+    if (m_reconnect) emit reconnectCompleted(m_reconnectTag, clientUuid);
     LogShipper::clearRedactions();
 }
 
@@ -590,5 +604,6 @@ void PairingController::fail(const SeatHubFailure& failure, const QString& attem
                         m_clock.isValid() ? m_clock.elapsed() : -1);
     }
     emit pairingFailed(failure);
+    if (m_reconnect) emit reconnectFailed(m_reconnectTag, failure);
     LogShipper::clearRedactions();
 }

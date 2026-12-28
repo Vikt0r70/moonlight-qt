@@ -268,6 +268,15 @@ PairingHandshakeResult runUpstreamWarmReturnCheck(const PairingTarget& target,
 
         host->pinCertificate(heldHostCertificatePem);
         host->fetchAppList();
+        if (host->appListUnreachable()) {
+            // WR-01: the server answered but its app list got no answer. For a reconnect this is a
+            // temporary no-answer (ask again inside the window), not a refusal or wrong PC.
+            result.ok = false;
+            result.unreachable = true;
+            result.clientIdentity.clear();
+            result.host.reset();
+            return result;
+        }
 
         result.clientIdentity = ownClientCertificateFingerprint();
         if (result.clientIdentity.isEmpty()) {
