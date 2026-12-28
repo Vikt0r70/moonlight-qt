@@ -134,10 +134,20 @@ Item {
                 }
             }
 
-            onClicked: {
+            function stopTrying() {
                 if (root.client) {
                     root.client.stopReconnect();
                 }
+            }
+
+            onClicked: stopTrying()
+            Keys.onReturnPressed: function(event) {
+                stopTrying();
+                event.accepted = true;
+            }
+            Keys.onEnterPressed: function(event) {
+                stopTrying();
+                event.accepted = true;
             }
         }
     }
