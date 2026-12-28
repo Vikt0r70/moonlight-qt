@@ -463,6 +463,7 @@ void TstErrorMap::endPresentation_isConnectionLostOnlyForAStartedStreamWithANati
 {
     QTest::addColumn<int>("code");
     QTest::addColumn<QString>("expected");
+    QTest::newRow("control connection broke (-1)") << -1 << "connection_lost";
     QTest::newRow("no video traffic (-100)") << -100 << "connection_lost";
     QTest::newRow("no video frame (-101)") << -101 << "connection_lost";
     QTest::newRow("unexpected early termination (-102)") << -102 << "unknown";
@@ -514,7 +515,8 @@ void TstErrorMap::endPresentation_keepsAnActualFailedStartUnknown()
 // `test_absent_ambiguous_or_generic_evidence_is_unknown_never_manual` (seathub-control
 // tests/test_end_outcomes.py): a completed CUSTOMER_ENDED session, stage streaming, engine_error
 // -102 and no independent supported loss evidence is `unknown`. ADR-0096 and timeline.py limit
-// native loss to {-100, -101}; -102 alone must never become `connection_lost` in the client either.
+// native loss to {-1, -100, -101}; -102 alone must never become `connection_lost` in the client
+// either.
 void TstErrorMap::nativeMinus102MatchesServerUnknown()
 {
     EndEvidence evidence;
@@ -524,8 +526,8 @@ void TstErrorMap::nativeMinus102MatchesServerUnknown()
     evidence.nativeFaultCode = -102;
     QCOMPARE(deriveEndPresentation(evidence), QStringLiteral("unknown"));
 
-    // The approved native set is untouched: -100 and -101 still lose the connection.
-    for (const int supported : { -100, -101 }) {
+    // The approved native set: each of these loses the connection.
+    for (const int supported : { -1, -100, -101 }) {
         evidence.nativeFaultCode = supported;
         QCOMPARE(deriveEndPresentation(evidence), QStringLiteral("connection_lost"));
     }

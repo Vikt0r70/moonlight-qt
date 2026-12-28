@@ -162,7 +162,7 @@ int connectStageForState(const QString& state)
 // derived from what this client observed.
 const char* kEndCustomerEnded = "The session ended. Unused minutes stay in your account.";
 const char* kEndCustomerEndedConnectionLost =
-    "Your connection was lost, so the session ended. You were charged for %1.";
+    "The connection to the rig was lost, so the session ended. You were charged for %1.";
 const char* kEndCustomerEndedCancelled = "Cancelled. You were not charged.";
 const char* kEndConnectFailed = "The stream didn't start. You were not charged.";
 const char* kEndHostLost =

@@ -151,6 +151,7 @@ struct EndEvidence
 
 /// The derived presentation key for a `CUSTOMER_ENDED` ending (never a persisted EndReason, never
 /// sent to the control plane): `connection_lost` when a started stream's earliest evidence is a
-/// native no-traffic, no-frame or early-termination code (later manual or cleanup evidence cannot
-/// replace it); `cancelled` when no stream started and nothing failed; otherwise `unknown`.
+/// native broken-control-connection (-1), no-traffic (-100) or no-frame (-101) code (later manual
+/// or cleanup evidence cannot replace it); `cancelled` when no stream started and nothing failed;
+/// otherwise `unknown`.
 QString deriveEndPresentation(const EndEvidence& evidence);

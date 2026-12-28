@@ -7083,6 +7083,12 @@ private slots:
             << QStringList{"code:-102"} << "unknown" << false << -102;
         QTest::newRow("native no-video-frame")
             << QStringList{"code:-101"} << "connection_lost" << false << -101;
+        QTest::newRow("control connection broke")
+            << QStringList{"code:-1"} << "connection_lost" << false << -1;
+        QTest::newRow("broken control connection then manual End keeps the fault")
+            << QStringList{"code:-1", "manual"} << "connection_lost" << true << -1;
+        QTest::newRow("manual End then a broken control connection is not a fault")
+            << QStringList{"manual", "code:-1"} << "unknown" << true << none;
         QTest::newRow("native fault then manual End keeps the fault")
             << QStringList{"code:-100", "manual"} << "connection_lost" << true << -100;
         QTest::newRow("native early termination then manual End stays unknown")
@@ -7159,9 +7165,13 @@ private slots:
             QCOMPARE(sent.value(QStringLiteral("failed")).toBool(), false);
 
             if (presentation == QLatin1String("connection_lost")) {
-                QTRY_VERIFY_WITH_TIMEOUT(
-                    client.endReasonText().startsWith(
-                        QStringLiteral("Your connection was lost, so the session ended.")),
+                // The whole sentence, so a missing or fixed charge fails: the session's own 15
+                // billed minutes, in mono. It names no side, because either end can break.
+                QTRY_COMPARE_WITH_TIMEOUT(
+                    client.endReasonText(),
+                    QStringLiteral("The connection to the rig was lost, so the session ended. "
+                                   "You were charged for <font face=\"Geist Mono\">15</font> "
+                                   "minutes."),
                     10000);
             }
             else {
