@@ -38,6 +38,21 @@ bool handleQuitKey()
     return true;
 }
 
+namespace {
+constexpr int kPictureReturnEventCode = 0x53485231;
+int SDLCALL pictureReturnWatch(void* userdata, SDL_Event* event)
+{
+    if (event->type == SDL_USEREVENT && event->user.code == kPictureReturnEventCode) {
+        if (auto* self = static_cast<MoonlightEngineSession*>(userdata)) {
+            // Watchers run on the thread that pushes or pumps; only the engine loop's own thread
+            // may deliver the facade work (the pushing decoder thread must not queue it).
+            if (QThread::currentThread() == self->thread()) {
+                emit self->pictureReturned();
+            }
+        }
+    }
+    return 0;
+}
 } // namespace
 
 MoonlightPairedHost::MoonlightPairedHost(NvHTTP& http, const QString& serverInfo)
@@ -63,6 +78,7 @@ void MoonlightPairedHost::pinCertificate(const QByteArray& pem)
 
 void MoonlightPairedHost::fetchAppList()
 {
+    m_appListUnreachable = false;
     try {
         NvHTTP http(m_computer);
         QVector<NvApp> apps = http.getAppList();
@@ -79,6 +95,7 @@ void MoonlightPairedHost::fetchAppList()
         m_computer->appList = apps;
     }
     catch (const QtNetworkReplyException& e) {
+        m_appListUnreachable = true;
         qCWarning(seathubEngine) << "error reading the host's application list:" << e.what();
     }
     catch (const GfeHttpResponseException& e) {
@@ -231,6 +248,7 @@ void MoonlightEngineSession::run(QWindow* window)
         return m_runStreamStarted;
     });
     SDL_AddEventWatch(&seathub::EndChoiceDialog::watchEvent, nullptr);
+    SDL_AddEventWatch(&pictureReturnWatch, this);
 
     // ADR-0190: a customer command may push a synthetic combo; an event pushed with no loop to read
     // it would otherwise be consumed by the next stream.
@@ -238,6 +256,7 @@ void MoonlightEngineSession::run(QWindow* window)
     m_engine->exec(window);
     m_streaming = false;
 
+    SDL_DelEventWatch(&pictureReturnWatch, this);
     SDL_DelEventWatch(&seathub::EndChoiceDialog::watchEvent, nullptr);
     m_questionOpenAtRunEnd = seathub::endChoiceOpen();
     seathub::EndChoiceDialog::endRun();
@@ -312,6 +331,20 @@ bool MoonlightEngineSession::pushQuit()
     return false;
 }
 
+void MoonlightEngineSession::notifyPictureReturned()
+{
+    if (!m_streaming.load(std::memory_order_acquire)) {
+        return;
+    }
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_USEREVENT;
+    event.user.code = kPictureReturnEventCode;
+    // Thread-safe in SDL; the watch runs on the engine loop's GUI thread and emits
+    // `pictureReturned` there, so the facade moves to `streaming` without needing a Qt pump.
+    SDL_PushEvent(&event);
+}
+
 void MoonlightEngineSession::interrupt()
 {
     // CUST-22 / ADR-0176 (R4 F13): an involuntary end never leaves the question behind. The site is
@@ -380,7 +413,9 @@ void dismissEndChoice()
 bool endChoiceOpen()
 {
 #ifdef _WIN32
-    return EndChoiceDialog::isOpen();
+    // CR-06: the stream window owns the popup and Windows destroys it with the owner before
+    // `run()` returns. The latch records that unanswered destruction; explicit dismissal does not.
+    return EndChoiceDialog::isOpen() || EndChoiceDialog::questionWasTornDownOpen();
 #else
     return false;
 #endif

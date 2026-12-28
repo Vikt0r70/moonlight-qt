@@ -182,6 +182,7 @@ ApplicationWindow {
         id: segue
         window: window
         lifecycle: seatHub.session
+        client: seatHub
     }
 
     // CUST-22 / ADR-0176: every deliberate exit asks the one end question first. While the real

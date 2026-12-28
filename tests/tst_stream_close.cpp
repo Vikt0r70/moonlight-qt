@@ -502,6 +502,25 @@ private slots:
         QVERIFY(!EndChoiceDialog::isOpen());
     }
 
+    /// CR-06: Windows destroys the owned popup with the stream window before the adapter reads
+    /// `endChoiceOpen()` after `exec()`. That unanswered destruction must latch, and `endRun()`
+    /// clears it for the next run.
+    void theOwnerWindowDyingWithTheQuestionOpenLatchesTornDown()
+    {
+        openFreeQuestion();
+        QVERIFY(EndChoiceDialog::isOpen());
+        QVERIFY(!EndChoiceDialog::questionWasTornDownOpen());
+        SDL_DestroyWindow(m_window);
+        m_window = nullptr;
+        m_streamHwnd = nullptr;
+        pumpWindows(80);
+        QVERIFY(m_answers.isEmpty());
+        QVERIFY(!EndChoiceDialog::isOpen());
+        QVERIFY(EndChoiceDialog::questionWasTornDownOpen());
+        EndChoiceDialog::endRun();
+        QVERIFY(!EndChoiceDialog::questionWasTornDownOpen());
+    }
+
 private:
     void openFreeQuestion()
     {

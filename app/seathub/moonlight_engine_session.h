@@ -11,6 +11,7 @@
 // the fork boundary is unchanged: no engine file is edited to construct, attach or drive the
 // session.
 
+#include <atomic>
 #include <QByteArray>
 #include <QByteArrayView>
 #include <QString>
@@ -70,6 +71,10 @@ public:
     /// fails closed on `launchApp()` instead.
     void fetchAppList();
     bool hasAppList() const { return m_appListRead; }
+    /// True when reading the list got no answer from the host (a temporary network failure), as
+    /// opposed to a refusal or a list that names no single application. WR-01: a reconnect retries
+    /// this instead of failing the try.
+    bool appListUnreachable() const { return m_appListUnreachable; }
 
     /// The application to stream, resolved from the host's own list.
     ///
@@ -87,6 +92,7 @@ private:
     NvComputer* m_computer;
     bool m_paired = false;
     bool m_appListRead = false;
+    bool m_appListUnreachable = false;
 };
 
 /// Upstream's `Session`, behind the engine seam.
@@ -118,6 +124,7 @@ public:
     void stopAfterEndDispatched() override;
     bool endQuestionOpenAtRunEnd() const override { return m_questionOpenAtRunEnd; }
     bool publishOverlaySurface(SDL_Surface* surface) override;
+    void notifyPictureReturned() override;
 
     /// ADR-0190 AD-1 (HUB-03/HUB-04): push one synthetic Ctrl+Alt+Shift+<letter> keydown, the
     /// engine's own combo. No-op unless the stream is running: an event pushed with no engine loop
@@ -161,7 +168,7 @@ private:
     PairedHostPtr m_host;
     Session* m_engine = nullptr;
     /// True only between `run()` entering and leaving the engine's own event loop (ADR-0190).
-    bool m_streaming = false;
+    std::atomic<bool> m_streaming{false};
     /// 08-09 (H11): the engine's own `connectionStarted` arrived for the current run, so this run
     /// really started streaming. Set from that signal, cleared when a run begins - never inferred
     /// from `m_streaming` (which is already true while connecting) or from a window existing.

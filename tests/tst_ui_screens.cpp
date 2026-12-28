@@ -1576,14 +1576,19 @@ void TstUiScreens::reconnectingScreenShowsTheCopyAndStopTryingWorks()
     QTRY_COMPARE(stopButton->property("enabled").toBool(), true);
     QVERIFY2(stopButton->property("activeFocusOnTab").toBool(),
              "Stop trying must be reachable by Tab");
-    buttonItem->forceActiveFocus();
+    // WR-05: no forced focus and no direct slot call. The loaded screen focuses its one action;
+    // keyboard Return/keypad Enter and a real mouse click at the visible button must all act.
     QTRY_VERIFY(buttonItem->hasActiveFocus());
     QTest::keyClick(&window, Qt::Key_Space);
     QTRY_COMPARE(client.reconnectStops(), 1);
     QTest::keyClick(&window, Qt::Key_Return);
     QTRY_COMPARE(client.reconnectStops(), 2);
-    QMetaObject::invokeMethod(stopButton, "clicked");
+    QTest::keyClick(&window, Qt::Key_Enter);
     QTRY_COMPARE(client.reconnectStops(), 3);
+    const QPoint clickPoint = buttonItem->mapToScene(
+        QPointF(buttonItem->width() / 2.0, buttonItem->height() / 2.0)).toPoint();
+    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, clickPoint);
+    QTRY_COMPARE(client.reconnectStops(), 4);
 }
 
 namespace {

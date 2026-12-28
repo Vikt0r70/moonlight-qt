@@ -145,6 +145,9 @@ public:
     static bool show(HWND owner, SDL_Window* sdlWindow, const EndChoiceLabels& labels, Result result);
 
     static bool isOpen();
+    /// True if the last run's owner window was destroyed while an unanswered question was still
+    /// open on it (CR-06). Reset at `beginRun` and `endRun`.
+    static bool questionWasTornDownOpen();
     static void bringToFront();
 
     /// The stream ended on its own (network, engine, forced teardown): close the question with no
@@ -312,6 +315,10 @@ struct State
 };
 
 inline State* g_state = nullptr;
+// CR-06: the owner window (the stream) died while this question was still unanswered and open,
+// so Windows destroyed the popup with it before anyone read `isOpen()`. Explicit dismissals set
+// `State::closed` first and never set this.
+inline bool g_ownerDestroyedOpen = false;
 inline HWND g_streamHwnd = nullptr;
 inline SDL_Window* g_streamWindow = nullptr;
 inline DWORD g_streamThread = 0;
@@ -1144,6 +1151,9 @@ inline LRESULT CALLBACK dialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     }
     case WM_NCDESTROY: {
         if (st) {
+            if (!st->closed) {
+                g_ownerDestroyedOpen = true;
+            }
             if (st->headingFont) {
                 DeleteObject(st->headingFont);
             }
@@ -1331,6 +1341,11 @@ inline void EndChoiceDialog::forgetLastAnswer()
 inline bool EndChoiceDialog::isOpen()
 {
     return end_choice_detail::g_state != nullptr;
+}
+
+inline bool EndChoiceDialog::questionWasTornDownOpen()
+{
+    return end_choice_detail::g_ownerDestroyedOpen;
 }
 
 inline void EndChoiceDialog::bringToFront()
@@ -1642,6 +1657,7 @@ inline void EndChoiceDialog::beginRun(AnswerSink sink, StreamConfirmedFn streamC
         finish(EndChoice::None);
     }
     detachStreamWindow();
+    g_ownerDestroyedOpen = false;
     g_runAnswer = std::move(sink);
     g_runStreamConfirmed = std::move(streamConfirmed);
     g_stop = nullptr;
@@ -1656,6 +1672,7 @@ inline void EndChoiceDialog::endRun()
         finish(EndChoice::None);
     }
     detachStreamWindow();
+    g_ownerDestroyedOpen = false;
     g_runAnswer = nullptr;
     g_runStreamConfirmed = nullptr;
     g_stop = nullptr;
@@ -1755,6 +1772,7 @@ public:
     static void forgetLastAnswer() {}
     static bool show(void*, void*, const EndChoiceLabels&, Result) { return false; }
     static bool isOpen() { return false; }
+    static bool questionWasTornDownOpen() { return false; }
     static void bringToFront() {}
     static void dismissWithoutAnswer() {}
     static void attachStreamWindow(void*, void*, unsigned long) {}

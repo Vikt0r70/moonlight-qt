@@ -13,6 +13,26 @@ Item {
     /// The SeatHubClient facade. The only object this screen may talk to (D-35).
     property var client: null
 
+    function publishStopRect() {
+        if (!root.client || !stopTryingButton) {
+            return
+        }
+        const p = stopTryingButton.mapToItem(null, 0, 0)
+        root.client.reconnectStopRect = Qt.rect(p.x, p.y,
+                                                stopTryingButton.width,
+                                                stopTryingButton.height)
+    }
+
+    onVisibleChanged: publishStopRect()
+    onWidthChanged: publishStopRect()
+    onHeightChanged: publishStopRect()
+    Component.onCompleted: {
+        publishStopRect()
+        if (stopTryingButton) {
+            stopTryingButton.forceActiveFocus()
+        }
+    }
+
     Column {
         id: column
         anchors.horizontalCenter: parent.horizontalCenter
@@ -133,6 +153,11 @@ Item {
                     font.pixelSize: Metrics.fontCaption
                 }
             }
+
+            onXChanged: root.publishStopRect()
+            onYChanged: root.publishStopRect()
+            onWidthChanged: root.publishStopRect()
+            onHeightChanged: root.publishStopRect()
 
             function stopTrying() {
                 if (root.client) {

@@ -27,6 +27,10 @@ Item {
     // The SeatHub lifecycle that owns the engine Session - `client.session`.
     property var lifecycle
 
+    // CR-01/CR-07: the facade state. A reconnect keeps its shell until real picture evidence
+    // moves the facade to `streaming`; a rejected late start never hides the shell.
+    property var client: null
+
     // DEF-04: where the customer left the window. Saved on the hide, restored on the show.
     property var savedGeometry: Qt.rect(0, 0, 0, 0)
     property int savedVisibility: Window.Windowed
@@ -106,10 +110,31 @@ Item {
         console.debug("RentaPC: stream stage failed -", stage, errorCode, failingPorts)
     }
 
+    Connections {
+        target: segue.client
+
+        function onAppStateChanged() {
+            // The reconnect return is proven by picture evidence (`streaming`), not by the
+            // engine's early connectionStarted.
+            if (segue.client && segue.client.appState === "streaming" && window.visible) {
+                saveWindowPlacement()
+                window.visible = false
+            }
+        }
+    }
+
     function connectionStarted() {
         // D-01: hide the Qt window now. The engine creates its SDL window after this
         // signal, so the two are never visible together and nothing of the launcher is
-        // left behind the stream.
+        // left behind the stream. During a reconnect try (state `reconnecting`), or after a
+        // late start that was stopped (home/error/signedout), keep the shell visible.
+        if (segue.client) {
+            const state = segue.client.appState
+            if (state === "reconnecting" || state === "home" || state === "error"
+                || state === "signed_out") {
+                return
+            }
+        }
         saveWindowPlacement()
         window.visible = false
     }
