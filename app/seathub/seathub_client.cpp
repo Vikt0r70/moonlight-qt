@@ -5872,7 +5872,8 @@ bool SeatHubClient::startReconnectIfLost()
     facts.terminationCode = code == kNoTerminationCode ? seathub::kNoEngineTerminationCode : code;
     facts.quitBeforeCode = m_quitBeforeCode.load(std::memory_order_relaxed);
     facts.endMarked = m_customerQuit || m_manualEndObserved.load(std::memory_order_relaxed)
-        || m_endChoiceHas || m_endDispatchedForAttempt || m_endStopRequested;
+        || m_cancelRequested || m_endChoiceHas || m_endDispatchedForAttempt
+        || m_endStopRequested;
     // Any claim of this session's End also marks it ended or dispatched above, or comes from a
     // path that runs before a stream; a second claim below would find the guard taken.
     facts.endClaimed = m_teardownGuard.started();
