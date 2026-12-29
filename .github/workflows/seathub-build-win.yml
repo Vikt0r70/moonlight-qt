@@ -301,17 +301,16 @@ jobs:
         shell: pwsh
         run: ./scripts/build-seathub.ps1
 
-      # SC15: suites that no earlier CI step ran. Named-suite mode builds each with the same
-      # Qt 6.11.2 and sentry-native 0.17.1 install the build above produced, and prints
-      # NAMED_SUITES_PASSED only when all pass. tst_pairing_key (ADR-0109) proves the pairing key
-      # keeps a zero byte inside the digest.
-      - name: Run the telemetry, engine-boundary and pairing-key suites
+      # Every suite, on a machine with a desktop: the release job may run where no window can be
+      # shown, and then relies on this run for the window suites. Built with the same Qt 6.11.2 and
+      # sentry-native 0.17.1 install the build above produced; prints ALL_SUITES_PASSED only when all pass.
+      - name: Run all suites
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $out = (& cmd.exe /d /s /c 'tests\run-all-suites.cmd tst_telemetry tst_d28_boundary tst_pairing_key' 2>&1 | Out-String)
+          $out = (& cmd.exe /d /s /c 'tests\run-all-suites.cmd' 2>&1 | Out-String)
           Write-Host $out
-          if ($out -notmatch 'NAMED_SUITES_PASSED') { throw "tst_telemetry / tst_d28_boundary / tst_pairing_key did not pass." }
+          if ($out -notmatch 'ALL_SUITES_PASSED') { throw "run-all-suites did not pass." }
 
       # ADR-0063, D-01/SC-10, D-12: runs for every build. No DSN may ever be compiled into what
       # ships (a DSN can only submit events, but D-45 still forbids shipping one), and no PDB may
