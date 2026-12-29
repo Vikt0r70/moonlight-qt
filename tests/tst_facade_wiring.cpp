@@ -18029,7 +18029,9 @@ private slots:
 
         // From here this thread runs no event loop - the state it is in during a real stream - so
         // only the sampler's own thread can record the stall and start the delivery.
-        QThread::msleep(220); // several full windows with no sample
+        // 25 windows (not 5): CI load once delayed the 40 ms network-thread timer past 220 ms, so no
+        // empty window existed before the sample below. The assertions still require at least two.
+        QThread::msleep(1000); // several full windows with no sample
         feedOneSample(client); // the first non-empty rollup follows
         QVERIFY2(waitWithoutTheEventLoop([&]() {
                      return !evidenceEntries(QStringLiteral("stall_window")).isEmpty()
@@ -18064,7 +18066,7 @@ private slots:
         QVERIFY(!QTest::currentTestFailed());
         QVERIFY(settleIntoTheStream(client, &ticks));
 
-        QThread::msleep(220); // empty windows only: no non-empty rollup ever follows
+        QThread::msleep(1000); // empty windows only: no non-empty rollup ever follows
         QVERIFY(evidenceEntries(QStringLiteral("stall_window")).isEmpty());
 
         emit engine->sessionFinished(0);
@@ -18090,7 +18092,7 @@ private slots:
         beginStreaming(client, first, &ticks, 90, 80);
         QVERIFY(!QTest::currentTestFailed());
         QVERIFY(settleIntoTheStream(client, &ticks));
-        QThread::msleep(220);
+        QThread::msleep(1000);
         emit first->sessionFinished(0);
         emit first->readyForDeletion();
         QCOMPARE(evidenceEntries(QStringLiteral("stall_window")).size(), 1);
