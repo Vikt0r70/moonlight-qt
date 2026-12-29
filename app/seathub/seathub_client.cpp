@@ -5190,6 +5190,14 @@ QVariantMap SeatHubClient::readAgentConfigFile(const QUrl& fileUrl)
 
 void SeatHubClient::signOut()
 {
+    // BL-04: revoke picture eligibility and clear the cleanup before reading the saved-End state
+    // for the sign-out End. A decoder callback racing the account switch can then either see no
+    // cleanup or finish first and leave m_returnEndRemoved true for the fresh write below.
+    abandonReconnectOutcome();
+    {
+        std::lock_guard<std::mutex> lock(m_returnEndMutex);
+        m_returnEnd.reset();
+    }
     // WR-07: signing out during a reconnect try still makes the normal End attempt while the
     // credential is authenticated. The request is issued before the revoke below; offline it is
     // non-blocking and the durable record stays for the next start of this account.
@@ -5222,13 +5230,6 @@ void SeatHubClient::signOut()
                     });
                 });
         }
-    }
-    // BL-04: revoke picture eligibility before the try stops, so a decoder callback racing the
-    // account switch cannot still post streaming or retire the saved End.
-    abandonReconnectOutcome();
-    {
-        std::lock_guard<std::mutex> lock(m_returnEndMutex);
-        m_returnEnd.reset();
     }
     m_returnEndRemoved.store(false, std::memory_order_release);
     m_deferredAttachedEnd = DeferredAttachedEnd();
@@ -6754,6 +6755,7 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
     if (m_deferredTeardownGuardReset) {
         m_deferredTeardownGuardReset = false;
         m_teardownGuard.reset();
+        setRetryBusy(false);
     }
     if (m_deferredAttachedEnd.set) {
         DeferredAttachedEnd deferred = m_deferredAttachedEnd;

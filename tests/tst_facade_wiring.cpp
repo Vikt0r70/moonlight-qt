@@ -17538,6 +17538,67 @@ private slots:
         QVERIFY(savedEndOnDisk());
     }
 
+    void aSignOutCannotQueueItsEndBeforeThePictureCleanupRacingIt()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        m_fake->answerEnd(0, QByteArray());
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->connectionStarted();
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(savedEndOnDisk());
+
+        // BL-02: pause the decoder after its commit, then run signOut on the control-plane thread so
+        // its End request reaches the end probe synchronously before signOut's revoke/reset. The
+        // probe releases the decoder and waits for its cleanup: on old code the decoder deletes the
+        // saved file before signOut queues the End from the stale durable flag.
+        QSemaphore entered(0);
+        QSemaphore release(0);
+        QSemaphore probed(0);
+        client.setReconnectPictureCommitHookForTest([&]() {
+            entered.release();
+            release.acquire();
+        });
+        m_fake->setEndProbe([this, &release, &probed]() {
+            probed.release();
+            release.release();
+            for (int i = 0; i < 250 && savedEndOnDisk(); ++i) {
+                QThread::msleep(2);
+            }
+            return savedEndOnDisk();
+        });
+        OsdCompositor* compositor = &client.hud()->compositor();
+        std::thread picture([compositor]() {
+            SDL_Surface* surface = OsdCompositor::rasterize(
+                Overlay::OverlayDebug,
+                "Rendering frame rate: 59.00 FPS\nAverage network latency: 23 ms (variance: 1 ms)",
+                true, SDL_Color{255, 255, 255, 255}, compositor);
+            if (surface) {
+                SDL_FreeSurface(surface);
+            }
+        });
+        QVERIFY2(entered.tryAcquire(1, 2000), "the decoder never reached the picture-commit hook");
+        QMetaObject::invokeMethod(
+            client.controlPlane(), [&client]() { client.signOut(); }, Qt::BlockingQueuedConnection);
+        QVERIFY2(probed.tryAcquire(1, 1000), "signOut did not reach the End probe");
+        picture.join();
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        QVERIFY2(savedEndOnDisk(),
+                 "signOut queued the End after the racing picture removed the saved record");
+        QVERIFY2(m_fake->endOutboxExistedAtFirstEnd(),
+                 "the offline End was not durable when signOut sent it");
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        QVERIFY(savedEndOnDisk());
+    }
+
     void anOrdinaryInStreamEndFinishesHomeBeforeTheEngineReleases()
     {
         const QString playsPath = QStringLiteral("/api/sessions");
@@ -17604,6 +17665,54 @@ private slots:
 
         emit engine->sessionFinished(0);
         emit engine->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(playsPath), playsBefore + 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 5000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-fresh"));
+        endStreaming(client, engine);
+    }
+
+    void aFailedTeardownAfterTryAgainClearsRetryBusyOnRelease()
+    {
+        const QString playsPath = QStringLiteral("/api/sessions");
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        client.teardown()->setVerifyIntervalMs(1);
+        // The Try again End fails, leaving the saved record owed while the old engine is active.
+        m_fake->answerEnd(0);
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("CANCELLED"),
+                              QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-fresh\"}"));
+        QVERIFY(client.session()->start(nullptr));
+
+        client.retry();
+        QTRY_VERIFY_WITH_TIMEOUT(client.retryBusy(), 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")) >= 1, 5000);
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(150);
+        QVERIFY(client.session()->active());
+        QVERIFY(client.retryBusy());
+
+        emit engine->sessionFinished(0);
+        emit engine->readyForDeletion();
+        // BL-01: releasing the engine replays the deferred guard reset and must clear the busy
+        // wait, not leave Try again/Play locked for ever with the End still owed.
+        QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ending"), 5000);
+
+        // When the customer tries again after the failed End, the old session is ended cleanly
+        // and a fresh Play goes out once the server accepts it.
+        m_fake->answerEnd(200);
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("CANCELLED"),
+                              QStringLiteral("CUSTOMER_ENDED"));
+        const int playsBefore = m_fake->countOfPathEndingWith(playsPath);
+        client.start();
         QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(
             m_fake->countOfPathEndingWith(playsPath), playsBefore + 1, 5000);
