@@ -17304,6 +17304,10 @@ private slots:
         // route, not the generic pre-stream route.
         QCOMPARE(rig.engine(1)->confirmedActiveRequests.load(), 1);
         QCOMPARE(rig.engine(1)->endChoiceRequests.load(), 0);
+        // The End is accepted and the session becomes terminal while the replacement engine is
+        // still active; the deferred completion must replay after its release.
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("COMPLETED"),
+                              QStringLiteral("CUSTOMER_ENDED"));
         emit rig.engine(1)->endChoiceAnswered(EndChoiceAnswer{false, -1, true});
         QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
@@ -17317,6 +17321,15 @@ private slots:
         emit rig.engine(1)->readyForDeletion();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
         QCOMPARE(endRequests(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 5000);
+        QVERIFY(client.attachedSessionId().isEmpty());
+        QVERIFY(!client.requestShellClose(nullptr));
+        const int playsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions"));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-fresh\"}"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), playsBefore + 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 5000);
     }
 
     void anEndAnswerDuringStartingWithFailedOrFastTeardownWaitsForRelease_data()
@@ -17374,6 +17387,21 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
         QTRY_VERIFY_WITH_TIMEOUT(!client.updates()->blockedBySession(), 5000);
         QCOMPARE(endRequests(), 1);
+        if (failedPost) {
+            // The End POST failed, so the record is still owed and Home stays on ending; the
+            // deferred guard release still lets the customer retry the End rather than wedging.
+            QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        } else {
+            QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 5000);
+            QVERIFY(client.attachedSessionId().isEmpty());
+            QVERIFY(!client.requestShellClose(nullptr));
+            const int playsBefore = m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions"));
+            m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-fresh\"}"));
+            client.start();
+            QTRY_COMPARE_WITH_TIMEOUT(
+                m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), playsBefore + 1, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 5000);
+        }
     }
 
     void aCommittedPictureReturnWinsOverALaterStop()
@@ -17476,8 +17504,8 @@ private slots:
 
         // BL-04: pause the decoder-side return after its commit but before it touches liveness or
         // the saved record, then sign out. The cleanup must see the sign-out has taken ownership.
-        QSemaphore entered(1);
-        QSemaphore release(1);
+        QSemaphore entered(0);
+        QSemaphore release(0);
         client.setReconnectPictureCommitHookForTest([&]() {
             entered.release();
             release.acquire();
@@ -17495,10 +17523,9 @@ private slots:
         const bool hooked = entered.tryAcquire(1, 2000);
         client.signOut();
         QCOMPARE(client.appState(), QStringLiteral("signed_out"));
-        if (hooked) {
-            release.release();
-        }
+        release.release();
         picture.join();
+        QVERIFY2(hooked, "the decoder never reached the picture-commit hook");
         QCoreApplication::processEvents(QEventLoop::AllEvents);
         QTest::qWait(50);
         QVERIFY2(savedEndOnDisk(),
@@ -17509,6 +17536,118 @@ private slots:
         QCoreApplication::processEvents(QEventLoop::AllEvents);
         QTest::qWait(50);
         QVERIFY(savedEndOnDisk());
+    }
+
+    void anOrdinaryInStreamEndFinishesHomeBeforeTheEngineReleases()
+    {
+        const QString playsPath = QStringLiteral("/api/sessions");
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        WalletTicks ticks;
+        beginStreaming(client, engine, &ticks, 10, 10);
+        QVERIFY(!QTest::currentTestFailed());
+        // The ordinary stream has its engine on the stack while teardown completes.
+        QVERIFY(client.session()->start(nullptr));
+        client.teardown()->setVerifyIntervalMs(1);
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("CANCELLED"),
+                              QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerEnd(200);
+
+        QVERIFY(client.requestEndChoice(nullptr));
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, true});
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live/end")), 1, 5000);
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(150);
+        // CR-02: the normal in-stream path must clean up at teardown completion, even though this
+        // fake engine's lifecycle is still active until readyForDeletion.
+        QVERIFY(client.session()->active());
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 5000);
+        QVERIFY(client.attachedSessionId().isEmpty());
+        QVERIFY(!client.requestShellClose(nullptr));
+
+        emit engine->sessionFinished(0);
+        emit engine->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        const int playsBefore = m_fake->countOfPathEndingWith(playsPath);
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-fresh\"}"));
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(playsPath), playsBefore + 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 5000);
+        endStreaming(client, engine);
+    }
+
+    void aFailedStartEndCompletedBeforeReleaseLetsTryAgainPlay()
+    {
+        const QString playsPath = QStringLiteral("/api/sessions");
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        client.teardown()->setVerifyIntervalMs(1);
+        m_fake->answerEnd(200);
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("CANCELLED"),
+                              QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-fresh\"}"));
+        QVERIFY(client.session()->start(nullptr));
+
+        client.retry();
+        QTRY_VERIFY_WITH_TIMEOUT(client.retryBusy(), 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/end-before-stream")) >= 1, 5000);
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(150);
+        QVERIFY(client.session()->active());
+        const int playsBefore = m_fake->countOfPathEndingWith(playsPath);
+
+        emit engine->sessionFinished(0);
+        emit engine->readyForDeletion();
+        QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(playsPath), playsBefore + 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 5000);
+        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-fresh"));
+        endStreaming(client, engine);
+    }
+
+    void aHorizonAfterThePictureRemovedTheSavedEndWritesAFreshEnd()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        m_fake->answerEnd(0, QByteArray());
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->connectionStarted();
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        // The decoder removes the saved End on the winning picture, but the queued GUI handoff has
+        // not run yet. A horizon now ends the rental: finishEndedStream must write a fresh record
+        // because the old file is already gone (WR-08/BL-04).
+        OsdCompositor* compositor = &client.hud()->compositor();
+        std::thread picture([compositor]() {
+            SDL_Surface* surface = OsdCompositor::rasterize(
+                Overlay::OverlayDebug,
+                "Rendering frame rate: 59.00 FPS\nAverage network latency: 23 ms (variance: 1 ms)",
+                true, SDL_Color{255, 255, 255, 255}, compositor);
+            if (surface) {
+                SDL_FreeSurface(surface);
+            }
+        });
+        picture.join();
+        // Do not pump the event loop here: the queued GUI handoff has not run yet.
+        QVERIFY(!savedEndOnDisk());
+        QMetaObject::invokeMethod(&client, "handleHorizonReached", Qt::DirectConnection);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.engine(1)->interrupts.load() >= 1, 5000);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(savedEndOnDisk(), 5000);
+        QCOMPARE(rig.built, 2);
     }
 
     void aServerGraceLongerThanTheSearchWindowDoesNotExtendIt()
@@ -18266,7 +18405,19 @@ private slots:
         // 25 windows (not 5): CI load once delayed the 40 ms network-thread timer past 220 ms, so no
         // empty window existed before the sample below. The assertions still require at least two.
         QThread::msleep(1000); // several full windows with no sample
-        feedOneSample(client); // the first non-empty rollup follows
+        // The render thread intentionally drops a sample when the sampler's tryLock is busy
+        // (`StreamQualitySampler::feed`). A single feed can collide with the 40 ms timer tick under
+        // CI load, so keep feeding without an event loop until the first non-empty rollup has
+        // flushed the stall; the assertions below still require one coalesced stall.
+        const qint64 feedDeadline = QDateTime::currentMSecsSinceEpoch() + 5000;
+        while (QDateTime::currentMSecsSinceEpoch() < feedDeadline) {
+            feedOneSample(client);
+            if (!evidenceEntries(QStringLiteral("stall_window")).isEmpty()
+                && m_fake->countOfPathEndingWith(QStringLiteral("/evidence")) > before) {
+                break;
+            }
+            QThread::msleep(5);
+        }
         QVERIFY2(waitWithoutTheEventLoop([&]() {
                      return !evidenceEntries(QStringLiteral("stall_window")).isEmpty()
                          && m_fake->countOfPathEndingWith(QStringLiteral("/evidence")) > before;

@@ -1439,6 +1439,10 @@ void SeatHubClient::beginSession(const QString& sessionId)
     m_startupStopRequested.store(false, std::memory_order_relaxed);
     m_startupBoundTimer->stop();
     m_reconnectOutcome.store(0, std::memory_order_release);
+    m_returnEndRemoved.store(false, std::memory_order_release);
+    m_deferredAttachedEnd = DeferredAttachedEnd();
+    m_deferredTeardownFailure = DeferredTeardownFailure();
+    m_deferredTeardownGuardReset = false;
     {
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
         m_returnEnd.reset();
@@ -5194,8 +5198,13 @@ void SeatHubClient::signOut()
         const QString endSessionId = m_sessionId;
         const bool failed = m_lostEnd.failed;
         const EndReport report = m_lostEnd.report;
-        const bool durable = m_lostEnd.durable;
-        const EndOutbox::Entry entry = m_lostEnd.entry;
+        EndOutbox::Entry entry = m_lostEnd.entry;
+        bool durable = m_lostEnd.durable
+            && !m_returnEndRemoved.load(std::memory_order_acquire);
+        if (!durable) {
+            durable = m_endOutbox.put(endSessionId, m_accountId, failed, report,
+                                      EndDelivery::Legacy, &entry);
+        }
         if (!m_teardownGuard.markStarted()) {
             // nothing to claim
         }
@@ -5221,6 +5230,10 @@ void SeatHubClient::signOut()
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
         m_returnEnd.reset();
     }
+    m_returnEndRemoved.store(false, std::memory_order_release);
+    m_deferredAttachedEnd = DeferredAttachedEnd();
+    m_deferredTeardownFailure = DeferredTeardownFailure();
+    m_deferredTeardownGuardReset = false;
     cancelPairingBeforeJournalClose(m_pairing);
     // A running try stops with the account. The saved End stays on disk, no longer held back.
     cancelReconnect();
@@ -6254,6 +6267,7 @@ bool SeatHubClient::startReconnectIfLost()
     }
     m_endOutbox.holdBack(m_sessionId);
     m_reconnectSession = true;
+    m_returnEndRemoved.store(false, std::memory_order_release);
     {
         auto cleanup = std::make_shared<ReturnEndCleanup>();
         cleanup->durable = m_lostEnd.durable;
@@ -6510,21 +6524,24 @@ void SeatHubClient::noteReturnPictureOnAnyThread()
         m_reconnectPictureCommitHookForTest();
     }
     // The winning picture return is the single point that closes grace and retires the drop End.
-    // BL-04: a sign-out, expiry or chosen End may clear the return cleanup between the CAS and
-    // here. If there is no live cleanup, the return no longer owns liveness or the saved record.
-    std::shared_ptr<ReturnEndCleanup> cleanup;
+    // BL-04: sign-out, expiry or a chosen End clears the cleanup under this mutex, so hold it
+    // across the consume, clean report and saved-record retirement. Unlock before the queued GUI
+    // handoff, which takes it again.
     {
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
-        cleanup = m_returnEnd;
-    }
-    if (!cleanup) {
-        return;
-    }
-    if (m_liveness) {
-        m_liveness->noteReconnected();
-    }
-    if (!cleanup->durable || m_endOutbox.removeIfMatches(cleanup->entry)) {
-        m_endOutbox.holdBack(QString());
+        std::shared_ptr<ReturnEndCleanup> cleanup = std::move(m_returnEnd);
+        if (!cleanup) {
+            return;
+        }
+        if (m_liveness) {
+            m_liveness->noteReconnected();
+        }
+        if (!cleanup->durable || m_endOutbox.removeIfMatches(cleanup->entry)) {
+            if (cleanup->durable) {
+                m_returnEndRemoved.store(true, std::memory_order_release);
+            }
+            m_endOutbox.holdBack(QString());
+        }
     }
     if (QThread::currentThread() == thread()) {
         applyPictureReturn();
@@ -6646,11 +6663,13 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
     // `POST /api/sessions/{id}/end`, no rig-side disable or unpair, no local clear, and no
     // `teardownCompleted()`. The flag is also atomic, which removes the unsynchronised
     // cross-thread read the security re-audit flagged on the same line (defect F-9).
+    const bool lostEndOnDisk = m_lostEnd.durable
+        && !m_returnEndRemoved.load(std::memory_order_acquire);
     if (inControlPlaneSession() && !m_endDispatchedForAttempt && claimEnd()) {
         if (lost && m_sessionEnded) {
             // The server has already ended this rental: delete the record saved at the drop
             // instead of sending an End for a session that is over.
-            if (m_lostEnd.durable) {
+            if (lostEndOnDisk) {
                 m_endOutbox.removeIfMatches(m_lostEnd.entry);
             }
             m_hasSentEndEntry = false;
@@ -6675,7 +6694,8 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
             // to the account that pressed it. This is the ordinary in-stream quit path; the
             // pre-engine path (`endAttachedSessionBeforeStream()`) saves the same record.
             EndOutbox::Entry written = m_lostEnd.entry;
-            const bool durable = lost ? m_lostEnd.durable
+            const bool durable = (lost && lostEndOnDisk)
+                                      ? true
                                       : m_endOutbox.put(m_sessionId, m_accountId, failed, report,
                                                         EndDelivery::Legacy, &written);
             captureSentEndIntent(m_sessionId, EndDelivery::Legacy, durable ? &written : nullptr);
@@ -6720,9 +6740,36 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
     m_tryAbandoned.store(false, std::memory_order_relaxed);
     m_startupStopRequested.store(false, std::memory_order_relaxed);
     m_serverGraceDeadline = QDateTime();
+    m_graceDeadlineMonoMs.store(0, std::memory_order_relaxed);
+    m_reconnectDeadlineMonoMs.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
         m_returnEnd.reset();
+    }
+    m_returnEndRemoved.store(false, std::memory_order_release);
+
+    // BL-02: replay a completion or failure that arrived while the replacement engine was still
+    // inside its blocking start. The engine has been released now, so the stored result can take
+    // the normal path exactly once.
+    if (m_deferredTeardownGuardReset) {
+        m_deferredTeardownGuardReset = false;
+        m_teardownGuard.reset();
+    }
+    if (m_deferredAttachedEnd.set) {
+        DeferredAttachedEnd deferred = m_deferredAttachedEnd;
+        m_deferredAttachedEnd = DeferredAttachedEnd();
+        if (deferred.sessionId == m_sessionId && deferred.token != 0
+            && deferred.token == m_sentEndToken) {
+            finishAttachedEnd(deferred.finalSession, deferred.sessionId, deferred.token);
+        }
+    }
+    if (m_deferredTeardownFailure.set) {
+        DeferredTeardownFailure deferred = m_deferredTeardownFailure;
+        m_deferredTeardownFailure = DeferredTeardownFailure();
+        if (deferred.sessionId == m_sessionId && deferred.token != 0
+            && deferred.token == m_sentEndToken) {
+            handleTeardownFailed(deferred.failure, deferred.sessionId, deferred.token);
+        }
     }
 }
 
@@ -8625,10 +8672,19 @@ void SeatHubClient::finishAttachedEnd(const SessionInfo& finalSession, const QSt
         emit connectFailedChanged();
     }
 
-    // BL-02: a teardown answer can arrive while the replacement engine is still inside its
-    // blocking start. Keep the attached session, liveness/updater block, guard and Home until
-    // `handleReadyForDeletion` releases that engine and finishes the abandoned try once.
-    if (m_session && m_session->active()) {
+    // BL-02: defer completion only while a replacement engine is still inside its blocking start.
+    // The normal in-stream path keeps 0.1.58's immediate cleanup (the engine releases after this).
+    const bool replacementStartActive = m_session && m_session->active()
+        && (m_reconnect.state() != seathub::StreamReconnect::State::Idle
+            || m_reconnectAbandoned.load(std::memory_order_relaxed)
+            || m_tryAbandoned.load(std::memory_order_relaxed)
+            || m_startupStopRequested.load(std::memory_order_relaxed)
+            || m_retryBusy);
+    if (replacementStartActive) {
+        m_deferredAttachedEnd.set = true;
+        m_deferredAttachedEnd.finalSession = finalSession;
+        m_deferredAttachedEnd.sessionId = sessionId;
+        m_deferredAttachedEnd.token = token;
         return;
     }
 
@@ -8759,13 +8815,13 @@ void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QS
     // the guard the same way a completed teardown does. `m_sessionId` itself is left attached: the
     // session is still the server's to end, and a customer who tries again gets exactly the "end
     // it, then a fresh Play" sequence C4 already describes.
-    // BL-02: while a replacement engine is still starting, leave the guard claimed and defer the
-    // visible Home/error and the final cleanup to `handleReadyForDeletion`.
     const bool engineStillActive = m_session && m_session->active();
-    if (!engineStillActive) {
-        m_teardownGuard.reset();
-    }
-    setRetryBusy(false);
+    const bool replacementStartActive = engineStillActive
+        && (m_reconnect.state() != seathub::StreamReconnect::State::Idle
+            || m_reconnectAbandoned.load(std::memory_order_relaxed)
+            || m_tryAbandoned.load(std::memory_order_relaxed)
+            || m_startupStopRequested.load(std::memory_order_relaxed)
+            || m_retryBusy);
 
     // V-OUTBOX (V42/L06): what the End answered decides whether the record is done. A canonical 404
     // from the teardown POST is not proof the session is gone; only the drain's authenticated owned
@@ -8774,16 +8830,30 @@ void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QS
     // over. Anything else with no record is surfaced below.
     const bool hasRecord = !m_accountId.isEmpty()
         && m_endOutbox.hasQueuedForAccount(m_accountId);
-    if (hasRecord) {
-        updateHomeStatusForEndOutbox();
-        if (!engineStillActive) {
-            setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
-                                    : QString::fromLatin1(kStateHome));
+    if (replacementStartActive) {
+        if (hasRecord) {
+            updateHomeStatusForEndOutbox();
+            m_deferredTeardownGuardReset = true;
+            scheduleEndOutboxRetry();
+            return;
         }
-        scheduleEndOutboxRetry();
+        if (hasUnconfirmedEndForAccount()) {
+            scheduleEndOutboxRetry();
+        }
+        m_deferredTeardownFailure.set = true;
+        m_deferredTeardownFailure.failure = failure;
+        m_deferredTeardownFailure.sessionId = sessionId;
+        m_deferredTeardownFailure.token = token;
         return;
     }
-    if (engineStillActive) {
+    // Normal in-stream path keeps 0.1.58's immediate reset and Home/error outcome.
+    m_teardownGuard.reset();
+    setRetryBusy(false);
+    if (hasRecord) {
+        updateHomeStatusForEndOutbox();
+        setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
+                                : QString::fromLatin1(kStateHome));
+        scheduleEndOutboxRetry();
         return;
     }
 

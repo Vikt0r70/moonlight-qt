@@ -1925,6 +1925,26 @@ private:
     };
     std::mutex m_returnEndMutex;
     std::shared_ptr<ReturnEndCleanup> m_returnEnd;
+    std::atomic<bool> m_returnEndRemoved{false};
+    /// BL-02: teardown completion/failure that arrived while a replacement engine was still inside
+    /// its blocking start; replayed once when `readyForDeletion()` releases that engine.
+    struct DeferredAttachedEnd
+    {
+        bool set = false;
+        SessionInfo finalSession;
+        QString sessionId;
+        quint64 token = 0;
+    };
+    DeferredAttachedEnd m_deferredAttachedEnd;
+    struct DeferredTeardownFailure
+    {
+        bool set = false;
+        SeatHubFailure failure;
+        QString sessionId;
+        quint64 token = 0;
+    };
+    DeferredTeardownFailure m_deferredTeardownFailure;
+    bool m_deferredTeardownGuardReset = false;
     // 0=None, 1=Searching, 2=Awaiting picture, 3=Committed return, 4=Abandoned.
     std::atomic<int> m_reconnectOutcome{0};
     std::atomic<bool> m_tryAbandoned{false};
