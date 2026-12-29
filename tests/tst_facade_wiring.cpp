@@ -2584,6 +2584,20 @@ private:
         return QJsonDocument(body).toJson(QJsonDocument::Compact);
     }
 
+    static QByteArray reconnectSessionWithGrace(const QDateTime& grace)
+    {
+        QJsonObject body;
+        body.insert(QStringLiteral("id"), QStringLiteral("s-live"));
+        body.insert(QStringLiteral("state"), QStringLiteral("ACTIVE"));
+        body.insert(QStringLiteral("quality_profile"), QStringLiteral("1080p60"));
+        body.insert(QStringLiteral("minutes_billed"), 0);
+        body.insert(QStringLiteral("reconnect_count"), 0);
+        body.insert(QStringLiteral("requested_at"), QStringLiteral("2026-09-19T00:00:00Z"));
+        body.insert(QStringLiteral("grace_deadline_at"),
+                    grace.toUTC().toString(Qt::ISODateWithMs));
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    }
+
     /// The engines one Play may build, handed out one per engine build. Declare it before the client.
     struct ReconnectRig
     {
@@ -17267,6 +17281,12 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
         QVERIFY2(rig.engine(1)->runs.isEmpty(), "CR-05: the engine must not block before the hook");
         QVERIFY(client.liveness()->stage() != QStringLiteral("streaming"));
+
+        // BL-05: no engine started, so no abandoned flag may survive on Home and swallow a later
+        // revoked sign-in sequence.
+        client.setSignedOutNoticeMs(1);
+        emit client.sse()->revoked();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 5000);
     }
 
     void anEndAnswerDuringTheStartingEngineWaitsForRelease()
@@ -17299,6 +17319,63 @@ private slots:
         QCOMPARE(endRequests(), 1);
     }
 
+    void anEndAnswerDuringStartingWithFailedOrFastTeardownWaitsForRelease_data()
+    {
+        QTest::addColumn<bool>("hold");
+        QTest::addColumn<bool>("failedPost");
+        QTest::addColumn<bool>("fastCompleted");
+        QTest::newRow("Stop + failed POST") << false << true << false;
+        QTest::newRow("Hold + failed POST") << true << true << false;
+        QTest::newRow("Stop + fast COMPLETED") << false << false << true;
+    }
+
+    void anEndAnswerDuringStartingWithFailedOrFastTeardownWaitsForRelease()
+    {
+        QFETCH(bool, hold);
+        QFETCH(bool, failedPost);
+        QFETCH(bool, fastCompleted);
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        if (failedPost) {
+            m_fake->answerEnd(0, QByteArray());
+        } else if (fastCompleted) {
+            m_fake->answerEnd(200);
+        }
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        if (fastCompleted) {
+            m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("COMPLETED"),
+                                  QStringLiteral("CUSTOMER_ENDED"));
+        }
+        QVERIFY(client.requestEndChoice(nullptr));
+        emit rig.engine(1)->endChoiceAnswered(
+            EndChoiceAnswer{hold, hold ? 30 : -1, true});
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        // Let the teardown POST answer (failed or fast COMPLETED) arrive before the engine releases.
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(150);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY2(client.updates()->blockedBySession(),
+                 "updater leaked unblocked before the starting engine released");
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        const QByteArray sent = m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end"));
+        if (hold) {
+            QVERIFY2(sent.contains("\"hold\":true"), sent.constData());
+            QVERIFY2(sent.contains("\"hold_minutes\":30"), sent.constData());
+        } else {
+            QVERIFY2(sent.contains("active_end_confirmed"), sent.constData());
+        }
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.updates()->blockedBySession(), 5000);
+        QCOMPARE(endRequests(), 1);
+    }
+
     void aCommittedPictureReturnWinsOverALaterStop()
     {
         ReconnectRig rig;
@@ -17311,8 +17388,8 @@ private slots:
         emit rig.engine(1)->connectionStarted();
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
         // Decoder-side picture callback, with the queued GUI handoff intentionally not delivered
-        // yet. Stop arrives after the committed return wins its atomic decision: it is a new End on
-        // the active return, not an abandoned lost stream.
+        // yet. BL-01: Stop trying after the committed return does nothing; the player gets the
+        // game back. Stop trying is not the 5-minute Stop and must never post an active End.
         OsdCompositor* compositor = &client.hud()->compositor();
         std::thread picture([compositor]() {
             SDL_Surface* surface = OsdCompositor::rasterize(
@@ -17325,14 +17402,17 @@ private slots:
         });
         picture.join();
         client.stopReconnect();
-        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
-        const QByteArray sent = m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end"));
-        QVERIFY2(sent.contains("active_end_confirmed"), sent.constData());
-        QCOMPARE(protectedEndRequests(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("streaming"), 5000);
+        QCOMPARE(endRequests(), 0);
+        QCOMPARE(rig.engine(1)->interrupts.load(), 0);
         emit rig.engine(1)->sessionFinished(0);
         emit rig.engine(1)->readyForDeletion();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
-        QCOMPARE(endRequests(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        const QByteArray sent = m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end"));
+        QVERIFY2(!sent.contains("active_end_confirmed"), sent.constData());
+        QVERIFY2(!sent.contains("\"hold\":true"), sent.constData());
+        QCOMPARE(protectedEndRequests(), 0);
     }
 
     void aStopBeforeThePictureCallbackKeepsTheSavedEndAndNoStream()
@@ -17344,6 +17424,7 @@ private slots:
         armTheReconnectAnswer();
         loseTheStream(rig.engine(0), -1);
         QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->connectionStarted();
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
 
         // CR-01, opposite callback order: Stop abandons the try first, then the decoder delivers a
@@ -17378,6 +17459,159 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
         QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
         QCOMPARE(protectedEndRequests(), 0);
+    }
+
+    void aRacingSignOutDoesNotDeleteTheSavedEndOrReportStreaming()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        m_fake->answerEnd(0, QByteArray());
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->connectionStarted();
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+
+        // BL-04: pause the decoder-side return after its commit but before it touches liveness or
+        // the saved record, then sign out. The cleanup must see the sign-out has taken ownership.
+        QSemaphore entered(1);
+        QSemaphore release(1);
+        client.setReconnectPictureCommitHookForTest([&]() {
+            entered.release();
+            release.acquire();
+        });
+        OsdCompositor* compositor = &client.hud()->compositor();
+        std::thread picture([compositor]() {
+            SDL_Surface* surface = OsdCompositor::rasterize(
+                Overlay::OverlayDebug,
+                "Rendering frame rate: 59.00 FPS\nAverage network latency: 23 ms (variance: 1 ms)",
+                true, SDL_Color{255, 255, 255, 255}, compositor);
+            if (surface) {
+                SDL_FreeSurface(surface);
+            }
+        });
+        const bool hooked = entered.tryAcquire(1, 2000);
+        client.signOut();
+        QCOMPARE(client.appState(), QStringLiteral("signed_out"));
+        if (hooked) {
+            release.release();
+        }
+        picture.join();
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        QVERIFY2(savedEndOnDisk(),
+                 "the racing picture callback deleted the offline durable End after sign-out");
+        QVERIFY(client.liveness()->stage() != QStringLiteral("streaming"));
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        QVERIFY(savedEndOnDisk());
+    }
+
+    void aServerGraceLongerThanTheSearchWindowDoesNotExtendIt()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setReconnectWindowMs(350);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        client.pairing()->setPollIntervalMs(1000);
+        // The PC does not answer the same-PC check, so only the search window can finish the try.
+        g_warmCheckSilent = 1000000;
+        m_fake->answerPairing(200, reconnectAuthBody(QStringLiteral("ACTIVE"), false, QString()));
+        m_fake->answerSessionBody(reconnectSessionWithGrace(
+            QDateTime::currentDateTimeUtc().addSecs(300)));
+        const int readsBefore =
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live"));
+        loseTheStream(rig.engine(0), -1);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live")) > readsBefore,
+            5000);
+        QTest::qWait(30);
+        // Every later request gets no answer. The 300 s server grace must not replace the short
+        // search window with a five-minute timer.
+        m_fake->answerPairing(0, QByteArray());
+        m_fake->answerSessionReadStatus(0);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 3000);
+        QVERIFY(rig.engine(1)->runs.isEmpty());
+    }
+
+    void aServerGraceShorterThanTheSearchWindowEndsTheTryAtTheGrace()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setReconnectWindowMs(1800);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        client.pairing()->setPollIntervalMs(1000);
+        g_warmCheckSilent = 1000000;
+        m_fake->answerPairing(200, reconnectAuthBody(QStringLiteral("ACTIVE"), false, QString()));
+        m_fake->answerSessionBody(reconnectSessionWithGrace(
+            QDateTime::currentDateTimeUtc().addMSecs(350)));
+        const int readsBefore =
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live"));
+        loseTheStream(rig.engine(0), -1);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-live")) > readsBefore,
+            5000);
+        QTest::qWait(30);
+        m_fake->answerPairing(0, QByteArray());
+        m_fake->answerSessionReadStatus(0);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 1200);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 3000);
+        QVERIFY(rig.engine(1)->runs.isEmpty());
+    }
+
+    void aStartupTimeoutAfterThePictureWonDoesNotEndTheReturnedStream()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setReconnectStartupBoundMs(12345);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->connectionStarted();
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+
+        // The decoder picture callback commits the return while the queued GUI handoff is still
+        // pending. The startup timeout firing in that gap must not turn the committed return into
+        // an active End with no hold.
+        OsdCompositor* compositor = &client.hud()->compositor();
+        std::thread picture([compositor]() {
+            SDL_Surface* surface = OsdCompositor::rasterize(
+                Overlay::OverlayDebug,
+                "Rendering frame rate: 59.00 FPS\nAverage network latency: 23 ms (variance: 1 ms)",
+                true, SDL_Color{255, 255, 255, 255}, compositor);
+            if (surface) {
+                SDL_FreeSurface(surface);
+            }
+        });
+        picture.join();
+        QTimer* startupTimer = nullptr;
+        const auto timers = client.findChildren<QTimer*>();
+        for (QTimer* timer : timers) {
+            if (timer->interval() == 12345) {
+                startupTimer = timer;
+                break;
+            }
+        }
+        QVERIFY2(startupTimer, "startup bound timer not found");
+        QMetaObject::invokeMethod(startupTimer, "timeout", Qt::DirectConnection);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("streaming"), 5000);
+        QCOMPARE(endRequests(), 0);
+        QCOMPARE(rig.engine(1)->interrupts.load(), 0);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
     }
 
     void anUpdateStaysBlockedWhileReconnectingAndIsFreeOnceTheRentalIsOver()

@@ -1756,6 +1756,10 @@ void SeatHubClient::handleEndChoiceAnswered(const EndChoiceAnswer& answer)
         }
         m_lostEnd = LostStreamEnd();
         abandonReconnectOutcome();
+        {
+            std::lock_guard<std::mutex> lock(m_returnEndMutex);
+            m_returnEnd.reset();
+        }
         if (replacementActive) {
             // CR-03: the chosen End is saved and dispatched first. Keep the rental blocked until
             // the starting engine actually releases; do not finish Home/liveness/updater early.
@@ -5210,6 +5214,13 @@ void SeatHubClient::signOut()
                 });
         }
     }
+    // BL-04: revoke picture eligibility before the try stops, so a decoder callback racing the
+    // account switch cannot still post streaming or retire the saved End.
+    abandonReconnectOutcome();
+    {
+        std::lock_guard<std::mutex> lock(m_returnEndMutex);
+        m_returnEnd.reset();
+    }
     cancelPairingBeforeJournalClose(m_pairing);
     // A running try stops with the account. The saved End stays on disk, no longer held back.
     cancelReconnect();
@@ -6179,7 +6190,10 @@ void SeatHubClient::handleReadyForDeletion()
         }
         if (m_appState == QLatin1String(kStateReconnecting)) {
             finishLostStream();
-        } else if (m_lostEnd.saved) {
+        } else {
+            // BL-02: an answered End may have cleared m_lostEnd and dispatched the chosen End
+            // while the engine was still releasing. Always run the final cleanup so Home,
+            // liveness/horizon and the updater lock are released once.
             seathub::dismissEndChoice();
             finishEndedStream(false);
         }
@@ -6409,28 +6423,10 @@ void SeatHubClient::stopReconnect()
     if (m_appState != QLatin1String(kStateReconnecting)) {
         return;
     }
-    if (reconnectReturnCommitted() && m_session && m_session->active()) {
-        // CR-01: the picture return already won this try (the saved End is gone and a clean
-        // streaming report went out). A Stop now is a fresh deliberate End with its own durable
-        // record, never a reuse of the retired drop record.
-        if (!claimEnd()) return;
-        markCustomerDeliberateEnd();
-        EndChoiceAnswer answer;
-        answer.hold = false;
-        answer.holdMinutes = -1;
-        answer.activeTerms = m_streamStarted;
-        adoptEndChoice(answer);
-        dispatchCustomerEnd();
-        m_reconnectOutcome.store(4, std::memory_order_release);
-        m_tryAbandoned.store(true, std::memory_order_relaxed);
-        m_reconnectAbandoned.store(true, std::memory_order_relaxed);
-        m_startupStopRequested.store(true, std::memory_order_relaxed);
-        if (m_reconnectReadRetry) m_reconnectReadRetry->stop();
-        m_reconnect.finish();
-        m_reconnectWindow->stop();
-        m_startupBoundTimer->stop();
-        cancelPairingBeforeJournalClose(m_pairing);
-        m_session->interrupt();
+    if (reconnectReturnCommitted()) {
+        // BL-01: the picture return already won this try. Stop trying is not the 5-minute Stop,
+        // and the startup timeout must not turn a won return into an active End. The queued GUI
+        // handoff will finish the return and give the game back.
         return;
     }
     abandonReconnectOutcome();
@@ -6458,6 +6454,11 @@ void SeatHubClient::stopReconnect()
 
 void SeatHubClient::abandonReconnectStartup()
 {
+    if (reconnectReturnCommitted()) {
+        // WR-01: the picture already won this try; the startup bound expiring in the millisecond
+        // before the queued GUI transition must not turn that return into an active Stop.
+        return;
+    }
     if (m_reconnect.state() != seathub::StreamReconnect::State::Starting) {
         return;
     }
@@ -6505,16 +6506,24 @@ void SeatHubClient::noteReturnPictureOnAnyThread()
     if (!commitReconnectPicture()) {
         return;
     }
-    // The winning picture return is the single point that closes grace and retires the drop End.
-    if (m_liveness) {
-        m_liveness->noteReconnected();
+    if (m_reconnectPictureCommitHookForTest) {
+        m_reconnectPictureCommitHookForTest();
     }
+    // The winning picture return is the single point that closes grace and retires the drop End.
+    // BL-04: a sign-out, expiry or chosen End may clear the return cleanup between the CAS and
+    // here. If there is no live cleanup, the return no longer owns liveness or the saved record.
     std::shared_ptr<ReturnEndCleanup> cleanup;
     {
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
         cleanup = m_returnEnd;
     }
-    if (cleanup && (!cleanup->durable || m_endOutbox.removeIfMatches(cleanup->entry))) {
+    if (!cleanup) {
+        return;
+    }
+    if (m_liveness) {
+        m_liveness->noteReconnected();
+    }
+    if (!cleanup->durable || m_endOutbox.removeIfMatches(cleanup->entry)) {
         m_endOutbox.holdBack(QString());
     }
     if (QThread::currentThread() == thread()) {
@@ -6637,7 +6646,7 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
     // `POST /api/sessions/{id}/end`, no rig-side disable or unpair, no local clear, and no
     // `teardownCompleted()`. The flag is also atomic, which removes the unsynchronised
     // cross-thread read the security re-audit flagged on the same line (defect F-9).
-    if (inControlPlaneSession() && claimEnd()) {
+    if (inControlPlaneSession() && !m_endDispatchedForAttempt && claimEnd()) {
         if (lost && m_sessionEnded) {
             // The server has already ended this rental: delete the record saved at the drop
             // instead of sending an End for a session that is over.
@@ -6707,6 +6716,9 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
     m_updates->sessionFinished();
     m_lostEnd = LostStreamEnd();
     m_reconnectOutcome.store(0, std::memory_order_release);
+    m_reconnectAbandoned.store(false, std::memory_order_relaxed);
+    m_tryAbandoned.store(false, std::memory_order_relaxed);
+    m_startupStopRequested.store(false, std::memory_order_relaxed);
     m_serverGraceDeadline = QDateTime();
     {
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
@@ -7194,11 +7206,16 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     }
     if (m_appState == QLatin1String(kStateReconnecting)
         && m_reconnect.state() == seathub::StreamReconnect::State::Waiting) {
-        const qint64 remaining = remainingReconnectGraceMs();
-        if (remaining >= 0) {
-            m_reconnectWindow->start(static_cast<int>(
-                qBound<qint64>(qint64(1), remaining, qint64(86400000))));
+        // Keep the earlier of the search deadline and the server's grace cutoff. A good read
+        // must never replace the 120-second search window with the server's longer grace.
+        qint64 remaining =
+            m_reconnectDeadlineMonoMs.load(std::memory_order_acquire) - steadyNowMs();
+        const qint64 grace = remainingReconnectGraceMs();
+        if (grace >= 0) {
+            remaining = qMin(remaining, grace);
         }
+        m_reconnectWindow->start(static_cast<int>(
+            qBound<qint64>(qint64(1), remaining, qint64(m_reconnectWindowMs))));
     }
     // A fresh authoritative read blocked startFoundStream while a push was being checked; once
     // it arrives and the rental is still ACTIVE, the start may proceed.
@@ -7710,6 +7727,10 @@ void SeatHubClient::handleHorizonReached()
     // follows in the gap before `readyForDeletion` must not reopen a reconnect search, and a try
     // whose replacement start was in flight is abandoned here rather than becoming play.
     m_horizonExpired = true;
+    {
+        std::lock_guard<std::mutex> lock(m_returnEndMutex);
+        m_returnEnd.reset();
+    }
     // The authorization this session was given has run out and the control plane has not
     // extended it. Stop locally rather than keep streaming on credit the server never approved.
     finishPlay(QStringLiteral("horizon"), QStringLiteral("ok"),
@@ -7957,8 +7978,10 @@ void SeatHubClient::startFoundStream()
     // enforces the approved 30 s allowance, never beyond any earlier server grace cutoff (CR-04).
     m_reconnectWindow->stop();
     qint64 startupBound = m_startupBoundMs;
-    const qint64 graceLeft = remainingReconnectGraceMs();
-    if (graceLeft >= 0) startupBound = qMin(startupBound, graceLeft);
+    if (m_graceDeadlineMonoMs.load(std::memory_order_acquire) != 0) {
+        const qint64 graceLeft = remainingReconnectGraceMs();
+        startupBound = qMin(startupBound, qMax<qint64>(0, graceLeft));
+    }
     if (startupBound <= 0) {
         m_reconnectOutcome.store(4, std::memory_order_release);
         finishLostStream();
@@ -7990,10 +8013,9 @@ void SeatHubClient::startFoundStream()
 #ifdef Q_OS_WIN
     if (!hookInstalled) {
         // CR-05: without the Stop hook the blocking engine wait cannot accept input; abandon
-        // safely before entering it. The host engine releases normally and the drop finishes once.
+        // safely before entering it. No engine started, so leave the abandonment flags for a
+        // later cleanup path unset (BL-05).
         m_reconnectOutcome.store(4, std::memory_order_release);
-        m_tryAbandoned.store(true, std::memory_order_relaxed);
-        m_reconnectAbandoned.store(true, std::memory_order_relaxed);
         m_engineSessionId.clear();
         releaseEngineSession();
         finishLostStream();
@@ -8603,6 +8625,13 @@ void SeatHubClient::finishAttachedEnd(const SessionInfo& finalSession, const QSt
         emit connectFailedChanged();
     }
 
+    // BL-02: a teardown answer can arrive while the replacement engine is still inside its
+    // blocking start. Keep the attached session, liveness/updater block, guard and Home until
+    // `handleReadyForDeletion` releases that engine and finishes the abandoned try once.
+    if (m_session && m_session->active()) {
+        return;
+    }
+
     m_liveness->stop();
     // D-11, Plan 13 Task 1: flush any partial roll-up window and stop the sampler. Also clear
     // the compositor's stats tap so the render thread stops feeding into a stopped sampler.
@@ -8730,7 +8759,12 @@ void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QS
     // the guard the same way a completed teardown does. `m_sessionId` itself is left attached: the
     // session is still the server's to end, and a customer who tries again gets exactly the "end
     // it, then a fresh Play" sequence C4 already describes.
-    m_teardownGuard.reset();
+    // BL-02: while a replacement engine is still starting, leave the guard claimed and defer the
+    // visible Home/error and the final cleanup to `handleReadyForDeletion`.
+    const bool engineStillActive = m_session && m_session->active();
+    if (!engineStillActive) {
+        m_teardownGuard.reset();
+    }
     setRetryBusy(false);
 
     // V-OUTBOX (V42/L06): what the End answered decides whether the record is done. A canonical 404
@@ -8742,9 +8776,14 @@ void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QS
         && m_endOutbox.hasQueuedForAccount(m_accountId);
     if (hasRecord) {
         updateHomeStatusForEndOutbox();
-        setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
-                                : QString::fromLatin1(kStateHome));
+        if (!engineStillActive) {
+            setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
+                                    : QString::fromLatin1(kStateHome));
+        }
         scheduleEndOutboxRetry();
+        return;
+    }
+    if (engineStillActive) {
         return;
     }
 

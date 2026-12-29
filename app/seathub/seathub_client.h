@@ -545,6 +545,10 @@ public:
     void setReconnectWindowMs(int milliseconds) { m_reconnectWindowMs = milliseconds; }
     void setReconnectStartupBoundMs(int milliseconds) { m_startupBoundMs = milliseconds; }
     void setStartupHookInstallFailsForTest(bool fails) { m_startupHookInstallFailsForTest = fails; }
+    void setReconnectPictureCommitHookForTest(std::function<void()> hook)
+    {
+        m_reconnectPictureCommitHookForTest = std::move(hook);
+    }
 
     /// CUST-22 / ADR-0176: every deliberate exit asks one question first. The in-stream Q key, the
     /// End action and closing the RentaPC window route here; the answer is saved with the End and
@@ -1933,6 +1937,7 @@ private:
     std::atomic<qint64> m_reconnectDeadlineMonoMs{0};
     std::atomic<qint64> m_graceDeadlineMonoMs{0};
     bool m_startupHookInstallFailsForTest = false;
+    std::function<void()> m_reconnectPictureCommitHookForTest;
     bool m_reconnectReadPending = false;
     bool m_reconnectPcFound = false;
     bool m_pairingOutcomeFromReconnect = false;
