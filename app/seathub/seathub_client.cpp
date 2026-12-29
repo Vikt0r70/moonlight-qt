@@ -85,6 +85,7 @@ public:
         if (!m_client) {
             return false;
         }
+        resetConsumedPresses();
         g_activeStartupInputFilter = this;
         m_hook = SetWindowsHookExW(WH_GETMESSAGE, &StartupInputFilter::getMessageProc, nullptr,
                                    GetCurrentThreadId());
@@ -101,6 +102,7 @@ public:
     void uninstall()
     {
 #ifdef Q_OS_WIN
+        resetConsumedPresses();
         if (m_hook) {
             UnhookWindowsHookEx(m_hook);
             m_hook = nullptr;
@@ -113,6 +115,13 @@ public:
 
 private:
 #ifdef Q_OS_WIN
+    void resetConsumedPresses()
+    {
+        m_mouseDownConsumed = false;
+        m_returnDownConsumed = false;
+        m_spaceDownConsumed = false;
+    }
+
     static LRESULT CALLBACK getMessageProc(int code, WPARAM wParam, LPARAM lParam)
     {
         StartupInputFilter* filter = g_activeStartupInputFilter;
@@ -129,12 +138,43 @@ private:
 
     bool handleMessage(MSG* msg)
     {
-        if (!m_client || !msg || !m_client->startupStopArmed()
+        if (!m_client || !msg
             || !m_client->startupInputBelongsToHostWindow(
                 reinterpret_cast<quintptr>(msg->hwnd))) {
             return false;
         }
-        if (msg->message == WM_LBUTTONDOWN || msg->message == WM_LBUTTONUP) {
+        // Consume only the release matching a press this hook swallowed. A release whose press
+        // reached Qt must pass through, and a swallowed press must not leave an orphan release.
+        if (msg->message == WM_LBUTTONUP) {
+            if (m_mouseDownConsumed) {
+                m_mouseDownConsumed = false;
+                return true;
+            }
+            return false;
+        }
+        if (msg->message == WM_KEYUP) {
+            if (msg->wParam == VK_RETURN && m_returnDownConsumed) {
+                m_returnDownConsumed = false;
+                return true;
+            }
+            if (msg->wParam == VK_SPACE && m_spaceDownConsumed) {
+                m_spaceDownConsumed = false;
+                return true;
+            }
+            return false;
+        }
+        if (msg->message == WM_KEYDOWN) {
+            if (msg->wParam == VK_RETURN && m_returnDownConsumed) {
+                return true;
+            }
+            if (msg->wParam == VK_SPACE && m_spaceDownConsumed) {
+                return true;
+            }
+        }
+        if (!m_client->startupStopArmed()) {
+            return false;
+        }
+        if (msg->message == WM_LBUTTONDOWN) {
             qreal dpr = m_client->m_reconnectStopScaleOverride;
             if (dpr <= 0.0 && m_client->m_hostWindow) {
                 dpr = m_client->m_hostWindow->devicePixelRatio();
@@ -147,17 +187,22 @@ private:
                                   logical.width() * dpr, logical.height() * dpr);
             const QPointF point(GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam));
             if (physical.contains(point)) {
-                if (msg->message == WM_LBUTTONDOWN) {
-                    m_client->requestStopDuringStartup();
-                }
+                m_mouseDownConsumed = true;
+                m_client->requestStopDuringStartup();
                 return true;
             }
-        } else if ((msg->message == WM_KEYDOWN || msg->message == WM_KEYUP)
-                   && (msg->wParam == VK_RETURN || msg->wParam == VK_SPACE)) {
+            m_mouseDownConsumed = false;
+            return false;
+        }
+        if (msg->message == WM_KEYDOWN
+            && (msg->wParam == VK_RETURN || msg->wParam == VK_SPACE)) {
             if (m_client->reconnectStopFocused()) {
-                if (msg->message == WM_KEYDOWN) {
-                    m_client->requestStopDuringStartup();
+                if (msg->wParam == VK_RETURN) {
+                    m_returnDownConsumed = true;
+                } else {
+                    m_spaceDownConsumed = true;
                 }
+                m_client->requestStopDuringStartup();
                 return true;
             }
         }
@@ -165,6 +210,9 @@ private:
     }
 
     HHOOK m_hook = nullptr;
+    bool m_mouseDownConsumed = false;
+    bool m_returnDownConsumed = false;
+    bool m_spaceDownConsumed = false;
 #endif
     QPointer<SeatHubClient> m_client;
 };
@@ -6324,7 +6372,8 @@ void SeatHubClient::requestStopDuringStartup()
 
 bool SeatHubClient::startupStopArmed() const
 {
-    if (m_appState != QLatin1String(kStateReconnecting) || !m_session || !m_session->active()) {
+    if (m_appState != QLatin1String(kStateReconnecting) || m_inProfile || m_inSettings
+        || !m_session || !m_session->active()) {
         return false;
     }
     if (m_reconnect.state() == seathub::StreamReconnect::State::Starting) {

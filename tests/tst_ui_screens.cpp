@@ -39,6 +39,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QQuickStyle>
+#include <QRectF>
 #include <QScreen>
 #include <QUrl>
 #include <QVariantMap>
@@ -341,6 +342,10 @@ class FakeShellClient : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(QString appState READ appState WRITE setAppState NOTIFY appStateChanged)
+    Q_PROPERTY(bool inProfile READ inProfile WRITE setInProfile NOTIFY inProfileChanged)
+    Q_PROPERTY(bool inSettings READ inSettings WRITE setInSettings NOTIFY inSettingsChanged)
+    Q_PROPERTY(QRectF reconnectStopRect READ reconnectStopRect WRITE setReconnectStopRect NOTIFY reconnectStopRectChanged)
+    Q_PROPERTY(bool reconnectStopFocused READ reconnectStopFocused WRITE setReconnectStopFocused NOTIFY reconnectStopFocusedChanged)
     Q_PROPERTY(QString homeStatus READ homeStatus NOTIFY homeStatusChanged)
     Q_PROPERTY(QString endReasonText READ endReasonText NOTIFY endReasonTextChanged)
     Q_PROPERTY(QString identity READ identity NOTIFY identityChanged)
@@ -740,6 +745,42 @@ public:
     // Plan 261228-gny task 10: the reconnecting screen's one action.
     Q_INVOKABLE void stopReconnect() { ++m_reconnectStops; }
     int reconnectStops() const { return m_reconnectStops; }
+    bool inProfile() const { return m_inProfile; }
+    void setInProfile(bool open)
+    {
+        if (m_inProfile == open) {
+            return;
+        }
+        m_inProfile = open;
+        emit inProfileChanged();
+    }
+    bool inSettings() const { return m_inSettings; }
+    void setInSettings(bool open)
+    {
+        if (m_inSettings == open) {
+            return;
+        }
+        m_inSettings = open;
+        emit inSettingsChanged();
+    }
+    QRectF reconnectStopRect() const { return m_reconnectStopRect; }
+    void setReconnectStopRect(const QRectF& rect)
+    {
+        if (m_reconnectStopRect == rect) {
+            return;
+        }
+        m_reconnectStopRect = rect;
+        emit reconnectStopRectChanged();
+    }
+    bool reconnectStopFocused() const { return m_reconnectStopFocused; }
+    void setReconnectStopFocused(bool focused)
+    {
+        if (m_reconnectStopFocused == focused) {
+            return;
+        }
+        m_reconnectStopFocused = focused;
+        emit reconnectStopFocusedChanged();
+    }
 
     // v2.0 03-06: the Arabic line and the support control, set the way the facade sets them.
     QString endReasonTextArabic() const { return m_endReasonTextArabic; }
@@ -989,6 +1030,10 @@ signals:
     void retrySecondsChanged();
     void liveSessionChanged();
     void appStateChanged();
+    void inProfileChanged();
+    void inSettingsChanged();
+    void reconnectStopRectChanged();
+    void reconnectStopFocusedChanged();
     void homeStatusChanged();
     void publicContentChanged();
     void publicContentStatusChanged();
@@ -1012,6 +1057,10 @@ private:
     bool m_diagnosticsNoticePending = false;
     int m_acknowledgements = 0;
     QString m_appState = QStringLiteral("home");
+    bool m_inProfile = false;
+    bool m_inSettings = false;
+    QRectF m_reconnectStopRect;
+    bool m_reconnectStopFocused = false;
     QString m_homeStatus = QStringLiteral("ready");
     QString m_endReasonText;
     // v2.0 03-06: the Arabic run and the support control.
@@ -1526,9 +1575,13 @@ void TstUiScreens::reconnectingScreenShowsTheCopyAndStopTryingWorks()
         "        objectName: \"realLoader\"\n"
         "        anchors.fill: parent\n"
         "        sourceComponent: host.shell && host.shell.appState === \"reconnecting\"\n"
-        "                         ? reconnectingComponent : streamingComponent\n"
+        "                         ? (host.shell.inSettings ? settingsComponent\n"
+        "                            : host.shell.inProfile ? profileComponent : reconnectingComponent)\n"
+        "                         : streamingComponent\n"
         "    }\n"
         "    Component { id: reconnectingComponent; ReconnectingScreen { client: host.shell } }\n"
+        "    Component { id: profileComponent; Item { objectName: \"profilePlaceholder\" } }\n"
+        "    Component { id: settingsComponent; Item { objectName: \"settingsPlaceholder\" } }\n"
         "    Component { id: streamingComponent; Item { objectName: \"streamingPlaceholder\" } }\n"
         "}\n").arg(QUrl::fromLocalFile(guiDir()).toString());
     QQmlComponent hostComponent(&engine);
@@ -1623,6 +1676,43 @@ void TstUiScreens::reconnectingScreenShowsTheCopyAndStopTryingWorks()
         QPointF(buttonItem->width() / 2.0, buttonItem->height() / 2.0)).toPoint();
     QTest::mouseClick(hostWindow, Qt::LeftButton, Qt::NoModifier, clickPoint);
     QTRY_COMPARE(client.reconnectStops(), 4);
+
+    // REVIEW-4 CR-01: Profile and Settings replace the reconnect screen through the same Loader
+    // route as main.qml's withMenuView. The Stop rectangle and its focus flag must be cleared while
+    // another view covers it, then republished when the reconnect screen comes back.
+    QTRY_VERIFY(!client.reconnectStopRect().isEmpty());
+    QTRY_VERIFY(client.reconnectStopFocused());
+    int expectedStops = 4;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool profile = pass == 0;
+        const QByteArray placeholder = profile ? "profilePlaceholder" : "settingsPlaceholder";
+        if (profile) {
+            client.setInProfile(true);
+        } else {
+            client.setInSettings(true);
+        }
+        QTRY_VERIFY(host->findChild<QObject*>(QString::fromLatin1(placeholder)));
+        QTRY_VERIFY(client.reconnectStopRect().isEmpty());
+        QVERIFY(!client.reconnectStopFocused());
+        if (profile) {
+            client.setInProfile(false);
+        } else {
+            client.setInSettings(false);
+        }
+        QTRY_VERIFY(!client.reconnectStopRect().isEmpty());
+        QTRY_VERIFY(client.reconnectStopFocused());
+        QObject* reloaded = loader->property("item").value<QObject*>();
+        QVERIFY(reloaded);
+        QObject* stop = buttonNamed(reloaded, QStringLiteral("stopTryingButton"));
+        QVERIFY(stop);
+        auto* item = qobject_cast<QQuickItem*>(stop);
+        QVERIFY(item);
+        QTRY_VERIFY(stop->property("visible").toBool());
+        QTRY_VERIFY(item->hasActiveFocus());
+        QTest::keyClick(hostWindow, Qt::Key_Return);
+        const int wanted = ++expectedStops;
+        QTRY_COMPARE(client.reconnectStops(), wanted);
+    }
 
     // The picture returning changes the state to `streaming`; the Loader drops the screen.
     client.setAppState(QStringLiteral("streaming"));

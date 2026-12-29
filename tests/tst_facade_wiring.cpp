@@ -17037,6 +17037,222 @@ private slots:
 #endif
     }
 
+    void aClickOnTheOldStopTargetWhileProfileOrSettingsCoversReconnectDoesNothing_data()
+    {
+        QTest::addColumn<QString>("view");
+        QTest::newRow("Profile") << QStringLiteral("profile");
+        QTest::newRow("Settings") << QStringLiteral("settings");
+    }
+
+    void aClickOnTheOldStopTargetWhileProfileOrSettingsCoversReconnectDoesNothing()
+    {
+#ifdef Q_OS_WIN
+        QFETCH(QString, view);
+        QWindow host;
+        host.resize(960, 640);
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        host.requestActivate();
+        QTest::qWait(30);
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setHostWindow(&host);
+        client.setProperty("reconnectStopRect", QRectF(100, 100, 100, 50));
+        client.setProperty("reconnectStopScaleOverride", 1.0);
+        client.setProperty("reconnectStopFocused", true);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        const HWND hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(host.winId()));
+        QVERIFY(hwnd);
+        bool duringRunReturned = false;
+        rig.engine(1)->duringRun = [&client, &duringRunReturned, hwnd, view]() {
+            if (view == QStringLiteral("profile")) {
+                client.openProfile();
+            } else {
+                client.openSettings();
+            }
+            PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(120, 120));
+            PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(120, 120));
+            for (int i = 0; i < 100; ++i) {
+                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                QCoreApplication::sendPostedEvents();
+                QThread::msleep(2);
+            }
+            duringRunReturned = true;
+        };
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(duringRunReturned, 5000);
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        QVERIFY(view == QStringLiteral("profile") ? client.inProfile() : client.inSettings());
+        QCOMPARE(rig.engine(1)->interrupts.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
+
+        // Coming back restores the reconnect view and Stop works again.
+        if (view == QStringLiteral("profile")) {
+            client.closeProfile();
+        } else {
+            client.closeSettings();
+        }
+        QVERIFY(!client.inProfile());
+        QVERIFY(!client.inSettings());
+        PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(120, 120));
+        PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(120, 120));
+        for (int i = 0; i < 100 && rig.engine(1)->interrupts.load() == 0; ++i) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            QCoreApplication::sendPostedEvents();
+            QThread::msleep(2);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(rig.engine(1)->interrupts.load() >= 1, 5000);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+#else
+        QSKIP("native Windows message path");
+#endif
+    }
+
+    void aDragOrFocusChangeOnlyConsumesTheMatchingRelease_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::newRow("drag from outside Stop onto it") << QStringLiteral("outside_to_stop");
+        QTest::newRow("drag from Stop outside") << QStringLiteral("stop_to_outside");
+        QTest::newRow("Return loses focus before release") << QStringLiteral("focus_lost");
+        QTest::newRow("Return gains focus before release") << QStringLiteral("focus_gained");
+    }
+
+    void aDragOrFocusChangeOnlyConsumesTheMatchingRelease()
+    {
+#ifdef Q_OS_WIN
+        QFETCH(QString, scenario);
+        struct ReleaseWatch : QObject
+        {
+            int mousePresses = 0;
+            int mouseReleases = 0;
+            int keyPresses = 0;
+            int keyReleases = 0;
+            bool eventFilter(QObject*, QEvent* event) override
+            {
+                switch (event->type()) {
+                case QEvent::MouseButtonPress: ++mousePresses; break;
+                case QEvent::MouseButtonRelease: ++mouseReleases; break;
+                case QEvent::KeyPress: ++keyPresses; break;
+                case QEvent::KeyRelease: ++keyReleases; break;
+                default: break;
+                }
+                return false;
+            }
+        };
+        QWindow host;
+        host.resize(960, 640);
+        host.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&host));
+        host.requestActivate();
+        QTest::qWait(30);
+        ReconnectRig rig;
+        SeatHubClient client;
+        ReleaseWatch watch;
+        host.installEventFilter(&watch);
+        client.setHostWindow(&host);
+        client.setProperty("reconnectStopRect", QRectF(100, 100, 100, 50));
+        client.setProperty("reconnectStopScaleOverride", 1.0);
+        client.setProperty("reconnectStopFocused", scenario != QStringLiteral("focus_gained"));
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        const HWND hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(host.winId()));
+        QVERIFY(hwnd);
+        bool duringRunReturned = false;
+        rig.engine(1)->duringRun = [&client, &duringRunReturned, hwnd, scenario]() {
+            auto pumpExcluding = [](int count) {
+                for (int i = 0; i < count; ++i) {
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    QCoreApplication::sendPostedEvents();
+                    QThread::msleep(2);
+                }
+            };
+            auto postMouse = [&](bool down, int x, int y) {
+                PostMessageW(hwnd, down ? WM_LBUTTONDOWN : WM_LBUTTONUP,
+                             down ? MK_LBUTTON : 0, MAKELPARAM(x, y));
+            };
+            auto pumpExcludingUntilKeyHandled = [&]() {
+                // Give Qt's dispatcher enough pumps to pull the key message through
+                // PeekMessage (where the WH_GETMESSAGE hook runs) before changing the focus fact.
+                pumpExcluding(100);
+            };
+            if (scenario == QStringLiteral("outside_to_stop")) {
+                postMouse(true, 10, 10);
+                postMouse(false, 120, 120);
+                pumpExcluding(100);
+            } else if (scenario == QStringLiteral("stop_to_outside")) {
+                postMouse(true, 120, 120);
+                postMouse(false, 10, 10);
+                pumpExcluding(100);
+            } else if (scenario == QStringLiteral("focus_lost")) {
+                PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+                pumpExcludingUntilKeyHandled();
+                client.setProperty("reconnectStopFocused", false);
+                PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0);
+                pumpExcludingUntilKeyHandled();
+            } else {
+                PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+                pumpExcludingUntilKeyHandled();
+                client.setProperty("reconnectStopFocused", true);
+                PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0);
+                pumpExcludingUntilKeyHandled();
+            }
+            duringRunReturned = true;
+        };
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(duringRunReturned, 5000);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        if (scenario == QStringLiteral("outside_to_stop")) {
+            QCOMPARE(rig.engine(1)->interrupts.load(), 0);
+            QCOMPARE(watch.mousePresses, 1);
+            QCOMPARE(watch.mouseReleases, 1);
+        } else if (scenario == QStringLiteral("stop_to_outside")) {
+            QCOMPARE(rig.engine(1)->interrupts.load(), 1);
+            QCOMPARE(watch.mousePresses, 0);
+            QCOMPARE(watch.mouseReleases, 0);
+        } else if (scenario == QStringLiteral("focus_lost")) {
+            const QString detail = QStringLiteral("interrupts=%1 keyPresses=%2 keyReleases=%3")
+                .arg(rig.engine(1)->interrupts.load())
+                .arg(watch.keyPresses)
+                .arg(watch.keyReleases);
+            QVERIFY2(rig.engine(1)->interrupts.load() == 1, qPrintable(detail));
+            QVERIFY2(watch.keyPresses == 0, qPrintable(detail));
+            QVERIFY2(watch.keyReleases == 0, qPrintable(detail));
+        } else {
+            const QString detail = QStringLiteral("interrupts=%1 keyPresses=%2 keyReleases=%3")
+                .arg(rig.engine(1)->interrupts.load())
+                .arg(watch.keyPresses)
+                .arg(watch.keyReleases);
+            QVERIFY2(rig.engine(1)->interrupts.load() == 0, qPrintable(detail));
+            // Qt can deliver the posted key through both its ExcludeUserInputEvents queue and the
+            // normal pump; what matters is that the press was not swallowed as Stop and the
+            // matching release reached the window instead of being lost.
+            QVERIFY2(watch.keyPresses >= 1, qPrintable(detail));
+            QVERIFY2(watch.keyReleases >= 1, qPrintable(detail));
+        }
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+#else
+        QSKIP("native Windows message path");
+#endif
+    }
+
     void anUpdateStaysBlockedWhileReconnectingAndIsFreeOnceTheRentalIsOver()
     {
         struct HoldableUpdateApplier : VelopackUpdater::UpdateApplier

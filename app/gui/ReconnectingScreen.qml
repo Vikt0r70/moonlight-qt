@@ -13,8 +13,20 @@ Item {
     /// The SeatHubClient facade. The only object this screen may talk to (D-35).
     property var client: null
 
+    function clearStopTarget() {
+        if (!root.client) {
+            return
+        }
+        root.client.reconnectStopRect = Qt.rect(0, 0, 0, 0)
+        root.client.reconnectStopFocused = false
+    }
+
     function publishStopRect() {
-        if (!root.client || !stopTryingButton) {
+        if (!root.client) {
+            return
+        }
+        if (!root.visible || !stopTryingButton) {
+            clearStopTarget()
             return
         }
         const p = stopTryingButton.mapToItem(null, 0, 0)
@@ -26,12 +38,13 @@ Item {
     onVisibleChanged: publishStopRect()
     onWidthChanged: publishStopRect()
     onHeightChanged: publishStopRect()
+    Component.onDestruction: clearStopTarget()
     Component.onCompleted: {
         publishStopRect()
         if (stopTryingButton) {
             stopTryingButton.forceActiveFocus()
             if (root.client) {
-                root.client.reconnectStopFocused = stopTryingButton.activeFocus
+                root.client.reconnectStopFocused = root.visible && stopTryingButton.activeFocus
             }
         }
     }
@@ -165,7 +178,7 @@ Item {
             onWidthChanged: root.publishStopRect()
             onHeightChanged: root.publishStopRect()
             onActiveFocusChanged: if (root.client) {
-                root.client.reconnectStopFocused = activeFocus
+                root.client.reconnectStopFocused = root.visible && activeFocus
             }
 
             function stopTrying() {
