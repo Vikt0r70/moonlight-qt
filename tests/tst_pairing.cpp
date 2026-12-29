@@ -206,10 +206,22 @@ public:
     QList<int> statuses;
     QList<QByteArray> bodies;
     int calls = 0;
+    // CR-02: after the PC check the controller reads the rental again. Reconnect tests opt in so
+    // that fresh read gets a real ACTIVE session document instead of the authorization JSON.
+    bool answerSessionAsActive = false;
 
 protected:
-    QNetworkReply* createRequest(Operation, const QNetworkRequest&, QIODevice*) override
+    QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
     {
+        if (answerSessionAsActive && !request.url().path().endsWith(QLatin1String("/pairing"))) {
+            QJsonObject session;
+            session.insert(QStringLiteral("id"), QLatin1String(kSessionId));
+            session.insert(QStringLiteral("state"), QStringLiteral("ACTIVE"));
+            session.insert(QStringLiteral("quality_profile"), QStringLiteral("1080p60"));
+            session.insert(QStringLiteral("minutes_billed"), 0);
+            session.insert(QStringLiteral("reconnect_count"), 0);
+            return new FakeReply(200, QJsonDocument(session).toJson(QJsonDocument::Compact), this);
+        }
         const int index = qMin(calls, statuses.size() - 1);
         const int status = statuses.isEmpty() ? 200 : statuses.at(qMax(0, index));
         const QByteArray body = bodies.isEmpty() ? QByteArray() : bodies.at(qMax(0, index));
@@ -229,6 +241,7 @@ public:
     QString sessionState = QStringLiteral("PREPARING");
     QString sessionId = QLatin1String(kSessionId);
     int sessionReads = 0;
+    int failSessionReadNumber = 0;
     int pairingPolls = 0;
     /// Answers for the first `/pairing` requests, one each and in order. Once they are used up the
     /// documented 409 below answers, as it always did.
@@ -252,6 +265,9 @@ protected:
             return new FakeReply(409, QJsonDocument(object).toJson(QJsonDocument::Compact), this);
         }
         ++sessionReads;
+        if (failSessionReadNumber > 0 && sessionReads == failSessionReadNumber) {
+            return new FakeReply(0, QByteArray(), this);
+        }
         QJsonObject session;
         session.insert(QStringLiteral("id"), sessionId);
         session.insert(QStringLiteral("state"), sessionState);
@@ -4164,6 +4180,7 @@ private slots:
         controller.setPollIntervalMs(5);
 
         // The server's ACTIVE answer carries no PIN: the check uses the certificate this run holds.
+        fake->answerSessionAsActive = true;
         fake->statuses = { 200 };
         fake->bodies = { authorizationBody(QString(), QStringLiteral("ACTIVE")) };
         QSignalSpy completed(&controller, &PairingController::pairingCompleted);
@@ -4262,6 +4279,8 @@ private slots:
         controller.setSeam(seam);
         controller.setPollIntervalMs(1);
         controller.setRetryJitter([](int baseMs) { return baseMs; });
+        // CR-02: after the PC answers, the replacement waits for a fresh ACTIVE session read.
+        fake->sessionState = QStringLiteral("ACTIVE");
         fake->authorizations = {
             qMakePair(412, pathRefusalBody(QStringLiteral("port_unverified"))),
             qMakePair(500, authorizationErrorBody(500, QStringLiteral("SH-3K2XQ1"))),
@@ -4279,6 +4298,33 @@ private slots:
         QCOMPARE(seam->calls, 1);
     }
 
+    void reconnect_retriesAFailedFreshReadAfterThePcAnswers()
+    {
+        PairingController controller;
+        auto* fake = new PathNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+        controller.setRetryJitter([](int baseMs) { return baseMs; });
+        fake->sessionState = QStringLiteral("ACTIVE");
+        // First read rides with the authorization poll; the second is the fresh post-PC read and
+        // fails at transport. The retry must ask again inside the same window and then complete.
+        fake->failSessionReadNumber = 2;
+        fake->authorizations = {
+            qMakePair(200, authorizationBody(QString(), QStringLiteral("ACTIVE"))),
+        };
+
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(seam->calls, 1);
+        QVERIFY2(fake->sessionReads >= 3,
+                 "a failed fresh read after PC success must be retried, not end the try");
+    }
+
     void reconnect_asksAgainWhenNothingAnsweredAtTheSeam()
     {
         PairingController controller;
@@ -4289,6 +4335,7 @@ private slots:
         controller.setSeam(seam);
         controller.setPollIntervalMs(1);
         controller.setRetryJitter([](int baseMs) { return baseMs; });
+        fake->answerSessionAsActive = true;
         fake->statuses = { 200 };
         fake->bodies = { authorizationBody(QString(), QStringLiteral("ACTIVE")) };
 
@@ -4333,6 +4380,7 @@ private slots:
         wire(controller, fake);
         controller.setSeam(seam);
         controller.setPollIntervalMs(1000);
+        fake->answerSessionAsActive = true;
         // Would expire at once if the pairing limit still applied during the wait.
         controller.setDeadlineMs(1);
         QList<int> bases;

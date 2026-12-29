@@ -426,11 +426,8 @@ SDL_Surface* OsdCompositor::rasterizeInstance(Overlay::OverlayType type, const c
 
 SDL_Surface* OsdCompositor::rasterizeStats(const char* text, bool enabled) const
 {
-    if (!enabled) {
-        // OD-04 (now SeatHub's own rule): a disabled slot draws nothing, whatever is ticked.
-        return nullptr;
-    }
-
+    // WR-02: the engine producer is kept alive independently of the visible rows. Parse and feed
+    // the tap first, then let OD-04 decide whether anything is drawn.
     VideoStats stats;
     const QString block = QString::fromUtf8(text != nullptr ? text : "");
     if (!parseVideoStatsBlock(block, &stats)) {
@@ -450,6 +447,11 @@ SDL_Surface* OsdCompositor::rasterizeStats(const char* text, bool enabled) const
         if (tap) {
             tap(stats);
         }
+    }
+
+    if (!enabled) {
+        // OD-04: a disabled slot draws nothing, but its stats tap above still ran.
+        return nullptr;
     }
 
     QStringList labels;

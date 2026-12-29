@@ -21,6 +21,16 @@ Item {
         root.client.reconnectStopFocused = false
     }
 
+    function focusPrimaryAction() {
+        if (!root.visible || !stopTryingButton) {
+            return
+        }
+        stopTryingButton.forceActiveFocus()
+        if (root.client) {
+            root.client.reconnectStopFocused = stopTryingButton.activeFocus
+        }
+    }
+
     function publishStopRect() {
         if (!root.client) {
             return

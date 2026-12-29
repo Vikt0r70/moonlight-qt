@@ -139,10 +139,8 @@ public:
     /// CR-01: picture evidence can arrive on the engine's render thread while the GUI thread is
     /// inside the engine's SDL loop and pumps no Qt events. The adapter wakes its own loop with an
     /// SDL event so the facade can return to `streaming` on the GUI thread without a Qt pump.
-    virtual void notifyPictureReturned() {}
 
 signals:
-    void pictureReturned();
     void stageStarting(QString stage);
     void stageFailed(QString stage, int errorCode, QString failingPorts);
     void connectionStarted();

@@ -258,6 +258,7 @@ private slots:
     // on attempt B, even for the very same session id (a reconnect starts the same session again).
     void handleAuthorization(quint64 attempt, const ControlPlaneResult& result);
     void handleSessionRead(quint64 attempt, const ControlPlaneResult& result);
+    void handlePostPcSessionRead(quint64 attempt, quint64 readSeq, const ControlPlaneResult& result);
     void handleSeamResult(quint64 attempt, bool ok, const QString& clientUuid,
                           const QString& engineError);
     /// V9 (ADR-0066 decision 9): the deadline's own timer fired - a pairing that did not resolve
@@ -270,6 +271,7 @@ private:
     void fail(const SeatHubFailure& failure, const QString& attemptFailureClass = QString());
     void scheduleNextPoll();
     void begin(const QString& sessionId, bool reconnect);
+    void requestFreshPostPcSessionRead();
 
     bool m_reconnect = false;
     quint64 m_reconnectTag = 0;
@@ -308,6 +310,7 @@ private:
     int m_polls = 0;
     int m_conflictPolls = 0;
     bool m_finished = false;
+    bool m_pcConfirmed = false;
     bool m_transportFailureSeen = false;
 
     // G-06.2-2 state (Plan 06.2-12 Task 1).

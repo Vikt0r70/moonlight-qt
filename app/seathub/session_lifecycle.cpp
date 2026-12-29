@@ -56,7 +56,6 @@ void SessionLifecycle::connectEngineSignals()
     connect(s, &EngineSession::stageStarting, this, &SessionLifecycle::stageStarting);
     connect(s, &EngineSession::stageFailed, this, &SessionLifecycle::stageFailed);
     connect(s, &EngineSession::connectionStarted, this, &SessionLifecycle::connectionStarted);
-    connect(s, &EngineSession::pictureReturned, this, &SessionLifecycle::pictureReturned);
     connect(s, &EngineSession::displayLaunchError, this, &SessionLifecycle::displayLaunchError);
     connect(s, &EngineSession::displayLaunchWarning, this, &SessionLifecycle::displayLaunchWarning);
     connect(s, &EngineSession::quitStarting, this, &SessionLifecycle::quitStarting);

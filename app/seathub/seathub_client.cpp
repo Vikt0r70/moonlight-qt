@@ -958,7 +958,6 @@ SeatHubClient::SeatHubClient(QObject* parent)
     connect(m_session, &SessionLifecycle::connectionStarted, this, &SeatHubClient::handleConnectionStarted);
     // CR-01: the adapter's SDL event watch delivers picture evidence on the GUI thread while the
     // engine loop runs, so the facade leaves `reconnecting` without waiting for a Qt pump.
-    connect(m_session, &SessionLifecycle::pictureReturned, this, &SeatHubClient::applyPictureReturn);
     connect(m_session, &SessionLifecycle::displayLaunchError, this, &SeatHubClient::handleDisplayLaunchError);
     connect(m_session, &SessionLifecycle::displayLaunchWarning, this, &SeatHubClient::handleDisplayLaunchWarning);
     connect(m_session, &SessionLifecycle::quitStarting, this, &SeatHubClient::handleQuitStarting);
@@ -1423,6 +1422,9 @@ void SeatHubClient::beginSession(const QString& sessionId)
     m_horizonExpired = false;
     m_serverGraceDeadline = QDateTime();
     m_reconnectDeadlineLocal = QDateTime();
+    m_reconnectDeadlineMonoMs.store(0, std::memory_order_relaxed);
+    m_graceDeadlineMonoMs.store(0, std::memory_order_relaxed);
+    m_reconnectOutcome.store(0, std::memory_order_release);
     m_reconnectReadPending = false;
     if (m_reconnectReadRetry) {
         m_reconnectReadRetry->stop();
@@ -1436,8 +1438,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
     m_reconnectAbandoned.store(false, std::memory_order_relaxed);
     m_startupStopRequested.store(false, std::memory_order_relaxed);
     m_startupBoundTimer->stop();
-    m_returnAwaitingPicture.store(false, std::memory_order_relaxed);
-    m_returnPictureRecorded.store(false, std::memory_order_relaxed);
+    m_reconnectOutcome.store(0, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
         m_returnEnd.reset();
@@ -1738,6 +1739,9 @@ void SeatHubClient::handleEndChoiceAnswered(const EndChoiceAnswer& answer)
     // retry claim that belongs to the end already dispatched.
     // An answer given while the PC is being looked for: claiming it cancels that try.
     const bool streamLost = m_appState == QLatin1String(kStateReconnecting);
+    const bool replacementActive = streamLost
+        && m_reconnect.state() == seathub::StreamReconnect::State::Starting
+        && m_session && m_session->active();
     const LostStreamEnd heldBack = m_lostEnd;
     if (m_endDispatchedForAttempt || (inControlPlaneSession() && !claimEnd())) {
         qCInfo(seathubClient) << "end answer dropped: this attempt's End is already on the wire";
@@ -1746,12 +1750,21 @@ void SeatHubClient::handleEndChoiceAnswered(const EndChoiceAnswer& answer)
     adoptEndChoice(answer);
     dispatchCustomerEnd();
     if (streamLost) {
-        // The chosen End replaces the one saved when the connection dropped. No engine is left to
-        // stop; the stream's end is finished here.
+        // The chosen End replaces the one saved when the connection dropped.
         if (heldBack.saved && heldBack.durable && m_hasSentEndEntry) {
             m_endOutbox.removeIfMatches(heldBack.entry);
         }
         m_lostEnd = LostStreamEnd();
+        abandonReconnectOutcome();
+        if (replacementActive) {
+            // CR-03: the chosen End is saved and dispatched first. Keep the rental blocked until
+            // the starting engine actually releases; do not finish Home/liveness/updater early.
+            m_tryAbandoned.store(true, std::memory_order_relaxed);
+            m_reconnectAbandoned.store(true, std::memory_order_relaxed);
+            m_startupStopRequested.store(true, std::memory_order_relaxed);
+            m_session->interrupt();
+            return;
+        }
         finishLostStream();
         return;
     }
@@ -5851,6 +5864,7 @@ void SeatHubClient::handleStageFailed(const QString& stage, int errorCode, const
                                            : QStringLiteral("engine_connect");
         noteStepOutcome(m_lastFailedStep, QStringLiteral("failed"), classForEngineStageName(stage),
                         m_playElapsed.isValid() ? m_playElapsed.elapsed() : -1, 1);
+        abandonReconnectOutcome();
         m_tryAbandoned.store(true, std::memory_order_relaxed);
         m_reconnectAbandoned.store(true, std::memory_order_relaxed);
         m_startupBoundTimer->stop();
@@ -5953,17 +5967,12 @@ void SeatHubClient::handleConnectionStarted()
     }
     const auto generation = m_playGeneration.load();
     const QElapsedTimer clock = m_playElapsed;
-    EngineSession* runEngine = qobject_cast<EngineSession*>(m_session->upstreamSession());
-    m_hud.compositor().setStatsTap([this, generation, clock, runEngine](const VideoStats& stats) {
+    m_hud.compositor().setStatsTap([this, generation, clock](const VideoStats& stats) {
         if (generation != m_playGeneration.load()) return;
         if (stats.renderedFps.present && stats.renderedFps.value > 0) {
             m_runPictureShown.store(true, std::memory_order_relaxed);
-            if (m_returnAwaitingPicture.load(std::memory_order_acquire)) {
+            if (m_reconnectOutcome.load(std::memory_order_acquire) == 2) {
                 noteReturnPictureOnAnyThread();
-                if (runEngine) {
-                    // Wake the SDL loop's GUI thread so the facade leaves `reconnecting` now.
-                    runEngine->notifyPictureReturned();
-                }
             }
         }
         m_sampler->feed(stats);
@@ -6187,8 +6196,8 @@ bool SeatHubClient::startReconnectIfLost()
     if (!inControlPlaneSession() || m_horizonExpired) {
         return false;
     }
-    if (m_serverGraceDeadline.isValid()
-        && m_serverGraceDeadline <= QDateTime::currentDateTimeUtc()) {
+    if (m_graceDeadlineMonoMs.load(std::memory_order_acquire) != 0
+        && remainingReconnectGraceMs() <= 0) {
         return false;
     }
     const int code = m_lastTerminationCode.load(std::memory_order_relaxed);
@@ -6238,12 +6247,13 @@ bool SeatHubClient::startReconnectIfLost()
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
         m_returnEnd = cleanup;
     }
-    m_returnAwaitingPicture.store(false, std::memory_order_relaxed);
-    m_returnPictureRecorded.store(false, std::memory_order_relaxed);
+    m_reconnectOutcome.store(1, std::memory_order_release);
     m_tryAbandoned.store(false, std::memory_order_relaxed);
     m_reconnectAbandoned.store(false, std::memory_order_relaxed);
     m_startupStopRequested.store(false, std::memory_order_relaxed);
     m_reconnectDeadlineLocal = QDateTime::currentDateTimeUtc().addMSecs(m_reconnectWindowMs);
+    m_reconnectDeadlineMonoMs.store(steadyNowMs() + m_reconnectWindowMs,
+                                    std::memory_order_release);
 
     qCInfo(seathubClient) << "connection lost with code" << code << "- looking for the PC again";
     m_hostDeferredForQuestion = false;
@@ -6252,7 +6262,10 @@ bool SeatHubClient::startReconnectIfLost()
         m_reconnectReadRetry->stop();
     }
     const quint64 id = m_reconnect.begin();
-    m_reconnectWindow->start(m_reconnectWindowMs);
+    qint64 windowMs = m_reconnectWindowMs;
+    const qint64 grace = remainingReconnectGraceMs();
+    if (grace >= 0 && grace < windowMs) windowMs = grace;
+    m_reconnectWindow->start(qMax<int>(1, static_cast<int>(windowMs)));
     setAppState(QString::fromLatin1(kStateReconnecting));
     m_liveness->noteReconnecting();
     // Queued: an End answer, a sign-out or a server answer already waiting is handled first.
@@ -6260,14 +6273,69 @@ bool SeatHubClient::startReconnectIfLost()
     return true;
 }
 
+qint64 SeatHubClient::steadyNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool SeatHubClient::abandonReconnectOutcome()
+{
+    for (;;) {
+        int current = m_reconnectOutcome.load(std::memory_order_acquire);
+        if (current == 3) return false; // Committed picture return.
+        if (current == 4) return true;
+        if (m_reconnectOutcome.compare_exchange_weak(current, 4, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+bool SeatHubClient::commitReconnectPicture()
+{
+    int expected = 2;
+    return m_reconnectOutcome.compare_exchange_strong(expected, 3, std::memory_order_acq_rel,
+                                                      std::memory_order_acquire);
+}
+
+bool SeatHubClient::reconnectReturnCommitted() const
+{
+    return m_reconnectOutcome.load(std::memory_order_acquire) == 3;
+}
+
+void SeatHubClient::noteServerGrace(const QDateTime& grace)
+{
+    if (!grace.isValid()) {
+        return;
+    }
+    m_serverGraceDeadline = grace;
+    const QDateTime serverNow = serverNowFrom(m_helloServerUtc, m_helloLocalUtc);
+    qint64 remaining = serverNow.msecsTo(grace);
+    if (remaining < 0) remaining = 0;
+    const qint64 candidate = steadyNowMs() + remaining;
+    const qint64 existing = m_graceDeadlineMonoMs.load(std::memory_order_relaxed);
+    if (existing == 0 || candidate < existing) {
+        m_graceDeadlineMonoMs.store(candidate, std::memory_order_release);
+    }
+}
+
+qint64 SeatHubClient::remainingReconnectGraceMs() const
+{
+    const qint64 grace = m_graceDeadlineMonoMs.load(std::memory_order_acquire);
+    if (grace == 0) return -1;
+    return grace - steadyNowMs();
+}
+
 bool SeatHubClient::reconnectExpired() const
 {
-    QDateTime deadline = m_reconnectDeadlineLocal;
-    if (m_serverGraceDeadline.isValid()
-        && (!deadline.isValid() || m_serverGraceDeadline < deadline)) {
-        deadline = m_serverGraceDeadline;
-    }
-    return deadline.isValid() && QDateTime::currentDateTimeUtc() >= deadline;
+    if (m_horizonExpired) return true;
+    const qint64 now = steadyNowMs();
+    const qint64 deadline = m_reconnectDeadlineMonoMs.load(std::memory_order_acquire);
+    if (deadline != 0 && now >= deadline) return true;
+    const qint64 grace = m_graceDeadlineMonoMs.load(std::memory_order_acquire);
+    if (grace != 0 && now >= grace) return true;
+    return false;
 }
 
 void SeatHubClient::askForLostPc(quint64 id)
@@ -6294,6 +6362,17 @@ bool SeatHubClient::claimEnd()
         return false;
     }
     m_endOutbox.holdBack(QString());
+    if (m_session && m_session->active()
+        && m_reconnect.state() == seathub::StreamReconnect::State::Starting) {
+        // CR-03: reserve the End without interrupting the engine; the chosen End is saved and
+        // dispatched first, and the engine is stopped through the token-checked dispatch path.
+        m_reconnect.finish();
+        m_reconnectWindow->stop();
+        m_startupBoundTimer->stop();
+        if (m_reconnectReadRetry) m_reconnectReadRetry->stop();
+        cancelPairingBeforeJournalClose(m_pairing);
+        return true;
+    }
     cancelReconnect();
     return true;
 }
@@ -6330,14 +6409,37 @@ void SeatHubClient::stopReconnect()
     if (m_appState != QLatin1String(kStateReconnecting)) {
         return;
     }
+    if (reconnectReturnCommitted() && m_session && m_session->active()) {
+        // CR-01: the picture return already won this try (the saved End is gone and a clean
+        // streaming report went out). A Stop now is a fresh deliberate End with its own durable
+        // record, never a reuse of the retired drop record.
+        if (!claimEnd()) return;
+        markCustomerDeliberateEnd();
+        EndChoiceAnswer answer;
+        answer.hold = false;
+        answer.holdMinutes = -1;
+        answer.activeTerms = m_streamStarted;
+        adoptEndChoice(answer);
+        dispatchCustomerEnd();
+        m_reconnectOutcome.store(4, std::memory_order_release);
+        m_tryAbandoned.store(true, std::memory_order_relaxed);
+        m_reconnectAbandoned.store(true, std::memory_order_relaxed);
+        m_startupStopRequested.store(true, std::memory_order_relaxed);
+        if (m_reconnectReadRetry) m_reconnectReadRetry->stop();
+        m_reconnect.finish();
+        m_reconnectWindow->stop();
+        m_startupBoundTimer->stop();
+        cancelPairingBeforeJournalClose(m_pairing);
+        m_session->interrupt();
+        return;
+    }
+    abandonReconnectOutcome();
     if (m_reconnect.state() == seathub::StreamReconnect::State::Starting
         && m_session && m_session->active()) {
         // CR-08: the replacement engine is still on the stack. Invalidate its success now and keep
         // the rental blocked (Home, updater, liveness) until its `readyForDeletion` releases it.
         // The Stop hook stays installed and armed to swallow any repeat/replayed Stop input until
         // that release, so Qt cannot run Stop a second time.
-        m_returnAwaitingPicture.store(false, std::memory_order_acq_rel);
-        m_returnPictureRecorded.store(false, std::memory_order_relaxed);
         m_tryAbandoned.store(true, std::memory_order_relaxed);
         m_reconnectAbandoned.store(true, std::memory_order_relaxed);
         m_startupStopRequested.store(true, std::memory_order_relaxed);
@@ -6396,13 +6498,14 @@ bool SeatHubClient::startupInputBelongsToHostWindow(quintptr nativeHwnd) const
 
 void SeatHubClient::noteReturnPictureOnAnyThread()
 {
-    if (!m_returnAwaitingPicture.exchange(false, std::memory_order_acq_rel)) {
+    if (reconnectExpired()) {
+        abandonReconnectOutcome();
         return;
     }
-    m_returnPictureRecorded.store(true, std::memory_order_release);
-    // The liveness timer lives on the network thread, whose loop runs while the GUI thread is
-    // inside the engine's SDL loop. Posting through its own thread-safe API sends the clean
-    // `streaming` report now - never a queued GUI callback that cannot run during playback.
+    if (!commitReconnectPicture()) {
+        return;
+    }
+    // The winning picture return is the single point that closes grace and retires the drop End.
     if (m_liveness) {
         m_liveness->noteReconnected();
     }
@@ -6423,7 +6526,7 @@ void SeatHubClient::noteReturnPictureOnAnyThread()
 
 void SeatHubClient::applyPictureReturn()
 {
-    if (!m_returnPictureRecorded.exchange(false, std::memory_order_acq_rel)) {
+    if (!reconnectReturnCommitted()) {
         return;
     }
     if (m_appState != QLatin1String(kStateReconnecting)
@@ -6433,13 +6536,14 @@ void SeatHubClient::applyPictureReturn()
     m_reconnect.finish();
     m_reconnectWindow->stop();
     m_startupBoundTimer->stop();
-    m_returnAwaitingPicture.store(false, std::memory_order_relaxed);
+    m_reconnectOutcome.store(0, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
         m_returnEnd.reset();
     }
     m_lostEnd = LostStreamEnd();
     m_serverGraceDeadline = QDateTime();
+    m_graceDeadlineMonoMs.store(0, std::memory_order_relaxed);
     m_engineFailed = false;
     m_firstNativeFaultCode.store(kNoTerminationCode, std::memory_order_relaxed);
     setEngineEndMessage(QString());
@@ -6456,12 +6560,18 @@ void SeatHubClient::finishLostStream()
     if (m_appState != QLatin1String(kStateReconnecting)) {
         return;
     }
+    // CR-01: a committed picture return already won. Only the server ending this rental or its
+    // time limit may still close it; a stale reconnect-window timeout or failure must not abandon
+    // the winning return before the queued GUI transition runs.
+    if (reconnectReturnCommitted() && m_session && m_session->active()
+        && !m_sessionEnded && !m_horizonExpired) {
+        return;
+    }
+    abandonReconnectOutcome();
     if (m_reconnect.state() == seathub::StreamReconnect::State::Starting
         && m_session && m_session->active()) {
         // CR-08: the engine is still starting. Invalidate success and let its release finish once.
         // Leave the Stop hook installed so replay cannot reach Qt before that release.
-        m_returnAwaitingPicture.store(false, std::memory_order_acq_rel);
-        m_returnPictureRecorded.store(false, std::memory_order_relaxed);
         m_tryAbandoned.store(true, std::memory_order_relaxed);
         m_reconnectAbandoned.store(true, std::memory_order_relaxed);
         m_startupStopRequested.store(true, std::memory_order_relaxed);
@@ -6596,8 +6706,8 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
     // D-41: a release that arrived during the session is offered now, not during it.
     m_updates->sessionFinished();
     m_lostEnd = LostStreamEnd();
-    m_returnAwaitingPicture.store(false, std::memory_order_relaxed);
-    m_returnPictureRecorded.store(false, std::memory_order_relaxed);
+    m_reconnectOutcome.store(0, std::memory_order_release);
+    m_serverGraceDeadline = QDateTime();
     {
         std::lock_guard<std::mutex> lock(m_returnEndMutex);
         m_returnEnd.reset();
@@ -6619,6 +6729,11 @@ void SeatHubClient::openSettings()
 void SeatHubClient::closeSettings()
 {
     setInSettings(false);
+    if (m_appState == QLatin1String(kStateReconnecting)
+        && m_reconnect.state() == seathub::StreamReconnect::State::Waiting
+        && m_reconnectPcFound) {
+        startFoundStream();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6681,6 +6796,11 @@ void SeatHubClient::closeProfile()
 {
     setInProfile(false);
     resetProfileData();
+    if (m_appState == QLatin1String(kStateReconnecting)
+        && m_reconnect.state() == seathub::StreamReconnect::State::Waiting
+        && m_reconnectPcFound) {
+        startFoundStream();
+    }
 }
 
 void SeatHubClient::loadFirstPage(const QString& list)
@@ -6880,25 +7000,10 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         sessionGrace = QDateTime::fromString(session.graceDeadlineAt, Qt::ISODate);
     }
     if (sessionGrace.isValid() && !session.isTerminal()) {
-        m_serverGraceDeadline = sessionGrace;
+        noteServerGrace(sessionGrace);
     }
-    if (m_appState == QLatin1String(kStateReconnecting) && sessionGrace.isValid()) {
-        const QDateTime now = QDateTime::currentDateTimeUtc();
-        if (sessionGrace <= now) {
-            finishLostStream();
-            return;
-        }
-        if (m_reconnect.state() == seathub::StreamReconnect::State::Waiting) {
-            QDateTime cutoff = sessionGrace;
-            if (m_reconnectDeadlineLocal.isValid() && m_reconnectDeadlineLocal < cutoff) {
-                cutoff = m_reconnectDeadlineLocal;
-            }
-            const qint64 remaining = now.msecsTo(cutoff);
-            if (remaining >= 0) {
-                m_reconnectWindow->start(static_cast<int>(qMin<qint64>(remaining, 86400000)));
-            }
-        }
-    }
+    // CR-04: only shorten the search here. A terminal/ENDING answer below must be handled first so
+    // an expired grace on an already-ended rental discards the saved End instead of posting one.
 
     // D-09/D-13: `beginSession()` does not know the rig yet - this is the first (and only) place a
     // `SessionInfo` names one, so this is where the crash tags/attributes actually gain `host_id`.
@@ -7083,6 +7188,18 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         }
     }
 
+    if (m_appState == QLatin1String(kStateReconnecting) && reconnectExpired()) {
+        finishLostStream();
+        return;
+    }
+    if (m_appState == QLatin1String(kStateReconnecting)
+        && m_reconnect.state() == seathub::StreamReconnect::State::Waiting) {
+        const qint64 remaining = remainingReconnectGraceMs();
+        if (remaining >= 0) {
+            m_reconnectWindow->start(static_cast<int>(
+                qBound<qint64>(qint64(1), remaining, qint64(86400000))));
+        }
+    }
     // A fresh authoritative read blocked startFoundStream while a push was being checked; once
     // it arrives and the rental is still ACTIVE, the start may proceed.
     if (m_appState == QLatin1String(kStateReconnecting)
@@ -7799,6 +7916,10 @@ void SeatHubClient::startFoundStream()
         || m_tryAbandoned.load(std::memory_order_relaxed)) {
         return;
     }
+    // CR-05: never enter the blocking engine start while Profile or Settings covers the screen.
+    if (m_inProfile || m_inSettings) {
+        return;
+    }
     // CR-04: the local window and any earlier server grace cutoff both bound the search, and a
     // start that begins after the cutoff must not happen.
     if (reconnectExpired()) {
@@ -7833,15 +7954,24 @@ void SeatHubClient::startFoundStream()
         return;
     }
     // CR-08: the search window ends when the one start is claimed; the separate startup bound
-    // enforces the approved 30 s allowance for this blocking start.
+    // enforces the approved 30 s allowance, never beyond any earlier server grace cutoff (CR-04).
     m_reconnectWindow->stop();
-    m_startupBoundTimer->start(m_startupBoundMs);
+    qint64 startupBound = m_startupBoundMs;
+    const qint64 graceLeft = remainingReconnectGraceMs();
+    if (graceLeft >= 0) startupBound = qMin(startupBound, graceLeft);
+    if (startupBound <= 0) {
+        m_reconnectOutcome.store(4, std::memory_order_release);
+        finishLostStream();
+        return;
+    }
+    // A start claimed just inside the search window keeps the approved startup allowance, bounded
+    // by any earlier server grace cutoff (CR-04).
+    m_reconnectDeadlineMonoMs.store(steadyNowMs() + startupBound, std::memory_order_release);
+    m_reconnectOutcome.store(2, std::memory_order_release);
     m_tryAbandoned.store(false, std::memory_order_relaxed);
     m_reconnectAbandoned.store(false, std::memory_order_relaxed);
     m_startupStopRequested.store(false, std::memory_order_relaxed);
     m_reconnectReadPending = false;
-    m_returnPictureRecorded.store(false, std::memory_order_relaxed);
-    m_returnAwaitingPicture.store(true, std::memory_order_release);
     // WR-02: run-only evidence belongs to this new run. The original drop stays in m_lostEnd.
     m_lastTerminationCode.store(kNoTerminationCode, std::memory_order_relaxed);
     m_runPictureShown.store(false, std::memory_order_relaxed);
@@ -7855,16 +7985,31 @@ void SeatHubClient::startFoundStream()
         m_reconnectReadRetry->stop();
     }
     m_engineSessionId = m_sessionId;
-    if (m_startupInputFilter) {
-        m_startupInputFilter->install();
+    const bool hookInstalled = m_startupInputFilter
+        && !m_startupHookInstallFailsForTest && m_startupInputFilter->install();
+#ifdef Q_OS_WIN
+    if (!hookInstalled) {
+        // CR-05: without the Stop hook the blocking engine wait cannot accept input; abandon
+        // safely before entering it. The host engine releases normally and the drop finishes once.
+        m_reconnectOutcome.store(4, std::memory_order_release);
+        m_tryAbandoned.store(true, std::memory_order_relaxed);
+        m_reconnectAbandoned.store(true, std::memory_order_relaxed);
+        m_engineSessionId.clear();
+        releaseEngineSession();
+        finishLostStream();
+        return;
     }
+#else
+    Q_UNUSED(hookInstalled);
+#endif
+    m_startupBoundTimer->start(qMax<int>(1, static_cast<int>(startupBound)));
     if (!m_session->start(m_hostWindow)) {
         if (m_startupInputFilter) {
             m_startupInputFilter->uninstall();
         }
         m_engineSessionId.clear();
         m_startupBoundTimer->stop();
-        m_returnAwaitingPicture.store(false, std::memory_order_relaxed);
+        m_reconnectOutcome.store(4, std::memory_order_release);
         finishLostStream();
     }
 }

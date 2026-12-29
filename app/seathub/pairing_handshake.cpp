@@ -277,6 +277,21 @@ PairingHandshakeResult runUpstreamWarmReturnCheck(const PairingTarget& target,
             result.host.reset();
             return result;
         }
+        if (target.samePcOnly) {
+            // WR-05: resume only the game actually running on the PC; a nonzero id missing from the
+            // fetched list must not fall through to a different sole visible app.
+            const int runningId = host->computer()->currentGameId;
+            bool listed = false;
+            for (const NvApp& app : host->computer()->appList) {
+                if (app.id == runningId) {
+                    listed = true;
+                    break;
+                }
+            }
+            if (runningId == 0 || !listed) {
+                return result;
+            }
+        }
 
         result.clientIdentity = ownClientCertificateFingerprint();
         if (result.clientIdentity.isEmpty()) {

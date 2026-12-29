@@ -45,6 +45,17 @@ Item {
         }
     }
 
+    // WR-06: one hide path. Saving a hidden window overwrote the remembered maximized/fullscreen
+    // state with Hidden, so the second signal (state listener or connectionStarted) corrupted the
+    // placement. Only a visible window is saved and hidden.
+    function hideForStream() {
+        if (!window || !window.visible) {
+            return
+        }
+        saveWindowPlacement()
+        window.visible = false
+    }
+
     function restoreWindowPlacement() {
         if (!window) {
             return
@@ -116,9 +127,8 @@ Item {
         function onAppStateChanged() {
             // The reconnect return is proven by picture evidence (`streaming`), not by the
             // engine's early connectionStarted.
-            if (segue.client && segue.client.appState === "streaming" && window.visible) {
-                saveWindowPlacement()
-                window.visible = false
+            if (segue.client && segue.client.appState === "streaming") {
+                hideForStream()
             }
         }
     }
@@ -135,8 +145,7 @@ Item {
                 return
             }
         }
-        saveWindowPlacement()
-        window.visible = false
+        hideForStream()
     }
 
     function displayLaunchError(text) {

@@ -169,9 +169,11 @@ private slots:
             "Rendering frame rate: 59.96 FPS\n", true, SDL_Color{255,255,255,255}, &compositor);
         QVERIFY(surface == nullptr);
         QCOMPARE(samples, 1);
+        // WR-02: hiding the visible rows (or disabling the slot) must not silence the producer tap;
+        // the launcher's return evidence cannot depend on whether the player shows the stat rows.
         OsdCompositor::rasterize(Overlay::OverlayDebug, "Rendering frame rate: 59.96 FPS\n",
                                 false, SDL_Color{255,255,255,255}, &compositor);
-        QCOMPARE(samples, 1);
+        QCOMPARE(samples, 2);
     }
     // Deliberately does not assert `registerOsdFonts()` here: a failed fixture aborts every test
     // function that follows it (QtTest runs only `cleanupTestCase()` after a failed

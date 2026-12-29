@@ -124,7 +124,6 @@ public:
     void stopAfterEndDispatched() override;
     bool endQuestionOpenAtRunEnd() const override { return m_questionOpenAtRunEnd; }
     bool publishOverlaySurface(SDL_Surface* surface) override;
-    void notifyPictureReturned() override;
 
     /// ADR-0190 AD-1 (HUB-03/HUB-04): push one synthetic Ctrl+Alt+Shift+<letter> keydown, the
     /// engine's own combo. No-op unless the stream is running: an event pushed with no engine loop
@@ -168,7 +167,7 @@ private:
     PairedHostPtr m_host;
     Session* m_engine = nullptr;
     /// True only between `run()` entering and leaving the engine's own event loop (ADR-0190).
-    std::atomic<bool> m_streaming{false};
+    bool m_streaming = false;
     /// 08-09 (H11): the engine's own `connectionStarted` arrived for the current run, so this run
     /// really started streaming. Set from that signal, cleared when a run begins - never inferred
     /// from `m_streaming` (which is already true while connecting) or from a window existing.

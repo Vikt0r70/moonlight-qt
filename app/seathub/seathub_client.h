@@ -544,6 +544,7 @@ public:
     /// Test seam: how long one reconnect try runs (`STREAM_RECONNECT_WINDOW_SECONDS` by default).
     void setReconnectWindowMs(int milliseconds) { m_reconnectWindowMs = milliseconds; }
     void setReconnectStartupBoundMs(int milliseconds) { m_startupBoundMs = milliseconds; }
+    void setStartupHookInstallFailsForTest(bool fails) { m_startupHookInstallFailsForTest = fails; }
 
     /// CUST-22 / ADR-0176: every deliberate exit asks one question first. The in-stream Q key, the
     /// End action and closing the RentaPC window route here; the answer is saved with the End and
@@ -1248,6 +1249,13 @@ private:
     /// the rental, save the End, show Reconnecting and look for the PC. False leaves the ordinary
     /// end to run.
     bool startReconnectIfLost();
+    /// One atomic decision per reconnect run shared by picture, Stop, failure, expiry and End.
+    bool abandonReconnectOutcome();
+    bool commitReconnectPicture();
+    bool reconnectReturnCommitted() const;
+    static qint64 steadyNowMs();
+    void noteServerGrace(const QDateTime& grace);
+    qint64 remainingReconnectGraceMs() const;
     /// Stops the try (window timer, pairing reads, a built engine that never started).
     void cancelReconnect();
     /// The try is over without the stream: close the End question and finish the ended stream,
@@ -1913,8 +1921,8 @@ private:
     };
     std::mutex m_returnEndMutex;
     std::shared_ptr<ReturnEndCleanup> m_returnEnd;
-    std::atomic<bool> m_returnAwaitingPicture{false};
-    std::atomic<bool> m_returnPictureRecorded{false};
+    // 0=None, 1=Searching, 2=Awaiting picture, 3=Committed return, 4=Abandoned.
+    std::atomic<int> m_reconnectOutcome{0};
     std::atomic<bool> m_tryAbandoned{false};
     std::atomic<bool> m_reconnectAbandoned{false};
     std::atomic<bool> m_startupStopRequested{false};
@@ -1922,6 +1930,9 @@ private:
     bool m_horizonExpired = false;
     QDateTime m_serverGraceDeadline;
     QDateTime m_reconnectDeadlineLocal;
+    std::atomic<qint64> m_reconnectDeadlineMonoMs{0};
+    std::atomic<qint64> m_graceDeadlineMonoMs{0};
+    bool m_startupHookInstallFailsForTest = false;
     bool m_reconnectReadPending = false;
     bool m_reconnectPcFound = false;
     bool m_pairingOutcomeFromReconnect = false;

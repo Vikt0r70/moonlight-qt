@@ -84,7 +84,6 @@ signals:
     void stageStarting(QString stage);
     void stageFailed(QString stage, int errorCode, QString failingPorts);
     void connectionStarted();
-    void pictureReturned();
     void displayLaunchError(QString text);
     void displayLaunchWarning(QString text);
     void quitStarting();

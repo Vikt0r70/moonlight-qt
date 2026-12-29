@@ -6959,11 +6959,16 @@ void TstUiScreens::theWindowSequenceRestoresOnlyAfterTheEngineIsDone()
     };
 
     // D-01: the hide is on `connectionStarted`, which the engine emits before it creates its SDL
-    // window (app/streaming/session.cpp).
+    // window (app/streaming/session.cpp). WR-06 moved the actual hide into one shared helper so a
+    // second handler cannot save an already-hidden window over the remembered placement.
     const QString connectionStarted = bodyOf(QStringLiteral("connectionStarted"));
     QVERIFY2(!connectionStarted.isEmpty(), "connectionStarted() must exist in SessionSegue.qml");
-    QVERIFY2(connectionStarted.contains(QStringLiteral("window.visible = false")),
-             "D-01: connectionStarted must hide the Qt window");
+    QVERIFY2(connectionStarted.contains(QStringLiteral("hideForStream()")),
+             "D-01: connectionStarted must hide the Qt window through the one hide helper");
+    const QString hideForStream = bodyOf(QStringLiteral("hideForStream"));
+    QVERIFY2(!hideForStream.isEmpty(), "hideForStream() must exist in SessionSegue.qml");
+    QVERIFY2(hideForStream.contains(QStringLiteral("window.visible = false")),
+             "D-01: hideForStream must hide the Qt window");
 
     // D-03 / Pitfall 1: the only restore is on `readyForDeletion`, and neither of the two signals
     // that fire while SDL is still alive may touch the window.
@@ -6984,11 +6989,12 @@ void TstUiScreens::theWindowSequenceRestoresOnlyAfterTheEngineIsDone()
     QVERIFY2(!sessionFinished.contains(QStringLiteral("visible")),
              "D-03: at sessionFinished SDL destruction is still pending, so no restore yet");
 
-    // Two hides are intentional after CR-03/WR-05: connectionStarted hides the first stream, and
-    // the appState `streaming` transition hides the launcher only when the reconnecting try has
-    // real picture evidence. The restore stays single.
-    QCOMPARE(source.count(QStringLiteral("window.visible = false")), 2);
+    // WR-06: both stream-start signals go through hideForStream(), so there is one hide site and
+    // one restore site in the file; the helper itself refuses to save an already-hidden window.
+    QCOMPARE(source.count(QStringLiteral("window.visible = false")), 1);
     QCOMPARE(source.count(QStringLiteral("window.visible = true")), 1);
+    QVERIFY2(hideForStream.contains(QStringLiteral("!window.visible")),
+             "WR-06: an already-hidden window must not overwrite its remembered placement");
 
     // The forwarding handler must not hide or restore behind the named function's back.
     const QString onQuit = bodyOf(QStringLiteral("onQuitStarting"));

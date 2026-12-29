@@ -17253,6 +17253,133 @@ private slots:
 #endif
     }
 
+    void aStartupThatCannotInstallItsStopInputHookIsAbandonedBeforeTheEngine()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        client.setStartupHookInstallFailsForTest(true);
+        loseTheStream(rig.engine(0), -1);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+        QVERIFY2(rig.engine(1)->runs.isEmpty(), "CR-05: the engine must not block before the hook");
+        QVERIFY(client.liveness()->stage() != QStringLiteral("streaming"));
+    }
+
+    void anEndAnswerDuringTheStartingEngineWaitsForRelease()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(client.requestEndChoice(nullptr));
+        // CR-09: a rental that already streamed asks with active terms through the confirmed-active
+        // route, not the generic pre-stream route.
+        QCOMPARE(rig.engine(1)->confirmedActiveRequests.load(), 1);
+        QCOMPARE(rig.engine(1)->endChoiceRequests.load(), 0);
+        emit rig.engine(1)->endChoiceAnswered(EndChoiceAnswer{false, -1, true});
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(client.updates()->blockedBySession());
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        const QByteArray sent = m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end"));
+        QVERIFY2(sent.contains("active_end_confirmed"), sent.constData());
+        QCOMPARE(protectedEndRequests(), 0);
+        QCOMPARE(endRequests(), 1);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QCOMPARE(endRequests(), 1);
+    }
+
+    void aCommittedPictureReturnWinsOverALaterStop()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        emit rig.engine(1)->connectionStarted();
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        // Decoder-side picture callback, with the queued GUI handoff intentionally not delivered
+        // yet. Stop arrives after the committed return wins its atomic decision: it is a new End on
+        // the active return, not an abandoned lost stream.
+        OsdCompositor* compositor = &client.hud()->compositor();
+        std::thread picture([compositor]() {
+            SDL_Surface* surface = OsdCompositor::rasterize(
+                Overlay::OverlayDebug,
+                "Rendering frame rate: 59.00 FPS\nAverage network latency: 23 ms (variance: 1 ms)",
+                true, SDL_Color{255, 255, 255, 255}, compositor);
+            if (surface) {
+                SDL_FreeSurface(surface);
+            }
+        });
+        picture.join();
+        client.stopReconnect();
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        const QByteArray sent = m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end"));
+        QVERIFY2(sent.contains("active_end_confirmed"), sent.constData());
+        QCOMPARE(protectedEndRequests(), 0);
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QCOMPARE(endRequests(), 1);
+    }
+
+    void aStopBeforeThePictureCallbackKeepsTheSavedEndAndNoStream()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        loseTheStream(rig.engine(0), -1);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(1)->runs.isEmpty(), 20000);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+
+        // CR-01, opposite callback order: Stop abandons the try first, then the decoder delivers a
+        // positive sample. The picture callback must lose the atomic decision, post nothing, and
+        // leave the saved drop End untouched until the engine releases.
+        client.stopReconnect();
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QCOMPARE(endRequests(), 0);
+        QVERIFY(savedEndOnDisk());
+
+        OsdCompositor* compositor = &client.hud()->compositor();
+        std::thread picture([compositor]() {
+            SDL_Surface* surface = OsdCompositor::rasterize(
+                Overlay::OverlayDebug,
+                "Rendering frame rate: 59.00 FPS\nAverage network latency: 23 ms (variance: 1 ms)",
+                true, SDL_Color{255, 255, 255, 255}, compositor);
+            if (surface) {
+                SDL_FreeSurface(surface);
+            }
+        });
+        picture.join();
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QTest::qWait(50);
+        QCOMPARE(client.appState(), QStringLiteral("reconnecting"));
+        QVERIFY(client.liveness()->stage() != QStringLiteral("streaming"));
+        QVERIFY(savedEndOnDisk());
+        QCOMPARE(endRequests(), 0);
+
+        emit rig.engine(1)->sessionFinished(0);
+        emit rig.engine(1)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(endRequests(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+        QCOMPARE(protectedEndRequests(), 0);
+    }
+
     void anUpdateStaysBlockedWhileReconnectingAndIsFreeOnceTheRentalIsOver()
     {
         struct HoldableUpdateApplier : VelopackUpdater::UpdateApplier

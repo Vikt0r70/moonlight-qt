@@ -125,7 +125,15 @@ ApplicationWindow {
         anchors.bottom: parent.bottom
         sourceComponent: window.componentForState(seatHub.appState)
 
-        onLoaded: if (item && item.forceActiveFocus) item.forceActiveFocus()
+        onLoaded: {
+            if (item && item.forceActiveFocus) {
+                item.forceActiveFocus()
+            }
+            // WR-04: the loader's root focus must not steal the Stop button's focus.
+            if (item && item.focusPrimaryAction) {
+                item.focusPrimaryAction()
+            }
+        }
     }
 
     Connections {

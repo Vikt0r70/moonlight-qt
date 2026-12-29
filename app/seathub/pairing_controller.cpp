@@ -170,6 +170,8 @@ void PairingController::begin(const QString& sessionId, bool reconnect)
     m_sessionId = sessionId;
     m_clientUuid.clear();
     m_finished = false;
+    m_pcConfirmed = false;
+    m_sessionReadSeq = 0;
     m_polls = 0;
     m_conflictPolls = 0;
     m_transportFailureSeen = false;
@@ -204,6 +206,7 @@ void PairingController::cancel()
     m_pollTimer->stop();
     m_deadlineTimer->stop();
     m_finished = true;
+    m_pcConfirmed = false;
     m_deadlineLimitApplies = false;
     m_clock.invalidate();
     m_sessionId.clear();
@@ -229,16 +232,85 @@ void PairingController::pollNow()
 {
     // A push after the same-PC check but before the engine starts must still get an authoritative
     // session read: the PC answer does not freeze the rental's state. Only a reconnect can ask
-    // for that fresh read after its handshake finished.
+    // for that fresh read after its handshake finished. Every fresh read gets a sequence number so
+    // an older reply cannot clear the permission a newer notification requested.
     if (m_reconnect && m_finished && !m_sessionId.isEmpty() && m_client != nullptr) {
+        if (m_pcConfirmed) {
+            requestFreshPostPcSessionRead();
+            return;
+        }
+        const quint64 attempt = m_attempt;
+        const quint64 read = ++m_sessionReadSeq;
         const QPointer<PairingController> guard(this);
-        m_client->fetchSession(m_sessionId, [guard](const ControlPlaneResult& result) {
-            if (guard) guard->handleSessionRead(guard->m_attempt, result);
+        m_client->fetchSession(m_sessionId, [guard, attempt, read](const ControlPlaneResult& result) {
+            if (guard && read == guard->m_sessionReadSeq) {
+                guard->handleSessionRead(attempt, result);
+            }
         });
         return;
     }
     m_pollTimer->stop();
     pollAuthorization();
+}
+
+void PairingController::requestFreshPostPcSessionRead()
+{
+    if (!m_reconnect || !m_client || m_sessionId.isEmpty() || !m_pcConfirmed) {
+        return;
+    }
+    const quint64 attempt = m_attempt;
+    const quint64 read = ++m_sessionReadSeq;
+    const QString rental = m_sessionId;
+    const QPointer<PairingController> guard(this);
+    m_client->fetchSession(rental, [guard, attempt, read](const ControlPlaneResult& result) {
+        if (guard && guard->m_attempt == attempt && guard->m_sessionReadSeq == read) {
+            guard->handlePostPcSessionRead(attempt, read, result);
+        }
+    });
+}
+
+void PairingController::handlePostPcSessionRead(quint64 attempt, quint64 readSeq,
+                                                const ControlPlaneResult& result)
+{
+    if (!m_reconnect || !m_pcConfirmed || attempt != m_attempt || readSeq != m_sessionReadSeq) {
+        return;
+    }
+    if (!result.ok) {
+        if (result.statusCode == 0 || result.statusCode >= 500) {
+            scheduleNextPoll();
+            return;
+        }
+        m_pcConfirmed = false;
+        fail(result.toFailure(), result.statusCode >= 400 && result.statusCode < 500
+                                     ? QStringLiteral("refused")
+                                     : QStringLiteral("bad_response"));
+        return;
+    }
+    SessionInfo info;
+    if (!SessionInfo::parse(result.body, &info) || info.id.isEmpty() || info.id != m_sessionId) {
+        m_pcConfirmed = false;
+        fail(SeatHubFailure::local(QString::fromLatin1(kNoAuthorization)),
+             QStringLiteral("bad_response"));
+        return;
+    }
+    emit sessionRead(info);
+    if (info.isTerminal() || info.state == QLatin1String("ENDING")) {
+        // The facade's session-state handler vetoes the try and discards a saved End; no start.
+        m_pcConfirmed = false;
+        return;
+    }
+    if (info.state != QLatin1String("ACTIVE")) {
+        m_pcConfirmed = false;
+        fail(SeatHubFailure::local(QString::fromLatin1(kNoAuthorization)),
+             QStringLiteral("not_ready"));
+        return;
+    }
+    m_pcConfirmed = false;
+    setState(QString::fromLatin1(kStateReady));
+    qCInfo(seathubPairing) << "silent pairing complete";
+    emit pairingCompleted(m_clientUuid);
+    emit reconnectCompleted(m_reconnectTag, m_clientUuid);
+    LogShipper::clearRedactions();
 }
 
 void PairingController::scheduleNextPoll()
@@ -268,6 +340,10 @@ void PairingController::deadlineExpired()
 
 void PairingController::pollAuthorization()
 {
+    if (m_reconnect && m_finished && m_pcConfirmed) {
+        requestFreshPostPcSessionRead();
+        return;
+    }
     if (m_finished || m_sessionId.isEmpty()) {
         return;
     }
@@ -304,8 +380,11 @@ void PairingController::pollAuthorization()
     // The session itself, on the same tick (ADR-0055): the state the connecting stages come from.
     // Fire and forget - it never decides when the next poll is, so a slow or failed read cannot
     // slow pairing down or spend its deadline.
-    m_client->fetchSession(m_sessionId, [guard, attempt](const ControlPlaneResult& result) {
-        if (guard) guard->handleSessionRead(attempt, result);
+    const quint64 sessionRead = ++m_sessionReadSeq;
+    m_client->fetchSession(m_sessionId, [guard, attempt, sessionRead](const ControlPlaneResult& result) {
+        if (guard && sessionRead == guard->m_sessionReadSeq) {
+            guard->handleSessionRead(attempt, result);
+        }
     });
 }
 
@@ -581,10 +660,17 @@ void PairingController::handleSeamResult(quint64 attempt, bool ok, const QString
 
     m_finished = true;
     m_clientUuid = clientUuid;
+    if (m_reconnect) {
+        // CR-02: the PC answer alone does not allow a start. Require a fresh authoritative
+        // session read for this rental, tied to this attempt and read sequence.
+        m_pcConfirmed = true;
+        setState(QString::fromLatin1(kStateReady));
+        requestFreshPostPcSessionRead();
+        return;
+    }
     setState(QString::fromLatin1(kStateReady));
     qCInfo(seathubPairing) << "silent pairing complete";
     emit pairingCompleted(clientUuid);
-    if (m_reconnect) emit reconnectCompleted(m_reconnectTag, clientUuid);
     LogShipper::clearRedactions();
 }
 
@@ -593,6 +679,7 @@ void PairingController::fail(const SeatHubFailure& failure, const QString& attem
     m_pollTimer->stop();
     m_deadlineTimer->stop();
     m_finished = true;
+    m_pcConfirmed = false;
     setState(QString::fromLatin1(kStateFailed));
 
     // Logged without the PIN and without the address. What support needs is the reference and
