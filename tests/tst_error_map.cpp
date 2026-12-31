@@ -93,6 +93,7 @@ private slots:
     void ownSessionRefusal_showsTheServersSentenceVerbatim();
     void errorScreen_rendersReasonAndMonoReference();
     void mapEndBlame();
+    void chargedHoldWording_swapsOnlyTheNoChargeSentence();
     void searchableReference_isTheFormTheConsoleSearchResolves();
     void everyFailureKindCarriesOnlyASearchableReference();
     void errorScreen_neverDrawsAReferenceThatIsNotOne();
@@ -347,6 +348,32 @@ void TstErrorMap::mapEndBlame()
     const SeatHubFailure neither = ::mapEndBlame(QString(), QString());
     QCOMPARE(neither.error, QStringLiteral("The stream didn't start. You were not charged."));
     QVERIFY(neither.reference.isEmpty());
+}
+
+void TstErrorMap::chargedHoldWording_swapsOnlyTheNoChargeSentence()
+{
+    // ADR-0223: a return to a charged hold is not free. The exact sentence `You were not charged.`
+    // becomes `Holding this PC uses your minutes.`; a free hold or an ordinary Play is untouched,
+    // and no other text is changed.
+    QCOMPARE(::chargedHoldWording(
+                 QStringLiteral("The stream didn't start. You were not charged."), true),
+             QStringLiteral("The stream didn't start. Holding this PC uses your minutes."));
+    QCOMPARE(::chargedHoldWording(QStringLiteral("The rig had a problem, so the stream didn't "
+                                                 "start. You were not charged."),
+                                  true),
+             QStringLiteral("The rig had a problem, so the stream didn't start. Holding this PC "
+                            "uses your minutes."));
+    QCOMPARE(::chargedHoldWording(
+                 QStringLiteral("The stream didn't start. You were not charged."), false),
+             QStringLiteral("The stream didn't start. You were not charged."));
+    QCOMPARE(::chargedHoldWording(QStringLiteral("You were not charged."), false),
+             QStringLiteral("You were not charged."));
+    QCOMPARE(::chargedHoldWording(QStringLiteral("Not charged here."), true),
+             QStringLiteral("Not charged here."));
+    QCOMPARE(::chargedHoldWording(QString(), true), QString());
+    const QString swapped = ::chargedHoldWording(
+        QStringLiteral("The stream didn't start. You were not charged."), true);
+    QVERIFY(!swapped.contains(QStringLiteral("You were not charged.")));
 }
 
 // SC13 "searchable plain-language errors" (screens.md §23 Error, the State coverage matrix's Error row,

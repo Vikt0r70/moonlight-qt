@@ -485,6 +485,7 @@ public:
         collect(m_walletHolds);
         collect(m_cancelHolds);
         collect(m_resumeHolds);
+        collect(m_endHoldHolds);
         collect(m_sessionGetHolds);
         collect(m_endHolds);
         if (!unmatched.isEmpty()) {
@@ -713,6 +714,31 @@ public:
         QMutexLocker lock(&m_mutex);
         m_endHoldStatus = status;
         m_endHoldBody = body;
+    }
+    /// ADR-0223 review: keep the next `POST /api/holds/{id}/end` answer pending until
+    /// `releaseHeldEndHold()`, so a test can let the old session finish ending or sign out while
+    /// the End hold is still in flight.
+    void holdNextEndHoldAnswer()
+    {
+        QMutexLocker lock(&m_mutex);
+        HoldSlot slot;
+        slot.route = QStringLiteral("POST /api/holds/{id}/end");
+        m_endHoldHolds.append(slot);
+    }
+    bool hasHeldEndHold()
+    {
+        QMutexLocker lock(&m_mutex);
+        for (const HoldSlot& slot : m_endHoldHolds) {
+            if (slot.reply && !slot.released) {
+                return true;
+            }
+        }
+        return false;
+    }
+    void releaseHeldEndHold()
+    {
+        releaseOneShot(m_endHoldHolds, QStringLiteral("releaseHeldEndHold"),
+                       QStringLiteral("POST /api/holds/{id}/end"));
     }
 
     /// One answer per `/end` request, in order (both End routes share the request count), so a
@@ -1357,13 +1383,19 @@ protected:
                 else {
                     status = m_endHoldStatus;
                     body = m_endHoldBody;
+                    hold = hasPendingHoldLocked(m_endHoldHolds);
                 }
             }
             auto* reply = new FakeReply(status, body, this, hold ? 600000 : 0);
             ReleaseAction deliver;
             if (hold) {
                 QMutexLocker lock(&m_mutex);
-                bindHoldLocked(m_resumeHolds, reply, path, &deliver);
+                if (path.endsWith(QLatin1String("/resume"))) {
+                    bindHoldLocked(m_resumeHolds, reply, path, &deliver);
+                }
+                else {
+                    bindHoldLocked(m_endHoldHolds, reply, path, &deliver);
+                }
             }
             deliverRelease(deliver);
             return reply;
@@ -1635,6 +1667,7 @@ private:
     QList<QByteArray> m_resumeKeys;
     QList<QByteArray> m_resumeBodies;
     QList<HoldSlot> m_resumeHolds;
+    QList<HoldSlot> m_endHoldHolds;
     int m_endHoldStatus = 204;
     QByteArray m_endHoldBody;
     int m_loginStatus = 200;
@@ -14073,8 +14106,8 @@ private slots:
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-2222/resume")), 0);
     }
 
-    /// Row 4 (neon CR-04): a repeat that fails leaves Home ready, so `Try again` starts a Play
-    /// instead of landing on a permanently disabled Home.
+    /// Row 4 (neon CR-04, amended by ADR-0223): a repeat that fails leaves Home ready, and
+    /// `Try again` repeats the Resume for the same hold - it never falls back to a Play.
     void aBusyResumeWhoseRepeatFailsLeavesTryAgainWorking()
     {
         SeatHubClient client;
@@ -14098,13 +14131,18 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("previous_ending"), 15000);
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
         QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        // The press and its `hold_busy` repeat both went out; the repeat failed on the transport.
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 2);
 
+        m_fake->answerResume(201, QByteArrayLiteral(
+            "{\"id\":\"s-retried\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}"));
         client.retry();
-        QTRY_COMPARE_WITH_TIMEOUT(
-            m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 1, 15000);
-        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("connecting"), 15000);
-        QCOMPARE(client.attachedSessionId(), QStringLiteral("s-retry-play"));
-        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-retried"), 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        // One press, the hold_busy repeat it armed, and the Try again press: three in all.
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/resume")), 3);
     }
 
     /// Row 8 (neon WR-02): a Play pressed while a Resume request is in flight abandons that Resume;
@@ -14142,6 +14180,685 @@ private slots:
         QCOMPARE(client.attachedSessionId(), QStringLiteral("s-play"));
         QCOMPARE(client.appState(), QStringLiteral("connecting"));
         QVERIFY(!client.connectingFromHold());
+    }
+
+    // --- ADR-0223: a failed return repeats the failed step, never a Play --------------------------
+
+    static QByteArray resumedSessionBody(const QString& id, const QString& holdId)
+    {
+        return QStringLiteral("{\"id\":\"%1\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+                              "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+                              "\"return_hold_id\":\"%2\"}")
+            .arg(id, holdId).toUtf8();
+    }
+
+    /// Sends a Resume, lets the accepted session fail at pairing, lets the server end it, then
+    /// presses `Try again`: it must post one more Resume for `holdId` with a new key and never
+    /// touch `/api/sessions`.
+    void aFailedResumeTryAgainResumesTheSameHold()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"));
+        m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                    QStringLiteral("h-1111")));
+        m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-resumed-again"),
+                                                     QStringLiteral("h-1111")));
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"), 15000);
+
+        emit client.pairing()->pairingFailed(
+            SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
+
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 2, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed-again"),
+                                  15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/resume")), 2);
+
+        const QList<QByteArray> keys = m_fake->resumeKeys();
+        QCOMPARE(keys.size(), 2);
+        QVERIFY2(keys.at(1) != keys.at(0),
+                 "the accepted first Resume was a final answer, so Try again mints a new key");
+    }
+
+    /// Resume accepted, connection failed, and the account frame no longer lists the hold: the
+    /// retry still Resumes the captured hold; the server's `hold_expired` shows the hold-ended
+    /// sentence and no Play is sent.
+    void aFailedResumeTryAgainStillResumesWhenTheHoldLeftTheAccount()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"));
+        m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                    QStringLiteral("h-1111")));
+        m_fake->answerResume(409, QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"This hold has ended. No new "
+            "session was started.\",\"reference\":\"SH-2D6F9G\",\"failure\":\"hold_expired\"}"));
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"), 15000);
+
+        // The account frame now carries no hold: it ended or another device took it.
+        AccountStateInfo state;
+        state.balanceMinutes = 90;
+        state.returnHold = ReturnHoldInfo();
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection,
+                                          Q_ARG(AccountStateInfo, state)));
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasReturnHold(), 15000);
+
+        emit client.pairing()->pairingFailed(
+            SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
+
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/resume")), 2);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
+                 QStringLiteral("This hold has ended. No new session was started."));
+        QCOMPARE(client.failure().value(QStringLiteral("reference")).toString(),
+                 QStringLiteral("SH-2D6F9G"));
+        QTest::qWait(200);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+    }
+
+    /// The Resume request itself is refused or fails on the transport: `Try again` posts Resume
+    /// again for that hold, never a Play.
+    void aFailedResumeRequestTryAgainResumesAgain()
+    {
+        // Refused by the server (409): a final answer, so the retry mints a new key.
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-1111");
+            hold.kind = QStringLiteral("charged");
+            client.setReturnHoldForTests(hold);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                       QStringLiteral("SH-2K2XQ1")));
+            m_fake->queueResume(409, QByteArrayLiteral(
+                "{\"status_code\":409,\"status\":false,\"error\":\"You already have a session "
+                "running.\",\"reference\":\"SH-9K2XQ1\","
+                "\"failure\":\"user_has_nonterminal_session\"}"));
+            m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                         QStringLiteral("h-1111")));
+
+            client.resumeHold();
+            QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("refused"), 15000);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+
+            client.retry();
+            QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"),
+                                      15000);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 2);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+            const QList<QByteArray> keys = m_fake->resumeKeys();
+            QCOMPARE(keys.size(), 2);
+            QVERIFY2(keys.at(1) != keys.at(0), "a refusal is a final answer: a new key");
+        }
+        // Transport failure: not a final answer, so the retry repeats that press's key.
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-1111");
+            hold.kind = QStringLiteral("charged");
+            client.setReturnHoldForTests(hold);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                       QStringLiteral("SH-2K2XQ1")));
+            m_fake->queueResume(0, QByteArray());
+            m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                         QStringLiteral("h-1111")));
+
+            client.resumeHold();
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+
+            client.retry();
+            QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"),
+                                      15000);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 2);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+            const QList<QByteArray> keys = m_fake->resumeKeys();
+            QCOMPARE(keys.size(), 2);
+            QCOMPARE(keys.at(1), keys.at(0));
+        }
+    }
+
+    /// The failed session is still ending when `Try again` is pressed: Home stays busy, a second
+    /// press sends nothing more, and when the old session ends one Resume goes out - never a Play.
+    void aResumeTryAgainWhileTheFailedSessionEndsWaitsThenResumesOnce()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("ENDING"));
+        m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                    QStringLiteral("h-1111")));
+        m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-resumed-2"),
+                                                     QStringLiteral("h-1111")));
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"), 15000);
+        emit client.pairing()->pairingFailed(
+            SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-resumed/end")), 15000);
+
+        client.retry();
+        QVERIFY2(client.retryBusy(), "Try again waits for the failed session to finish ending");
+        client.retry();
+        QTest::qWait(250);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QVERIFY(client.retryBusy());
+
+        m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"));
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 2, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed-2"),
+                                  15000);
+        QVERIFY(!client.retryBusy());
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+    }
+
+    /// ADR-0223: End hold retries repeat with the same consent while Home still shows that hold;
+    /// once the hold is gone or replaced, `Try again` goes Home without an End hold or a Play.
+    void endHoldTryAgainRepeatsWithTheSameConsent()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        hold.cancelMinimumApplies = true;
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerEndHold(0);
+        QVERIFY(QMetaObject::invokeMethod(&client, "endHoldDisclosed", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("h-1111"))));
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        QVERIFY(client.hasReturnHold());
+
+        m_fake->answerEndHold(204);
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 2, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasReturnHold(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+
+        const QList<QByteArray> bodies = m_fake->bodiesFor(QStringLiteral("/api/holds/h-1111/end"));
+        QCOMPARE(bodies.size(), 2);
+        for (const QByteArray& body : bodies) {
+            const QJsonObject sent = QJsonDocument::fromJson(body).object();
+            QCOMPARE(sent.value(QStringLiteral("cancel_minimum_disclosed")), QJsonValue(true));
+            QCOMPARE(sent.size(), 1);
+        }
+    }
+
+    void endHoldTryAgainAfterTheHoldIsReplacedGoesHome()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        hold.cancelMinimumApplies = true;
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerEndHold(0);
+        QVERIFY(QMetaObject::invokeMethod(&client, "endHoldDisclosed", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("h-1111"))));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+
+        // Home now shows another hold: the failed End hold may not be repeated for it.
+        ReturnHoldInfo other;
+        other.holdId = QStringLiteral("h-2222");
+        other.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(other);
+        m_fake->answerEndHold(204);
+
+        client.retry();
+        QTest::qWait(300);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-2222/end")), 0);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(client.returnHoldId(), QStringLiteral("h-2222"));
+    }
+
+    void endHoldTryAgainAfterTheHoldIsGoneGoesHome()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerEndHold(0);
+        client.endHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+
+        client.setReturnHoldForTests(ReturnHoldInfo());
+        m_fake->answerEndHold(204);
+
+        client.retry();
+        QTest::qWait(300);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(!client.hasReturnHold());
+    }
+
+    /// Failed Resume whose session is still ENDING: `Try again` enters the retry wait
+    /// (`retryBusy`) while Home still shows hold h-1111 and its End hold button.
+    void reachResumeRetryWaitWithHold(SeatHubClient& client)
+    {
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("ENDING"));
+        m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                    QStringLiteral("h-1111")));
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"), 15000);
+        emit client.pairing()->pairingFailed(
+            SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-resumed/end")), 15000);
+
+        client.retry();
+        QVERIFY2(client.retryBusy(), "Try again waits for the failed session to finish ending");
+        QVERIFY(client.hasReturnHold());
+    }
+
+    /// ADR-0223 review: End hold confirmed while `Try again` waits for the failed session to end
+    /// abandons the wait. Whichever answer arrives first, and after Back to home from a failed End
+    /// hold, the finishing teardown never starts a Play and the hold is ended once.
+    void endHoldDuringTryAgainWaitNeverStartsAPlay()
+    {
+        // End hold answers 204 before the old session finishes ending.
+        {
+            SeatHubClient client;
+            reachResumeRetryWaitWithHold(client);
+
+            m_fake->holdNextEndHoldAnswer();
+            m_fake->answerEndHold(204);
+            client.endHold();
+            QTRY_VERIFY_WITH_TIMEOUT(m_fake->hasHeldEndHold(), 15000);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+
+            m_fake->releaseHeldEndHold();
+            QTRY_VERIFY_WITH_TIMEOUT(!client.hasReturnHold(), 15000);
+
+            m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"));
+            QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
+            QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 15000);
+            QTest::qWait(250);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        }
+        // The old session finishes ending before the End hold answers.
+        {
+            SeatHubClient client;
+            reachResumeRetryWaitWithHold(client);
+
+            m_fake->holdNextEndHoldAnswer();
+            m_fake->answerEndHold(204);
+            client.endHold();
+            QTRY_VERIFY_WITH_TIMEOUT(m_fake->hasHeldEndHold(), 15000);
+
+            m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"));
+            QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
+            QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 15000);
+            QTest::qWait(250);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+
+            m_fake->releaseHeldEndHold();
+            QTRY_VERIFY_WITH_TIMEOUT(!client.hasReturnHold(), 15000);
+            QTest::qWait(250);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        }
+        // End hold fails first, then the customer goes Back to home.
+        {
+            SeatHubClient client;
+            reachResumeRetryWaitWithHold(client);
+
+            m_fake->answerEndHold(0);
+            client.endHold();
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+
+            client.dismissError();
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+            QVERIFY(!client.retryBusy());
+
+            m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"));
+            QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
+            QTest::qWait(250);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+            QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        }
+    }
+
+    /// ADR-0223 review: a late End hold failure after sign-out, even once another account has
+    /// signed in, does nothing - no error screen over the new account and no Play.
+    void aLateEndHoldFailureAfterSignOutDoesNothing()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->holdNextEndHoldAnswer();
+        m_fake->answerEndHold(500, QByteArrayLiteral("{\"error\":\"internal\"}"));
+        client.endHold();
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->hasHeldEndHold(), 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1);
+
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+        m_fake->answerMe(200, accountBody());
+        m_fake->answerWallet(200, walletBody(90));
+        m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_second_account\"}"));
+        client.signInWithPassword(QStringLiteral("lina@example.com"), QStringLiteral("irrelevant"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+
+        m_fake->releaseHeldEndHold();
+        QTest::qWait(400);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(client.failure().value(QStringLiteral("error")).toString().isEmpty());
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+    }
+
+    // --- ADR-0223: a return to a charged hold is not free ----------------------------------------
+
+    /// A failed return to a charged hold says `Holding this PC uses your minutes.` on the failure
+    /// screen and on Home's end-reason line - never `You were not charged.`
+    void aFailedChargedReturnSaysHoldingThisPcUsesYourMinutes()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"),
+                              QStringLiteral("CONNECT_FAILED"), 0, QStringLiteral("rig"),
+                              QStringLiteral("SH-4F7KQ2"));
+        m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                    QStringLiteral("h-1111")));
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"), 15000);
+        emit client.pairing()->pairingFailed(
+            SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+
+        const QString charged = QStringLiteral("Holding this PC uses your minutes.");
+        const QString notCharged = QStringLiteral("You were not charged.");
+        QTRY_COMPARE_WITH_TIMEOUT(
+            client.failure().value(QStringLiteral("error")).toString(),
+            QStringLiteral("The rig had a problem, so the stream didn't start. ") + charged,
+            15000);
+        QCOMPARE(client.stalledReasonText(), client.failure().value(QStringLiteral("error"))
+                                                  .toString().toHtmlEscaped());
+        QCOMPARE(client.endReasonText(),
+                 QStringLiteral("The stream didn't start. ") + charged);
+        QCOMPARE(client.reference(), QStringLiteral("SH-4F7KQ2"));
+        QVERIFY(!client.failure().value(QStringLiteral("error")).toString().contains(notCharged));
+        QVERIFY(!client.stalledReasonText().contains(notCharged));
+        QVERIFY(!client.endReasonText().contains(notCharged));
+    }
+
+    /// The pin: a failed return to a free hold, and a failed ordinary Play, still say
+    /// `You were not charged.`
+    void aFailedFreeReturnAndAnOrdinaryPlayKeepYouWereNotCharged()
+    {
+        // A failed return to a free hold.
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-1111");
+            hold.kind = QStringLiteral("free");
+            client.setReturnHoldForTests(hold);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                       QStringLiteral("SH-2K2XQ1")));
+            m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"),
+                                  QStringLiteral("CONNECT_FAILED"), 0, QStringLiteral("rig"),
+                                  QStringLiteral("SH-4F7KQ2"));
+            m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                        QStringLiteral("h-1111")));
+            client.resumeHold();
+            QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"),
+                                      15000);
+            emit client.pairing()->pairingFailed(SeatHubFailure::local(
+                QStringLiteral("The rig didn't finish connecting. Try again.")));
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.failure().value(QStringLiteral("error")).toString(),
+                QStringLiteral("The rig had a problem, so the stream didn't start. "
+                               "You were not charged."),
+                15000);
+            QCOMPARE(client.endReasonText(),
+                     QStringLiteral("The stream didn't start. You were not charged."));
+            QVERIFY(!client.stalledReasonText().contains(
+                QStringLiteral("Holding this PC uses your minutes.")));
+            QVERIFY(!client.endReasonText().contains(
+                QStringLiteral("Holding this PC uses your minutes.")));
+        }
+        // A failed ordinary Play.
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                       QStringLiteral("SH-2K2XQ1")));
+            m_fake->answerSession(QStringLiteral("s-play"), QStringLiteral("CANCELLED"),
+                                  QStringLiteral("CONNECT_FAILED"), 0, QStringLiteral("rig"),
+                                  QStringLiteral("SH-4F7KQ2"));
+            m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-play\"}"));
+            client.start();
+            QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-play"),
+                                      15000);
+            emit client.pairing()->pairingFailed(SeatHubFailure::local(
+                QStringLiteral("The rig didn't finish connecting. Try again.")));
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.failure().value(QStringLiteral("error")).toString(),
+                QStringLiteral("The rig had a problem, so the stream didn't start. "
+                               "You were not charged."),
+                15000);
+            QCOMPARE(client.endReasonText(),
+                     QStringLiteral("The stream didn't start. You were not charged."));
+            QVERIFY(!client.endReasonText().contains(
+                QStringLiteral("Holding this PC uses your minutes.")));
+        }
+    }
+
+    /// ADR-0223 review: the reset must really be observed. Presses `retry()` directly (no
+    /// `start()` in between, since `start()` would reset the step itself) and requires that press
+    /// to be a Play for `sessionId`, never a Resume; then makes that Play fail and requires its
+    /// `Try again` to be another Play for `retriedSessionId`.
+    void verifyRetryAfterResetIsAPlayThenFailedPlayRetriesAsPlay(SeatHubClient& client,
+                                                                 const QString& sessionId,
+                                                                 const QString& retriedSessionId)
+    {
+        const int playsBefore = m_fake->requestPaths().count(QStringLiteral("/api/sessions"));
+        const int resumesBefore = m_fake->countOfPathEndingWith(QStringLiteral("/resume"));
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(sessionId, QStringLiteral("CANCELLED"));
+        m_fake->answerPlay(201, QStringLiteral("{\"id\":\"%1\"}").arg(sessionId).toUtf8());
+
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), sessionId, 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), playsBefore + 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), resumesBefore);
+
+        emit client.pairing()->pairingFailed(
+            SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
+
+        m_fake->answerSession(retriedSessionId, QStringLiteral("CANCELLED"));
+        m_fake->answerPlay(201, QStringLiteral("{\"id\":\"%1\"}").arg(retriedSessionId).toUtf8());
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), retriedSessionId, 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), playsBefore + 2);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), resumesBefore);
+    }
+
+    /// ADR-0223: the retry step is Play again after `dismissError()`, sign-out, or a stream that
+    /// started - `retry()` itself pressed right after each reset is a Play, not the old Resume,
+    /// and the next failed Play's `Try again` is a Play too.
+    void aResetRetryStepMakesTheNextFailedPlaysTryAgainAPlay()
+    {
+        // After dismissError() of a Resume failure.
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-1111");
+            hold.kind = QStringLiteral("charged");
+            client.setReturnHoldForTests(hold);
+            m_fake->queueResume(0, QByteArray());
+            client.resumeHold();
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+            client.dismissError();
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+            verifyRetryAfterResetIsAPlayThenFailedPlayRetriesAsPlay(
+                client, QStringLiteral("s-after-dismiss"), QStringLiteral("s-after-dismiss-retry"));
+        }
+        // After sign-out.
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-1111");
+            hold.kind = QStringLiteral("charged");
+            client.setReturnHoldForTests(hold);
+            m_fake->queueResume(0, QByteArray());
+            client.resumeHold();
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+            client.signOut();
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+            m_fake->answerMe(200, accountBody());
+            m_fake->answerWallet(200, walletBody(90));
+            m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_after_signout\"}"));
+            client.signInWithPassword(QStringLiteral("lina@example.com"),
+                                      QStringLiteral("irrelevant"));
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+            verifyRetryAfterResetIsAPlayThenFailedPlayRetriesAsPlay(
+                client, QStringLiteral("s-after-signout"), QStringLiteral("s-after-signout-retry"));
+        }
+        // After a stream that started.
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            auto* engine = new FakeEngineSession;
+            client.session()->attachSession(engine);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                       QStringLiteral("SH-2K2XQ1")));
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-1111");
+            hold.kind = QStringLiteral("charged");
+            client.setReturnHoldForTests(hold);
+            m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                         QStringLiteral("h-1111")));
+            client.resumeHold();
+            QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"),
+                                      15000);
+            emit engine->connectionStarted();
+            QCOMPARE(client.appState(), QStringLiteral("streaming"));
+            m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("COMPLETED"),
+                                  QStringLiteral("CUSTOMER_ENDED"), 2);
+            emitConnectionTerminated(0);
+            emit engine->readyForDeletion();
+            QTRY_VERIFY_WITH_TIMEOUT(client.attachedSessionId().isEmpty(), 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+            verifyRetryAfterResetIsAPlayThenFailedPlayRetriesAsPlay(
+                client, QStringLiteral("s-after-stream"), QStringLiteral("s-after-stream-retry"));
+            client.session()->attachSession(nullptr);
+            delete engine;
+        }
     }
 
     /// Row 9 (neon WR-03, fallback writer): on a paused stream the 10 s fallback read is the first

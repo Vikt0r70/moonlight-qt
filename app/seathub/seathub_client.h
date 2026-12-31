@@ -1401,6 +1401,25 @@ private:
     /// The sentence a failed sign-in call shows: the copy deck's offline sentence when the request
     /// never reached the control plane, otherwise the server's own words, verbatim.
     static QString signInFailureText(const ControlPlaneResult& result, QString* reference);
+    /// ADR-0223: the step the failure on screen belongs to. `Try again` repeats this step - a
+    /// Play, the Resume for a captured hold, or the End hold with the consent the customer agreed
+    /// to - never always a fresh Play. Play is the default (no hold, nothing to repeat).
+    enum class RetryStepKind { Play, Resume, EndHold };
+    struct RetryStep {
+        RetryStepKind kind = RetryStepKind::Play;
+        QString holdId;
+        bool chargedHold = false;
+        bool consentDisclosed = false;
+    };
+    /// Public `start()` resets the step to Play and calls this; `retry()` copies the step before
+    /// leaving the error screen and calls this without resetting it (ADR-0223).
+    void startStep();
+    /// The one Resume send: bumps the token, resets the repeat backoff, shows checking and posts
+    /// with the press's Idempotency-Key. Shared by `resumeHold()` and a Resume retry.
+    void beginResumeRequest(const QString& holdId, bool chargedHold);
+    /// A promised start after a teardown while `m_retryBusy`: repeats the step `retry()` captured.
+    void dispatchRetryStepAfterEnd();
+    void resetRetryStep() { m_retryStep = RetryStep(); }
     /// Play with no access token: there is nothing to allocate a session with, so the engine
     /// lifecycle is asked to run and - with no host attached to stream from - fails closed.
     void beginLocalAttempt();
@@ -1428,7 +1447,7 @@ private:
     /// One `POST /api/holds/{id}/resume` of the Resume press in progress, with that press's own
     /// `Idempotency-Key`. `resumeHold()` sends the first; `repeatResumeRequest()` sends each repeat
     /// with the SAME key.
-    void postResumeRequest(const QString& holdId, const QString& key);
+    void postResumeRequest(const QString& holdId, const QString& key, bool chargedHold);
     /// C-SAMEPLAY for Resume (`screens.md` §24): the Resume answered the retryable `hold_busy` - the
     /// server rolled back and stored nothing. Keeps the busy Resume (`homeStatus` "previous_ending")
     /// and arms the next repeat on the existing reconnect pace (V9: 1 s growing x1.6 with up to 20%
@@ -1862,6 +1881,15 @@ private:
     bool m_engineFailed = false;
     /// D-05/C4: see the `retryBusy` Q_PROPERTY.
     bool m_retryBusy = false;
+    /// ADR-0223: the step the failure on screen belongs to. Reset to Play by `start()`, a started
+    /// stream, `dismissError()`, `signOut()`, an answered End hold, and a fallback to Home.
+    RetryStep m_retryStep;
+    /// ADR-0223: the attached session is a return to a hold whose kind was `charged` when Resume
+    /// was requested. Set before `beginSession()` on a Resume 201, false for a Play and once a
+    /// stream starts. Drives `chargedHoldWording()` on pre-stream failure and end-reason lines.
+    bool m_attemptFromChargedHold = false;
+    /// The charged flag for the Resume repeat in progress (same hold, same press).
+    bool m_resumeAttemptCharged = false;
     /// The Play press now in progress, for the repeat of `PREVIOUS_SESSION_ENDING`: its
     /// `Idempotency-Key` (one per press, reused for every repeat), a token that names the press so
     /// an armed repeat of an earlier press cannot act on a later one, and the next repeat's

@@ -242,6 +242,17 @@ SeatHubFailure mapEndBlame(const QString& blame, const QString& reference)
     return f;
 }
 
+QString chargedHoldWording(const QString& text, bool chargedHold)
+{
+    if (!chargedHold) {
+        return text;
+    }
+    QString swapped = text;
+    swapped.replace(QStringLiteral("You were not charged."),
+                    QStringLiteral("Holding this PC uses your minutes."));
+    return swapped;
+}
+
 // ---------------------------------------------------------------------------
 // ADR-0096: the derived end presentation. The codes are moonlight-common-c's: -1, which has no
 // name there, is the control connection closing or timing out, and `ML_ERROR_NO_VIDEO_TRAFFIC`

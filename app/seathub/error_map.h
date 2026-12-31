@@ -113,6 +113,13 @@ SeatHubFailure mapStageFailure(const QString& stage, int errorCode, const QStrin
 /// (ADR-0008). An empty `blame` returns today's plain `CONNECT_FAILED` sentence with no reference.
 SeatHubFailure mapEndBlame(const QString& blame, const QString& reference);
 
+/// ADR-0223: a return to a hold whose kind was `charged` when Resume was pressed is not free. For
+/// such an attempt, `chargedHold` is true and this replaces the exact sentence `You were not
+/// charged.` with `Holding this PC uses your minutes.` (`docs/spec/copy.md` § Session end
+/// reasons). Any other text, or a false `chargedHold`, is returned unchanged. No version check and
+/// no refund promise.
+QString chargedHoldWording(const QString& text, bool chargedHold);
+
 /// Maps `Session::displayLaunchError(text)` to a SeatHub failure for a failure after the stream
 /// started. The raw `text` is retained in `diagnostic` only (T-03-05). Before the stream starts
 /// the engine's text is shown instead, through `engineTextFailure()` (ADR-0091).
