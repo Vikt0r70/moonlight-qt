@@ -14640,6 +14640,112 @@ private slots:
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
     }
 
+    /// ADR-0223 rereview: a stale End hold failure after a second End hold already succeeded is
+    /// dropped. It must not open ErrorScreen with a Play step, so Try again can never become
+    /// `POST /api/sessions`.
+    void staleEndHoldFailureAfterASecondEndHoldSucceededDoesNothing()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        // First End hold stays on the wire and will fail later.
+        m_fake->holdNextEndHoldAnswer();
+        m_fake->answerEndHold(500, QByteArrayLiteral("{\"error\":\"internal\"}"));
+        client.endHold();
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->hasHeldEndHold(), 15000);
+
+        // Second End hold is confirmed first and clears the hold.
+        m_fake->answerEndHold(204);
+        client.endHold();
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasReturnHold(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 2, 15000);
+
+        m_fake->releaseHeldEndHold();
+        QTest::qWait(400);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(client.failure().value(QStringLiteral("error")).toString().isEmpty());
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 2);
+    }
+
+    /// ADR-0223 rereview: an End hold still in flight when a teardown failure opens ErrorScreen,
+    /// and Back to home resets the step, keeps its own step when it later fails: Try again repeats
+    /// the End hold and never sends `POST /api/sessions`.
+    void lateEndHoldFailureAfterBackToHomeRepeatsTheEndHold()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->holdNextEndHoldAnswer();
+        m_fake->answerEndHold(500, QByteArrayLiteral("{\"error\":\"internal\"}"));
+        client.endHold();
+        QTRY_VERIFY_WITH_TIMEOUT(m_fake->hasHeldEndHold(), 15000);
+
+        // A teardown failure with no End record opens ErrorScreen while the End hold is on the
+        // wire; the customer goes Back to home, which resets the step to Play.
+        emit client.teardown()->teardownFailed(SeatHubFailure::local(QStringLiteral("failed")),
+                                               QStringLiteral("s-gone"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        client.dismissError();
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(!client.retryBusy());
+
+        m_fake->releaseHeldEndHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        QVERIFY2(client.failure().value(QStringLiteral("error")).toString().contains(
+                     QStringLiteral("end this hold")),
+                 qPrintable(client.failure().value(QStringLiteral("error")).toString()));
+
+        m_fake->answerEndHold(204);
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 2, 15000);
+        QTest::qWait(250);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+    }
+
+    /// ADR-0223 rereview: confirming End hold while a Play is on the wire abandons that Play.
+    /// Its late `PREVIOUS_SESSION_ENDING` answer must not arm a repeat and send another Play.
+    void endHoldDuringInFlightPlayStopsThePlayRepeat()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+
+        m_fake->answerPlay(409, playRefusalBody(
+            QStringLiteral("Your previous session is still ending."),
+            QStringLiteral("SH-7K2XQ1"), QStringLiteral("PREVIOUS_SESSION_ENDING")));
+        m_fake->answerEndHold(204);
+
+        // No event loop runs between the two presses, so the Play answer is delivered after the
+        // End hold was confirmed and abandoned the Play.
+        client.start();
+        client.endHold();
+        QTRY_VERIFY_WITH_TIMEOUT(!client.hasReturnHold(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->requestPaths().count(QStringLiteral("/api/holds/h-1111/end")), 1, 15000);
+
+        QTest::qWait(1600);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 1);
+        QVERIFY(client.attachedSessionId().isEmpty());
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+    }
+
     // --- ADR-0223: a return to a charged hold is not free ----------------------------------------
 
     /// A failed return to a charged hold says `Holding this PC uses your minutes.` on the failure

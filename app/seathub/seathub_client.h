@@ -2087,6 +2087,10 @@ private:
     /// for an earlier press can never act on this one, and the V9 backoff its repeats grow on.
     quint64 m_resumeToken = 0;
     int m_resumeRepeatBackoffMs = 0;
+    /// ADR-0223: names the End hold request whose failure may open ErrorScreen with an End hold
+    /// retry step. Bumped by each `postEndHold`, a new Play or Resume press, and sign-out, so a
+    /// stale or interleaved End hold answer cannot overwrite a newer step or open ErrorScreen.
+    quint64 m_endHoldToken = 0;
     /// V-OUTBOX: an End whose disk record could not be written. The account tag scopes it exactly
     /// like the on-disk record, so a replaced sign-in never blocks - or is blocked by - it, and it
     /// is cleared by this End's own 2xx/404 answer or the session's terminal teardown result.

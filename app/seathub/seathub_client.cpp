@@ -3850,8 +3850,10 @@ void SeatHubClient::beginPlayRequest()
 {
     clearFailure();
     // A Play is a new intent: a Resume press still in flight (or waiting) is abandoned here, so
-    // its late answer cannot attach over this Play (04-30 T8, review WR-02 = CR-05).
+    // its late answer cannot attach over this Play (04-30 T8, review WR-02 = CR-05). An End hold
+    // still in flight belongs to the previous step and must not overwrite this Play's step.
     endResumeRepeat();
+    ++m_endHoldToken;
     // ADR-0223: an ordinary Play is never a return to a charged hold, and its retry step is Play.
     m_attemptFromChargedHold = false;
     resetRetryStep();
@@ -4833,8 +4835,10 @@ void SeatHubClient::resumeHold()
 void SeatHubClient::beginResumeRequest(const QString& holdId, bool chargedHold)
 {
     const QString key = resumeIdempotencyKey(holdId);
-    // A new press: any repeat still armed for an earlier one finds the token moved on.
+    // A new press: any repeat still armed for an earlier one finds the token moved on. An End
+    // hold still in flight belongs to the previous step and must not overwrite this Resume's step.
     ++m_resumeToken;
+    ++m_endHoldToken;
     m_resumeRepeatBackoffMs = kPlayRepeatInitialBackoffMs;
     m_resumeAttemptCharged = chargedHold;
     setHomeStatus(QString::fromLatin1(kHomeChecking));
@@ -5003,6 +5007,9 @@ void SeatHubClient::postEndHold(const QString& holdId, bool cancelMinimumDisclos
     const bool hadResumeAttempt = m_homeStatus == QLatin1String(kHomeChecking)
                                   || m_homeStatus == QLatin1String(kHomePreviousEnding);
     endResumeRepeat();
+    // Ending the hold also abandons any Play press on the wire or repeating - its late answer
+    // must not arm a repeat or attach a session after the customer chose to end the hold.
+    endPlayRepeat();
     // Ending the hold abandons any `Try again` wait on a previous Resume or Play: the customer
     // asked to stop paying for the PC, so its finishing teardown must not dispatch that wait.
     setRetryBusy(false);
@@ -5013,13 +5020,17 @@ void SeatHubClient::postEndHold(const QString& holdId, bool cancelMinimumDisclos
     // consent marker the customer agreed to.
     m_retryStep = RetryStep{RetryStepKind::EndHold, holdId, false, cancelMinimumDisclosed};
     const quint64 epoch = m_authEpoch;
+    const quint64 endHoldToken = ++m_endHoldToken;
     m_controlPlane->endHold(
-        holdId, [this, holdId, epoch](ControlPlaneClient::EndHoldOutcome outcome,
-                                      const QString& error, const QString& reference) {
-            onClientThread(this, [this, holdId, epoch, outcome, error, reference]() {
-                // A late answer for a signed-out or replaced sign-in does nothing: it must not
-                // open the error screen over another account or leave a retry behind.
-                if (epoch != m_authEpoch || !m_signedIn) {
+        holdId, [this, holdId, epoch, endHoldToken, cancelMinimumDisclosed](
+                    ControlPlaneClient::EndHoldOutcome outcome, const QString& error,
+                    const QString& reference) {
+            onClientThread(this, [this, holdId, epoch, endHoldToken, outcome, error,
+                                  reference, cancelMinimumDisclosed]() {
+                // A late answer for a signed-out or replaced sign-in, or a request a newer End
+                // hold, Play, Resume or sign-out replaced, does nothing: it must not open the
+                // error screen with another step or leave a retry behind.
+                if (endHoldToken != m_endHoldToken || epoch != m_authEpoch || !m_signedIn) {
                     return;
                 }
                 if (outcome == ControlPlaneClient::EndHoldOutcome::Ended
@@ -5045,6 +5056,9 @@ void SeatHubClient::postEndHold(const QString& holdId, bool cancelMinimumDisclos
                     setHomeStatus(QString::fromLatin1(kHomeRefused));
                     return;
                 }
+                // This failure is the End hold's own, even if ErrorScreen was dismissed while
+                // the request was on the wire: Try again repeats the End hold, never a Play.
+                m_retryStep = RetryStep{RetryStepKind::EndHold, holdId, false, cancelMinimumDisclosed};
                 raiseFailure(SeatHubFailure::local(
                     QStringLiteral("We couldn't end this hold. Try again in a moment.")));
             });
@@ -5440,6 +5454,7 @@ void SeatHubClient::signOut()
     // Home.
     endPlayRepeat();
     endResumeRepeat();
+    ++m_endHoldToken;
     // ADR-0223: no failed step survives a sign-out.
     resetRetryStep();
     m_attemptFromChargedHold = false;
