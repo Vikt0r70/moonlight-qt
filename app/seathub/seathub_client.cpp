@@ -1744,6 +1744,10 @@ void SeatHubClient::adoptEndChoice(const EndChoiceAnswer& answer)
 
 void SeatHubClient::onUpstreamSessionChanged()
 {
+    // The first engine is kept while an End question is open on it; its answer must still arrive.
+    if (!m_session->upstreamSession() && inSecondStartGap() && seathub::endChoiceOpen()) {
+        return;
+    }
     if (m_engineAnswerConnection) {
         disconnect(m_engineAnswerConnection);
         m_engineAnswerConnection = QMetaObject::Connection();
@@ -6634,6 +6638,10 @@ void SeatHubClient::handleReadyForDeletion()
     if (m_secondStartPhase == SecondStartPhase::Releasing) {
         if (secondStartVerdict() == SecondStartVerdict::Stop) {
             seathub::dismissEndChoice();
+        } else if (m_endQuestionOpenAtRunEnd) {
+            // As for a lost stream (ADR-0220): no automatic start over an End question that the
+            // run closed unanswered. The first failure shows and the rental ends once.
+            showSecondStartFailure();
         } else {
             // Keep an engine that carries an open End question: its answer arrives through that
             // engine (`handleEndChoiceAnswered()`, `endQuestionOpenAtRunEnd()`).
