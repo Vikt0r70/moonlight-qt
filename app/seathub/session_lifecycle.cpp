@@ -121,6 +121,11 @@ bool SessionLifecycle::start(QWindow* window)
     qCInfo(seathubLifecycle) << "session start requested;"
                              << "qt window visible =" << (m_qtWindow && m_qtWindow->isVisible());
 
+    // 999.6 #39: a controller's Start+Select+L1+R1 would end the picture past the End question.
+    // The engine reads this at each button press, so setting it here turns that off without any
+    // change under `app/streaming/` (ADR-0038).
+    qputenv("NO_GAMEPAD_QUIT", "1");
+
     // The engine path: hand the engine the Qt window and let it run the session to completion.
     // `Session::exec()` blocks and pumps the Qt event loop itself, which is exactly how upstream's
     // StreamSegue.qml invokes it. A fake may return immediately instead; see the method's contract.
