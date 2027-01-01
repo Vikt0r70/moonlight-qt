@@ -1531,7 +1531,12 @@ void SeatHubClient::setAppState(const QString& state)
     const auto inStream = [](const QString& s) {
         return s == QLatin1String(kStateStreaming) || s == QLatin1String(kStateReconnecting);
     };
+    const auto blocksUpdate = [](const QString& s) {
+        return s == QLatin1String(kStateConnecting) || s == QLatin1String(kStateStreaming)
+            || s == QLatin1String(kStateReconnecting);
+    };
     const bool wasStreaming = inStream(m_appState);
+    const bool wasUpdateBlocked = blocksUpdate(m_appState);
     m_appState = state;
     // ADR-0189 AD-3: the Resume origin belongs to the attempt on Connecting only. Any other
     // state ends it, so a later attempt can never inherit it.
@@ -1540,13 +1545,17 @@ void SeatHubClient::setAppState(const QString& state)
         emit connectingFromHoldChanged();
     }
     const bool isStreaming = inStream(m_appState);
+    const bool isUpdateBlocked = blocksUpdate(m_appState);
 
     if (wasStreaming != isStreaming) {
         // Pitfall 6 / T-03-15: the settings page stops accepting writes for the duration.
-        // Pitfall 8 / T-03-17: so does the updater - replacing the binary a live session is
-        // running from is not something this client does (D-41).
         m_settings->setStreamingActive(isStreaming);
-        m_updates->setStreamingActive(isStreaming);
+    }
+    if (wasUpdateBlocked != isUpdateBlocked) {
+        // Pitfall 8 / T-03-17 / D-41: so does the updater - replacing the binary a live session is
+        // running from is not something this client does, and the window also waits out a start
+        // and any failure shown in its place.
+        m_updates->setStreamingActive(isUpdateBlocked);
     }
 
     // R6A: Profile and Settings open over Home, Connecting and Error. They are not views of the

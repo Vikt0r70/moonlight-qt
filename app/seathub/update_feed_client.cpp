@@ -720,17 +720,32 @@ void UpdateFeedClient::setStreamingActive(bool active)
         return;
     }
     m_streaming = active;
-    if (active && !m_available.isEmpty()) {
-        // Held, not dropped: D-41 shows it the moment the session ends.
-        m_heldDuringSession = true;
+    const bool owed = m_heldDuringSession;
+    if (active) {
+        if (!m_available.isEmpty()) {
+            // Held, not dropped: D-41 shows it the moment the session ends.
+            m_heldDuringSession = true;
+        }
+    }
+    else {
+        m_heldDuringSession = false;
     }
     emit blockedBySessionChanged();
+    if (!active && owed) {
+        // A check asked for while the session blocked the feed runs now, once (D-41).
+        checkForUpdates();
+    }
 }
 
 void UpdateFeedClient::sessionFinished()
 {
+    if (m_streaming) {
+        // Still blocked (a start or a stream): remember the check it owes for when the block ends.
+        m_heldDuringSession = true;
+        return;
+    }
     m_heldDuringSession = false;
-    if (!m_streaming) checkForUpdates();
+    checkForUpdates();
 }
 
 void UpdateFeedClient::setState(const QString& state)
