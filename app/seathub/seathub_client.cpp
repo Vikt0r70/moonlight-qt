@@ -2175,8 +2175,10 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
         // controller starts the same verify the controller's own POST would have. Blocker 3: this
         // is not limited to the guarded route - a free accepted End leaves the same session to be
         // confirmed, and a waiting Try again must not turn into a Play before that proof arrives.
+        // A failed start's End is a free one: with a Try again waiting on it the same proof is
+        // needed, or nothing would ever release that press.
         if (origin == EndAnswerOrigin::Drain && live && m_teardown
-            && delivery == EndDelivery::Protected) {
+            && (delivery == EndDelivery::Protected || m_retryBusy)) {
             m_teardown->observe(sessionId, token);
         }
         // B2: the drain's owned read is the proof for an intent this facade still owns. An ENDING
