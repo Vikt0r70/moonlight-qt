@@ -23,6 +23,8 @@
 
 #include <QtTest>
 
+#include <QSemaphore>
+
 #include <atomic>
 #include <thread>
 
@@ -173,6 +175,45 @@ const QStringList kAllPinnedLabels = {
     QStringLiteral("Average frame queue delay"),
     QStringLiteral("Average rendering time (including monitor V-sync latency)"),
 };
+
+// How long a test waits for another thread to reach a point it must reach. Generous: it only runs
+// out when the code under test, or the test's setup, is wrong.
+constexpr int kReachedMs = 5000;
+
+// How long a detach is watched to see that it does not return during a notification.
+constexpr int kStillWaitingMs = 500;
+
+// A renderer that stays inside `notifyOverlayUpdated()` until the test lets it go. The wait is
+// bounded, so a failing test cannot leave a thread blocked for ever.
+class BlockingOverlayRenderer : public Overlay::IOverlayRenderer
+{
+public:
+    void notifyOverlayUpdated(Overlay::OverlayType) override
+    {
+        entered.release();
+        letGo.tryAcquire(1, 2 * kReachedMs);
+        returned.store(true);
+    }
+
+    QSemaphore entered;
+    QSemaphore letGo;
+    std::atomic<bool> returned{ false };
+};
+
+// A text hook that stops in the middle of "drawing" until the test lets it go (bounded too).
+struct PausingRasterizer
+{
+    QSemaphore drawing;
+    QSemaphore goOn;
+};
+
+SDL_Surface* pausingRasterizer(Overlay::OverlayType, const char*, bool, SDL_Color, void* context)
+{
+    auto* pause = static_cast<PausingRasterizer*>(context);
+    pause->drawing.release();
+    pause->goOn.tryAcquire(1, kReachedMs);
+    return nullptr;
+}
 
 } // namespace
 
@@ -838,6 +879,75 @@ private slots:
         SDL_Surface* surface = OsdCompositor::rasterize(Overlay::OverlayDebug, kAllDebugLinesRaw,
                                                          true, yellow, &compositor);
         QVERIFY(surface == nullptr);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // The renderer pointer across threads: a decoder reset detaches and deletes the renderer on
+    // the stream thread while the HUD's timer or the connection-status thread is publishing.
+    // ------------------------------------------------------------------------------------------
+
+    // The renderer is deleted right after it is detached, so the detach must not return before a
+    // notification that is already inside that renderer has.
+    void detachingWaitsForARunningNotification()
+    {
+        Overlay::OverlayManager manager;
+        BlockingOverlayRenderer renderer;
+        manager.setOverlayState(kType, true); // before the renderer: nothing is notified in setup
+        manager.setOverlayRenderer(&renderer);
+
+        SDL_Surface* bitmap = makeBitmap(64, 24, 0xFF112233);
+        QVERIFY(bitmap != nullptr);
+
+        std::thread publisher([&]() { manager.updateOverlaySurface(kType, bitmap); });
+        const bool entered = renderer.entered.tryAcquire(1, kReachedMs);
+
+        QSemaphore detaching;
+        QSemaphore detached;
+        bool returnedBeforeDetach = false;
+        std::thread detacher([&]() {
+            detaching.release();
+            manager.setOverlayRenderer(nullptr);
+            returnedBeforeDetach = renderer.returned.load();
+            detached.release();
+        });
+        const bool started = detaching.tryAcquire(1, kReachedMs);
+        const bool detachedEarly = detached.tryAcquire(1, kStillWaitingMs);
+
+        // Release and join before any check: a failing check returns from this function.
+        renderer.letGo.release();
+        publisher.join();
+        detacher.join();
+
+        QVERIFY(entered);
+        QVERIFY(started);
+        QVERIFY2(!detachedEarly, "the detach returned while the renderer was still being notified");
+        QVERIFY(returnedBeforeDetach);
+    }
+
+    // Text is drawn without holding up a detach, so the renderer can be gone by the time the
+    // drawing ends: it must not be called then. Keep this one last: on code that calls the old
+    // pointer the whole run ends here in an access violation.
+    void aRendererDetachedWhileTextIsDrawnIsNotCalled()
+    {
+        PausingRasterizer pause;
+        Overlay::OverlayManager manager;
+        MockOverlayRenderer renderer;
+        manager.setOverlayState(kType, true);
+        manager.setOverlayRenderer(&renderer);
+        manager.setTextRasterizer(&pausingRasterizer, &pause);
+
+        std::thread writer([&]() { manager.updateOverlayText(kType, "Poor connection to PC"); });
+        const bool drawing = pause.drawing.tryAcquire(1, kReachedMs);
+
+        // A detach that waited for the drawing would sit here until the hook gave up, and the
+        // renderer would have been called first: the count below catches that too.
+        manager.setOverlayRenderer(nullptr);
+
+        pause.goOn.release();
+        writer.join();
+
+        QVERIFY(drawing);
+        QCOMPARE(renderer.calls, 0);
     }
 };
 

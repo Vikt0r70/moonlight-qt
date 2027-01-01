@@ -42,6 +42,7 @@
 #include <QList>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QScopeGuard>
 
 #include <atomic>
 
@@ -908,9 +909,9 @@ private slots:
     // second, and never wiping Moonlight's own message.
     // ---------------------------------------------------------------------------------------
 
-    // D-14: the compositor learns the stream window's real size from the same SDL window-size
-    // event `syncCompositorWindowSize()`'s own fallback poll would otherwise wait for - never a
-    // direct call into the compositor from anywhere but `HudOverlay` itself.
+    // D-14: the compositor learns the stream window's real size from SDL's window events, through
+    // `HudOverlay`'s own event watch - never a direct call into the compositor from anywhere but
+    // `HudOverlay` itself.
     void sizesFollowTheWindow()
     {
         if (SDL_InitSubSystem(SDL_INIT_EVENTS) != 0) {
@@ -942,6 +943,50 @@ private slots:
 
         harness.hud().endSession();
         SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    }
+
+    // The first size, before any resize. The heartbeat runs on SDL's timer thread and may not ask
+    // a window anything (the stream thread can be destroying it), so the size has to come with the
+    // window's "shown" event and be kept. The dummy video driver gives a shown window both focuses
+    // and no size event; hiding it again takes the focus away, so nothing but the "shown" event
+    // can have said its size.
+    void theFirstSizeComesFromTheShownWindow()
+    {
+        SDL_SetHintWithPriority(SDL_HINT_VIDEODRIVER, "dummy", SDL_HINT_OVERRIDE);
+        const bool video = SDL_InitSubSystem(SDL_INIT_VIDEO) == 0;
+        // Declared before the harness, so the event watch is removed before video goes away.
+        const auto restore = qScopeGuard([video]() {
+            if (video) {
+                SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            }
+            SDL_ResetHint(SDL_HINT_VIDEODRIVER);
+        });
+        QVERIFY2(video, SDL_GetError());
+        QCOMPARE(QByteArray(SDL_GetCurrentVideoDriver()), QByteArray("dummy"));
+
+        HudHarness harness;
+        harness.hud().beginSession();
+        harness.hud().noteCreditMinutes(9);
+        harness.hud().tick();
+        const QImage before = harness.frames().last();
+        QCOMPARE(before.width(), 1920); // nothing has said a size yet: the compositor's default
+
+        SDL_Window* window = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                              2560, 1440, SDL_WINDOW_SHOWN);
+        QVERIFY2(window != nullptr, SDL_GetError());
+        SDL_HideWindow(window);
+        QVERIFY(SDL_GetKeyboardFocus() == nullptr && SDL_GetMouseFocus() == nullptr);
+
+        harness.hud().tick();
+        QCOMPARE(harness.frames().last().width(), 2560);
+        QVERIFY(harness.frames().last().height() > before.height());
+
+        // The size is kept, not asked for again: it outlives the window.
+        SDL_DestroyWindow(window);
+        harness.hud().tick();
+        QCOMPARE(harness.frames().last().width(), 2560);
+
+        harness.hud().endSession();
     }
 
     // Every tick republishes while Time left is shown, not only when a value changes - the
