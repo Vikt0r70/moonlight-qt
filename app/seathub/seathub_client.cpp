@@ -3772,7 +3772,8 @@ void SeatHubClient::startStep()
         if (endAttachedSessionBeforePlay()) {
             return;
         }
-        beginResumeRequest(step.holdId, step.chargedHold);
+        const RetryStep resumeStep = resumeStepToSend(step);
+        beginResumeRequest(resumeStep.holdId, resumeStep.chargedHold);
         return;
     }
 
@@ -3934,8 +3935,9 @@ void SeatHubClient::beginPlayRequest()
     // still in flight belongs to the previous step and must not overwrite this Play's step.
     endResumeRepeat();
     ++m_endHoldToken;
-    // ADR-0223: an ordinary Play is never a return to a charged hold, and its retry step is Play.
-    m_attemptFromChargedHold = false;
+    // ADR-0223: the retry step is Play; when the account lists a paid hold now, the server gives
+    // this Play the held PC, so the wording counts the attempt as one on a paid hold.
+    m_attemptFromChargedHold = returnHoldPaid();
     resetRetryStep();
     setEndReasonText(QString());
     setEngineEndMessage(QString());
@@ -5199,7 +5201,8 @@ void SeatHubClient::dispatchRetryStepAfterEnd()
     // hold (else Home), or Play only for a Play.
     const RetryStep step = m_retryStep;
     if (step.kind == RetryStepKind::Resume && !step.holdId.isEmpty()) {
-        beginResumeRequest(step.holdId, step.chargedHold);
+        const RetryStep resumeStep = resumeStepToSend(step);
+        beginResumeRequest(resumeStep.holdId, resumeStep.chargedHold);
         return;
     }
     if (step.kind == RetryStepKind::EndHold) {
@@ -6956,7 +6959,8 @@ void SeatHubClient::finishEndedStream(bool engineEndedForThisAttempt)
     // back and the appState may leave "streaming". SessionSegue.qml performs the actual
     // `window.visible = true`.
     if (m_appState == QLatin1String(kStateStreaming) || reconnecting
-        || (m_appState == QLatin1String(kStateConnecting) && engineEndedForThisAttempt)) {
+        || (m_appState == QLatin1String(kStateConnecting) && engineEndedForThisAttempt
+            && !keepsShownStartFailure())) {
         setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
                                 : QString::fromLatin1(kStateHome));
     }
@@ -9224,8 +9228,10 @@ void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QS
     setRetryBusy(false);
     if (hasRecord) {
         updateHomeStatusForEndOutbox();
-        setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
-                                : QString::fromLatin1(kStateHome));
+        if (!keepsShownStartFailure()) {
+            setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
+                                    : QString::fromLatin1(kStateHome));
+        }
         scheduleEndOutboxRetry();
         return;
     }

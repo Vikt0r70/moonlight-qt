@@ -1450,6 +1450,23 @@ private:
     /// A promised start after a teardown while `m_retryBusy`: repeats the step `retry()` captured.
     void dispatchRetryStepAfterEnd();
     void resetRetryStep() { m_retryStep = RetryStep(); }
+    /// The Resume step to send now: the remembered hold, or the hold the account lists now with its
+    /// own kind when the account has moved on from it. An account without a hold changes nothing -
+    /// the server decides (`hold_expired` is a refusal, never a Play).
+    RetryStep resumeStepToSend(const RetryStep& step) const
+    {
+        if (step.kind != RetryStepKind::Resume || m_returnHoldId.isEmpty()
+                || m_returnHoldId == step.holdId) {
+            return step;
+        }
+        RetryStep chosen = step;
+        chosen.holdId = m_returnHoldId;
+        chosen.chargedHold = returnHoldPaid();
+        return chosen;
+    }
+    /// A failed start stays on screen when its engine closes or its End cannot be sent: only a
+    /// player's own End of this attempt still goes Home.
+    bool keepsShownStartFailure() const { return m_connectFailed && !m_endDispatchedForAttempt; }
     /// Play with no access token: there is nothing to allocate a session with, so the engine
     /// lifecycle is asked to run and - with no host attached to stream from - fails closed.
     void beginLocalAttempt();
