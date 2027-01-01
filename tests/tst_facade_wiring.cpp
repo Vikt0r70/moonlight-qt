@@ -2839,6 +2839,70 @@ private:
         return m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end-before-stream"));
     }
 
+// ---------------------------------------------------------------- helpers (after lastProtectedEndBody)
+
+    /// One Play through the real chain, stopped on Connecting with its first engine running.
+    void beginConnectingStream(SeatHubClient& client, ReconnectRig& rig)
+    {
+        HeldRigTrust::remember(QByteArrayLiteral("pinned earlier in this run"));
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        client.teardown()->setVerifyIntervalMs(1);
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        client.pairing()->setPollIntervalMs(1);
+        g_engineFactoryHook = [&client, &rig]() {
+            client.session()->attachSession(rig.engine(rig.built));
+            ++rig.built;
+        };
+        m_fake->answerPairing(200, reconnectAuthBody(QStringLiteral("READY"), true));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-live\"}"));
+        client.beginSession(QStringLiteral("s-live"));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.engine(0)->runs.isEmpty(), 20000);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+    }
+
+    /// The real engine's control-stream stage failure: the port test is published first, then the
+    /// stage name, its code and the failing ports text.
+    static void failTheControlStage(FakeEngineSession* engine, int errorCode,
+                                    const QString& failingPorts, unsigned int portFlags = 1u,
+                                    unsigned int portResult = 0x10u)
+    {
+        seathub::PortTestRelay::publish(portFlags, portResult);
+        emit engine->stageStarting(QStringLiteral("Control stream establishment"));
+        emit engine->stageFailed(QStringLiteral("Control stream establishment"), errorCode,
+                                 failingPorts);
+    }
+
+    /// Waits for `condition` with this thread's event loop running, bounded, and says whether it
+    /// came true. Never returns early on failure, so the caller can always detach its engines.
+    bool waitWithEvents(const std::function<bool()>& condition, int timeoutMs = 10000)
+    {
+        QElapsedTimer clock;
+        clock.start();
+        while (!condition()) {
+            if (clock.elapsed() > timeoutMs) {
+                return false;
+            }
+            QTest::qWait(5);
+        }
+        return true;
+    }
+
+    /// Reads the `stage` and `error_code` of every liveness body the fake server received, from
+    /// `fromIndex` on (the reports sent before a stage failure are the Play's own).
+    static QList<QPair<QString, QString>> livenessStages(FakeControlPlane* fake, int fromIndex = 0)
+    {
+        QList<QPair<QString, QString>> rows;
+        const auto bodies = fake->bodiesFor(QStringLiteral("/api/sessions/s-live/liveness"));
+        for (int i = qMax(0, fromIndex); i < bodies.size(); ++i) {
+            const QByteArray& body = bodies.at(i);
+            const QJsonObject object = QJsonDocument::fromJson(body).object();
+            rows.append(qMakePair(object.value(QStringLiteral("stage")).toString(),
+                                  object.value(QStringLiteral("error_code")).toString()));
+        }
+        return rows;
+    }
+
     /// The answers to the liveness reports, counted on the network thread. Declare it before the client.
     struct LivenessAnswers
     {
@@ -15771,6 +15835,84 @@ private slots:
         QVERIFY2(!QTest::currentTestFailed(), "dismissError row");
     }
 
+    /// Try again pressed while the failed start's saved End is being sent again: the press waits
+    /// for that End and then starts exactly once. It never leaves Home with a dead Play button.
+    void tryAgainWhileTheSavedEndIsSentAgainStartsOnce()
+    {
+        auto row = [&](bool resume) {
+            freshCaseStorage();
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            if (QTest::currentTestFailed()) return;
+            const QString first = QStringLiteral("s-resent");
+            const QString next = QStringLiteral("s-after");
+            auto* engine = new FakeEngineSession;
+            client.session()->attachSession(engine);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."), QStringLiteral("SH-2K2XQ1")));
+            m_fake->answerEnd(0);
+            m_fake->answerSession(first, QStringLiteral("COMPLETED"), QStringLiteral("CONNECT_FAILED"));
+            QSignalSpy teardownFailed(client.teardown(), &TeardownController::teardownFailed);
+            if (resume) {
+                ReturnHoldInfo hold;
+                hold.holdId = QStringLiteral("h-1111");
+                hold.kind = QStringLiteral("free");
+                hold.expiresAt = QStringLiteral("2026-12-07T23:00:00Z");
+                client.setReturnHoldForTests(hold);
+                m_fake->answerResume(201, resumedSessionBody(first, QStringLiteral("h-1111")));
+                client.resumeHold();
+            } else {
+                m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-resent\"}"));
+                client.start();
+            }
+            bool started = waitUntil([&]() { return client.attachedSessionId() == first; });
+            if (started)
+                started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                    Q_ARG(QString, QStringLiteral("uuid-resent")));
+            const int runs = engine->runs.size();
+            if (started && runs == 1) {
+                emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+                emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+                emit engine->readyForDeletion();
+                waitUntil([&teardownFailed]() { return teardownFailed.count() >= 1; });
+            }
+            client.session()->attachSession(nullptr);
+            delete engine;
+            QVERIFY(started);
+            QCOMPARE(runs, 1);
+            QVERIFY2(teardownFailed.count() >= 1, "the End was expected to fail");
+            QVERIFY(client.connectFailed());
+            QVERIFY(client.hasSavedEnd());
+
+            const auto starts = [&]() -> int {
+                return resume ? m_fake->countOfPathEndingWith(QStringLiteral("/resume"))
+                              : m_fake->requestPaths().count(QStringLiteral("/api/sessions"));
+            };
+            const int startsBefore = starts();
+            m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+            m_fake->answerEnd(200, QByteArrayLiteral("{\"id\":\"s-resent\",\"state\":\"ENDING\"}"));
+            if (resume)
+                m_fake->answerResume(201, resumedSessionBody(next, QStringLiteral("h-1111")));
+            else
+                m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-after\"}"));
+            QVERIFY(QMetaObject::invokeMethod(&client, "onNetworkBack", Qt::DirectConnection));
+            QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 1, 20000);
+            client.retry();
+            QTest::qWait(150);
+            QVERIFY(client.retryBusy());
+            QCOMPARE(starts(), startsBefore);
+
+            m_fake->releaseHeldEndAt(0);
+            QTRY_VERIFY_WITH_TIMEOUT(!client.retryBusy(), 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), next, 15000);
+            QTest::qWait(150);
+            QCOMPARE(starts(), startsBefore + 1);
+        };
+        row(false);
+        QVERIFY2(!QTest::currentTestFailed(), "Play row");
+        row(true);
+        QVERIFY2(!QTest::currentTestFailed(), "Resume row");
+    }
     void aFailedReturnLeadsBackToTheNewHold()
     {
         SeatHubClient client;
@@ -20816,6 +20958,1018 @@ private slots:
         }
     }
 
+// ---------------------------------------------------------------- Task 1 tests
+
+    void controlStreamFailureStartsTheStreamOnceMore()
+    {
+        auto row = [&](const char* rowName, bool nonZeroPortTest) {
+            freshCaseStorage();
+            LivenessAnswers answers;
+            ReconnectRig rig;
+            SeatHubClient client;
+            client.setSecondStartWaitsMs(1, 5000);
+            countLivenessAnswers(client, answers);
+            beginConnectingStream(client, rig);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            const int pairingsBefore = pairingRequests();
+            const int livenessBefore = m_fake->countOfPathEndingWith(QStringLiteral("/liveness"));
+            failTheControlStage(rig.engine(0), 10060, QStringLiteral("UDP 47998-48000"));
+            // A report taken inside the gap: still Connecting, no error code on it.
+            const bool reported = reportAndWait(client, answers, 1);
+            const QList<QPair<QString, QString>> stagesInTheGap =
+                livenessStages(m_fake, livenessBefore);
+            // The search needs an ACTIVE answer: beginConnectingStream left the server on READY.
+            armTheReconnectAnswer();
+            emit rig.engine(0)->sessionFinished(nonZeroPortTest ? 0x10 : 0);
+            emit rig.engine(0)->readyForDeletion();
+            const QString stateBeforeStart = client.appState();
+            const bool failedBeforeStart = client.connectFailed();
+            const int endsBeforeStart = endRequests();
+            const int protectedBeforeStart = protectedEndRequests();
+            const int cancelsBeforeStart = m_fake->countOfPathEndingWith(QStringLiteral("/cancel"));
+            const bool savedBeforeStart = savedEndOnDisk();
+            const bool secondStarted = waitWithEvents([&]() { return !rig.engine(1)->runs.isEmpty(); });
+            if (secondStarted) {
+                emit rig.engine(1)->connectionStarted();
+                feedOneSample(client);
+            }
+            const QString stateAfterStart = client.appState();
+            const int endsAfterStart = endRequests();
+            const int protectedAfterStart = protectedEndRequests();
+            if (!secondStarted) {
+                client.session()->attachSession(nullptr);
+            }
+            QVERIFY2(!QTest::currentTestFailed(), rowName);
+            QVERIFY2(reported, rowName);
+            QVERIFY2(!stagesInTheGap.isEmpty(), rowName);
+            for (const auto& stage : stagesInTheGap) {
+                QCOMPARE(stage.first, QStringLiteral("connecting"));
+                QVERIFY2(stage.second.isEmpty(), rowName);
+            }
+            QCOMPARE(stateBeforeStart, QStringLiteral("connecting"));
+            QVERIFY2(!failedBeforeStart, rowName);
+            QCOMPARE(endsBeforeStart, 0);
+            QCOMPARE(protectedBeforeStart, 0);
+            QCOMPARE(cancelsBeforeStart, 0);
+            QVERIFY2(!savedBeforeStart, rowName);
+            QVERIFY2(secondStarted, rowName);
+            QCOMPARE(rig.built, 2);
+            QCOMPARE(rig.engine(1)->runs.size(), 1);
+            QVERIFY2(pairingRequests() > pairingsBefore, rowName);
+            QCOMPARE(stateAfterStart, QStringLiteral("streaming"));
+            QCOMPARE(endsAfterStart, 0);
+            QCOMPARE(protectedAfterStart, 0);
+        };
+        row("port test result 0", false);
+        QVERIFY2(!QTest::currentTestFailed(), "port test result 0 row");
+        row("non-zero result given to sessionFinished", true);
+        QVERIFY2(!QTest::currentTestFailed(), "non-zero result given to sessionFinished row");
+    }
+
+    void controlStreamFailureTwiceShowsTheErrorAndSendsOneEnd()
+    {
+        freshCaseStorage();
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setSecondStartWaitsMs(1, 5000);
+        beginConnectingStream(client, rig);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+        armTheReconnectAnswer();
+        failTheControlStage(rig.engine(0), 10060, QStringLiteral("UDP 47998-48000"), 1u, 0x10u);
+        emit rig.engine(0)->sessionFinished(0);
+        emit rig.engine(0)->readyForDeletion();
+        const bool secondStarted = waitWithEvents([&]() { return !rig.engine(1)->runs.isEmpty(); });
+        if (secondStarted) {
+            // The search's session read was ACTIVE; the End's teardown verify needs a terminal read.
+            m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("COMPLETED"),
+                                  QStringLiteral("CUSTOMER_ENDED"));
+            failTheControlStage(rig.engine(1), 10061, QStringLiteral("UDP 48010"), 2u, 0x20u);
+        }
+        const bool failedAtSecondFailure = client.connectFailed();
+        const QString reasonAtSecondFailure = client.stalledReasonText();
+        if (secondStarted) {
+            emit rig.engine(1)->sessionFinished(0);
+            emit rig.engine(1)->readyForDeletion();
+        }
+        const bool ended = waitWithEvents(
+            [&]() { return endRequests() >= 1 && teardownDone.count() >= 1; }, 10000);
+        QTest::qWait(100);
+        const QString stateAfterClose = client.appState();
+        const bool failedAfterClose = client.connectFailed();
+        const QString reasonAfterClose = client.stalledReasonText();
+        const int ends = endRequests();
+        const int protectedEnds = protectedEndRequests();
+        const QJsonObject endBody = QJsonDocument::fromJson(
+            m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end"))).object();
+        const int built = rig.built;
+        const int thirdRuns = rig.engine(2)->runs.size();
+        client.session()->attachSession(nullptr);
+        QVERIFY2(!QTest::currentTestFailed(), "setup");
+        QVERIFY2(secondStarted, "second engine runs");
+        QVERIFY2(failedAtSecondFailure, "failure raised on the second engine's stage failure");
+        QCOMPARE(reasonAtSecondFailure,
+                 QStringLiteral("Starting Control stream establishment failed: Error 10061\n\n"
+                                "Check your firewall and port forwarding rules for port(s): UDP 48010"));
+        QVERIFY2(ended, "one End reached the server and its teardown finished");
+        QCOMPARE(stateAfterClose, QStringLiteral("connecting"));
+        QVERIFY(failedAfterClose);
+        QCOMPARE(reasonAfterClose, reasonAtSecondFailure);
+        QCOMPARE(ends, 1);
+        QCOMPARE(protectedEnds, 0);
+        QCOMPARE(endBody.value(QStringLiteral("stage")).toString(), QStringLiteral("connecting"));
+        QCOMPARE(endBody.value(QStringLiteral("engine_stage")).toString(),
+                 QStringLiteral("Control stream establishment"));
+        QCOMPARE(endBody.value(QStringLiteral("engine_error")).toInt(), 10061);
+        QCOMPARE(endBody.value(QStringLiteral("failing_ports")).toString(),
+                 QStringLiteral("UDP 48010"));
+        QCOMPARE(endBody.value(QStringLiteral("attempt_step")).toString(),
+                 QStringLiteral("engine_connect"));
+        const QJsonObject portTest = endBody.value(QStringLiteral("port_test")).toObject();
+        QCOMPARE(portTest.value(QStringLiteral("outcome")).toString(), QStringLiteral("failed"));
+        QCOMPARE(portTest.value(QStringLiteral("failed_mask")).toInt(), 32);
+        QCOMPARE(built, 2);
+        QCOMPARE(thirdRuns, 0);
+        client.dismissError();
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(!client.connectFailed());
+    }
+
+    void otherStageFailuresGetNoSecondStart()
+    {
+        // 0: RTSP handshake. 1: the control stage with no UDP port in the ports text.
+        // 2: the control stage after the picture started.
+        auto row = [&](const char* rowName, int kind) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            client.setSecondStartWaitsMs(1, 5000);
+            beginConnectingStream(client, rig);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            if (kind == 2) {
+                emit rig.engine(0)->connectionStarted();
+                feedOneSample(client);
+            }
+            if (kind == 0) {
+                seathub::PortTestRelay::publish(1u, 0x10u);
+                emit rig.engine(0)->stageStarting(QStringLiteral("RTSP handshake"));
+                emit rig.engine(0)->stageFailed(QStringLiteral("RTSP handshake"), 10060,
+                                                QStringLiteral("TCP 48010"));
+            } else if (kind == 1) {
+                failTheControlStage(rig.engine(0), 10060, QStringLiteral("TCP 48010"));
+            } else {
+                failTheControlStage(rig.engine(0), 10060, QStringLiteral("UDP 47998-48000"));
+            }
+            const bool failedAtOnce = client.connectFailed();
+            QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+            emit rig.engine(0)->sessionFinished(0);
+            emit rig.engine(0)->readyForDeletion();
+            const bool ended = waitWithEvents(
+                [&]() { return endRequests() >= 1 && teardownDone.count() >= 1; }, 10000);
+            QTest::qWait(100);
+            const QString stateAfterClose = client.appState();
+            const int built = rig.built;
+            const int secondRuns = rig.engine(1)->runs.size();
+            const int ends = endRequests();
+            const int protectedEnds = protectedEndRequests();
+            const QString attemptStep = QJsonDocument::fromJson(
+                m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end"))).object()
+                .value(QStringLiteral("attempt_step")).toString();
+            client.session()->attachSession(nullptr);
+            QVERIFY2(!QTest::currentTestFailed(), rowName);
+            QVERIFY2(ended, rowName);
+            QCOMPARE(built, 1);
+            QCOMPARE(secondRuns, 0);
+            QCOMPARE(ends, 1);
+            QCOMPARE(protectedEnds, 0);
+            if (kind == 2) {
+                QVERIFY2(!failedAtOnce, rowName);
+                QCOMPARE(stateAfterClose, QStringLiteral("error"));
+                QCOMPARE(attemptStep, QStringLiteral("stream"));
+            } else {
+                QVERIFY2(failedAtOnce, rowName);
+                QCOMPARE(stateAfterClose, QStringLiteral("connecting"));
+                QCOMPARE(attemptStep, QStringLiteral("engine_connect"));
+            }
+            client.dismissError();
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        };
+        row("RTSP handshake", 0);
+        QVERIFY2(!QTest::currentTestFailed(), "RTSP handshake row");
+        row("control stage with no UDP port in the ports text", 1);
+        QVERIFY2(!QTest::currentTestFailed(), "no UDP port row");
+        row("control stage after connectionStarted", 2);
+        QVERIFY2(!QTest::currentTestFailed(), "after connectionStarted row");
+    }
+
+    void aRefusedSecondStartShowsTheFirstFailure()
+    {
+        // 0: the server says READY. 1: the app is not running on the PC. 2: start() returns false.
+        // 3: the bound passes while the search gets no answer.
+        auto row = [&](const char* rowName, int kind) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            client.setSecondStartWaitsMs(1, kind == 3 ? 1500 : 5000);
+            beginConnectingStream(client, rig);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            const int pairingsBefore = pairingRequests();
+            QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+            failTheControlStage(rig.engine(0), 10060, QStringLiteral("UDP 47998-48000"), 1u, 0x10u);
+            emit rig.engine(0)->sessionFinished(0);
+            emit rig.engine(0)->readyForDeletion();
+            if (kind == 0) {
+                // No armTheReconnectAnswer(): the READY answer fails the search at the poll, so
+                // the session read keeps its default (live before the End, terminal after it).
+                m_fake->answerPairing(200, reconnectAuthBody(QStringLiteral("READY"), false, QString()));
+            } else if (kind == 1) {
+                // One turned-away PC check ends the search.
+                g_warmCheckTurnsAway = 1;
+                armTheReconnectAnswer();
+                answerTerminalOnceTheEndIsAccepted(client);
+            } else if (kind == 2) {
+                // The search's post-PC read must see ACTIVE; the End's teardown verify needs a
+                // terminal read, so the session turns terminal once that End is accepted.
+                armTheReconnectAnswer();
+                answerTerminalOnceTheEndIsAccepted(client);
+                client.session()->attachSession(nullptr);
+                g_engineFactoryHook = nullptr;
+            } else {
+                m_fake->answerPairing(503);
+            }
+            const bool shown = waitWithEvents(
+                [&]() { return client.connectFailed() && endRequests() >= 1
+                               && teardownDone.count() >= 1; }, 10000);
+            QTest::qWait(100);
+            const QString stateAfterFailure = client.appState();
+            const bool failedAfterFailure = client.connectFailed();
+            const QString reasonAfterFailure = client.stalledReasonText();
+            const int pairings = pairingRequests();
+            const int built = rig.built;
+            const int secondRuns = rig.engine(1)->runs.size();
+            const int ends = endRequests();
+            const int protectedEnds = protectedEndRequests();
+            const QJsonObject endBody = QJsonDocument::fromJson(
+                m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end"))).object();
+            SessionInfo endedRead = sessionIn(QStringLiteral("COMPLETED"), QStringLiteral("s-live"));
+            endedRead.endReason = QStringLiteral("CUSTOMER_ENDED");
+            report(client, endedRead);
+            QTest::qWait(100);
+            const QString stateAfterRead = client.appState();
+            const bool failedAfterRead = client.connectFailed();
+            const QString reasonAfterRead = client.stalledReasonText();
+            const int endsAfterRead = endRequests();
+            client.session()->attachSession(nullptr);
+            QVERIFY2(!QTest::currentTestFailed(), rowName);
+            QVERIFY2(shown, rowName);
+            QCOMPARE(stateAfterFailure, QStringLiteral("connecting"));
+            QVERIFY2(failedAfterFailure, rowName);
+            QCOMPARE(reasonAfterFailure,
+                     QStringLiteral("Starting Control stream establishment failed: Error 10060\n\n"
+                                    "Check your firewall and port forwarding rules for port(s): UDP 47998-48000"));
+            QVERIFY2(pairings > pairingsBefore, rowName);
+            QCOMPARE(built, 1);
+            QCOMPARE(secondRuns, 0);
+            QCOMPARE(ends, 1);
+            QCOMPARE(protectedEnds, 0);
+            QCOMPARE(endBody.value(QStringLiteral("stage")).toString(), QStringLiteral("connecting"));
+            QCOMPARE(endBody.value(QStringLiteral("engine_stage")).toString(),
+                     QStringLiteral("Control stream establishment"));
+            QCOMPARE(endBody.value(QStringLiteral("engine_error")).toInt(), 10060);
+            QCOMPARE(endBody.value(QStringLiteral("failing_ports")).toString(),
+                     QStringLiteral("UDP 47998-48000"));
+            QCOMPARE(endBody.value(QStringLiteral("attempt_step")).toString(),
+                     QStringLiteral("engine_connect"));
+            const QJsonObject portTest = endBody.value(QStringLiteral("port_test")).toObject();
+            QCOMPARE(portTest.value(QStringLiteral("outcome")).toString(), QStringLiteral("failed"));
+            QCOMPARE(portTest.value(QStringLiteral("failed_mask")).toInt(), 16);
+            QCOMPARE(stateAfterRead, QStringLiteral("connecting"));
+            QVERIFY2(failedAfterRead, rowName);
+            QCOMPARE(reasonAfterRead, reasonAfterFailure);
+            QCOMPARE(endsAfterRead, 1);
+            client.dismissError();
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        };
+        row("the server says READY", 0);
+        QVERIFY2(!QTest::currentTestFailed(), "READY row");
+        row("the app is not running on the PC", 1);
+        QVERIFY2(!QTest::currentTestFailed(), "not running row");
+        row("start() returns false", 2);
+        QVERIFY2(!QTest::currentTestFailed(), "start() returns false row");
+        row("the bound passes", 3);
+        QVERIFY2(!QTest::currentTestFailed(), "bound row");
+    }
+
+    void aDropAfterASecondStartStillReconnects()
+    {
+        freshCaseStorage();
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setSecondStartWaitsMs(1, 5000);
+        beginConnectingStream(client, rig);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        armTheReconnectAnswer();
+        failTheControlStage(rig.engine(0), 10060, QStringLiteral("UDP 47998-48000"), 1u, 0x10u);
+        emit rig.engine(0)->sessionFinished(0);
+        emit rig.engine(0)->readyForDeletion();
+        const bool secondStarted = waitWithEvents([&]() { return !rig.engine(1)->runs.isEmpty(); });
+        if (!secondStarted) {
+            client.session()->attachSession(nullptr);
+            QVERIFY2(false, "the second start never ran");
+            return;
+        }
+        emit rig.engine(1)->connectionStarted();
+        feedOneSample(client);
+        const bool streamingAgain = waitWithEvents(
+            [&]() { return client.appState() == QStringLiteral("streaming"); }, 5000);
+        if (!streamingAgain) {
+            QVERIFY2(false, "the second start never reached streaming");
+            return;
+        }
+        dropIntoReconnect(client, rig.engine(1), -1);
+        const bool thirdStarted = waitWithEvents([&]() { return !rig.engine(2)->runs.isEmpty(); }, 10000);
+        if (thirdStarted) {
+            emit rig.engine(2)->connectionStarted();
+            feedOneSample(client);
+        }
+        const bool streamingAfterReconnect = waitWithEvents(
+            [&]() { return client.appState() == QStringLiteral("streaming"); }, 5000);
+        const QString finalState = client.appState();
+        const int built = rig.built;
+        const int ends = endRequests();
+        const int protectedEnds = protectedEndRequests();
+        const QString livenessStage = client.liveness()->stage();
+        QVERIFY2(thirdStarted, "the reconnect after the second start never ran");
+        QVERIFY2(streamingAfterReconnect, "the reconnect never reached streaming");
+        QCOMPARE(finalState, QStringLiteral("streaming"));
+        QCOMPARE(built, 3);
+        QCOMPARE(ends, 0);
+        QCOMPARE(protectedEnds, 0);
+        QCOMPARE(livenessStage, QStringLiteral("streaming"));
+    }
+
+    void aFirstFailureIsRecordedWithoutAFailedReport()
+    {
+        freshCaseStorage();
+        // A 503 answer keeps the capsules on disk so their entries can be read.
+        m_evidenceStatusAtArm = 503;
+        LivenessAnswers answers;
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setSecondStartWaitsMs(1, 5000);
+        countLivenessAnswers(client, answers);
+        beginConnectingStream(client, rig);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        const int livenessBefore = m_fake->countOfPathEndingWith(QStringLiteral("/liveness"));
+        failTheControlStage(rig.engine(0), 10060, QStringLiteral("UDP 47998-48000"), 1u, 0x10u);
+        const QList<QJsonObject> failures = evidenceEntriesFor(QStringLiteral("s-live"),
+                                                               QStringLiteral("engine_failure"));
+        const QList<QJsonObject> portTests = evidenceEntriesFor(QStringLiteral("s-live"),
+                                                                QStringLiteral("port_test"));
+        const bool delivered = waitWithEvents([&]() {
+            return m_fake->countOfPathEndingWith(QStringLiteral("/evidence")) >= 1;
+        }, 5000);
+        const int evidenceBeforeStart = m_fake->countOfPathEndingWith(QStringLiteral("/evidence"));
+        const bool secondStartedEarly = rig.built != 1 || !rig.engine(1)->runs.isEmpty();
+        const bool reported = reportAndWait(client, answers, 1);
+        const QList<QPair<QString, QString>> gapReports = livenessStages(m_fake, livenessBefore);
+        armTheReconnectAnswer();
+        emit rig.engine(0)->sessionFinished(0);
+        emit rig.engine(0)->readyForDeletion();
+        const bool secondStarted = waitWithEvents([&]() { return !rig.engine(1)->runs.isEmpty(); });
+        if (!secondStarted) {
+            client.session()->attachSession(nullptr);
+            QVERIFY2(false, "the second start never ran");
+            return;
+        }
+        emit rig.engine(1)->connectionStarted();
+        feedOneSample(client);
+        const bool streaming = waitWithEvents(
+            [&]() { return client.appState() == QStringLiteral("streaming"); }, 5000);
+        const QList<QPair<QString, QString>> allReports = livenessStages(m_fake);
+        QVERIFY2(!failures.isEmpty(), "engine_failure evidence entry recorded");
+        QVERIFY2(!portTests.isEmpty(), "port_test evidence entry recorded");
+        QVERIFY2(delivered, "evidence delivered");
+        QVERIFY2(evidenceBeforeStart >= 1, "evidence delivered before the second start");
+        QVERIFY2(!secondStartedEarly, "no second engine before the first one reported readyForDeletion");
+        QVERIFY2(reported, "a liveness report was sent in the gap");
+        QVERIFY2(streaming, "the second start reached streaming");
+        for (const auto& reportRow : allReports) {
+            QVERIFY2(reportRow.first != QStringLiteral("failed"), "no failed liveness report");
+            QVERIFY2(reportRow.second.isEmpty(), "no error code on any liveness report");
+        }
+        for (const auto& reportRow : gapReports) {
+            QCOMPARE(reportRow.first, QStringLiteral("connecting"));
+        }
+    }
+
+// ---------------------------------------------------------------- Task 2 tests
+
+    /// Brings a Play to the gap after the first control-stage failure, in Waiting or in Searching.
+    /// Waiting: the End question is already open, so the wait's short timer leaves it Waiting on
+    /// its 1 s recheck. Searching: the search is polling and the server gives no answer (503).
+    void reachTheGap(SeatHubClient& client, ReconnectRig& rig, bool searching)
+    {
+        if (searching) {
+            client.setSecondStartWaitsMs(1, 60000);
+        } else {
+            client.setSecondStartWaitsMs(5, 5000);
+        }
+        beginConnectingStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        if (searching) {
+            m_fake->answerPairing(503);
+            // The search also reads the rental; it stays ACTIVE until an End is accepted.
+            m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("ACTIVE"));
+        } else {
+            seathub::g_endChoiceOpen = true;
+        }
+        const int pairingsBefore = pairingRequests();
+        failTheControlStage(rig.engine(0), 10060, QStringLiteral("UDP 47998-48000"), 1u, 0x10u);
+        emit rig.engine(0)->sessionFinished(0);
+        emit rig.engine(0)->readyForDeletion();
+        if (searching) {
+            QTRY_VERIFY_WITH_TIMEOUT(pairingRequests() > pairingsBefore, 5000);
+        } else {
+            QTest::qWait(50);
+        }
+    }
+
+    static bool deliverLateHost(SeatHubClient& client, const QString& sessionId)
+    {
+        return QMetaObject::invokeMethod(&client, "handleHostResolved", Qt::DirectConnection,
+                                         Q_ARG(QString, sessionId),
+                                         Q_ARG(PairedHostPtr, std::make_shared<PairedHost>()));
+    }
+
+    static bool deliverLatePairingCompleted(SeatHubClient& client, const QString& uuid)
+    {
+        return QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                         Q_ARG(QString, uuid));
+    }
+
+    /// An answer the customer gives to the End question the fake dialog is showing. Says false
+    /// when no question is open, so the row fails with its name instead of calling an empty sink.
+    static bool answerTheGapQuestion(bool activeTerms)
+    {
+        if (!seathub::g_endChoiceAnswer) {
+            return false;
+        }
+        seathub::g_endChoiceOpen = false;
+        seathub::g_endChoiceAnswer(EndChoiceAnswer{false, -1, activeTerms});
+        return true;
+    }
+
+    static QJsonObject endBodyFor(FakeControlPlane* fake, const QString& path)
+    {
+        return QJsonDocument::fromJson(fake->bodyFor(path)).object();
+    }
+
+    static int countPath(FakeControlPlane* fake, const QString& path)
+    {
+        return fake->requestPaths().count(path);
+    }
+
+    /// Once a teardown's End is accepted the rental is over: the verify read then sees it
+    /// terminal. Until then the session answers ACTIVE, so a search's own read does not see an
+    /// ended rental.
+    void answerTerminalOnceTheEndIsAccepted(SeatHubClient& client)
+    {
+        QObject::connect(client.teardown(), &TeardownController::endAnswered, &client,
+                         [this](const QString&, quint64, int, int kind, const QString&) {
+                             if (kind == static_cast<int>(EndAnswerKind::Accepted)) {
+                                 m_fake->answerSession(QStringLiteral("s-live"),
+                                                       QStringLiteral("COMPLETED"),
+                                                       QStringLiteral("CUSTOMER_ENDED"));
+                             }
+                         });
+    }
+
+    void aRefusedEndInTheGapThenAnsweredEndsOnce()
+    {
+        auto row = [&](const char* rowName, bool searching, bool windowClose) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            reachTheGap(client, rig, searching);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            answerTerminalOnceTheEndIsAccepted(client);
+            m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                                   QStringLiteral("SH-4K2XQ1")));
+            m_fake->answerEnd(200);
+            QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+            const int questionsBefore = seathub::g_showEndChoiceCalls;
+            const bool asked = windowClose ? client.requestShellClose(nullptr)
+                                           : client.requestEndChoice(nullptr);
+            seathub::g_endChoiceOpen = true;
+            const bool firstQuestion = seathub::g_endChoiceAnswer != nullptr
+                && seathub::g_showEndChoiceCalls == questionsBefore + 1;
+            const bool answeredFirst = firstQuestion
+                && answerTheGapQuestion(seathub::g_showEndChoiceActive);
+            // The 409 reopens the question; Hold until the second one is answered.
+            seathub::g_endChoiceOpen = true;
+            const bool askedAgain = waitWithEvents([&]() {
+                return seathub::g_showEndChoiceCalls > questionsBefore + 1;
+            }, 10000);
+            const bool secondActive = seathub::g_showEndChoiceActive;
+            bool answeredSecond = false;
+            if (askedAgain) {
+                seathub::g_endChoiceOpen = true;
+                answeredSecond = answerTheGapQuestion(seathub::g_showEndChoiceActive);
+            }
+            const bool home = waitWithEvents([&]() {
+                return client.appState() == QStringLiteral("home") && endRequests() >= 1
+                    && teardownDone.count() >= 1;
+            }, 10000);
+            armTheReconnectAnswer();
+            deliverLateHost(client, QStringLiteral("s-live"));
+            deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+            QTest::qWait(100);
+            const QString state = client.appState();
+            const int ends = endRequests();
+            const int protectedEnds = protectedEndRequests();
+            const int built = rig.built;
+            const int secondRuns = rig.engine(1)->runs.size();
+            client.session()->attachSession(nullptr);
+            QVERIFY2(!QTest::currentTestFailed(), rowName);
+            QVERIFY2(asked, rowName);
+            QVERIFY2(firstQuestion, rowName);
+            QVERIFY2(answeredFirst, rowName);
+            QVERIFY2(askedAgain, rowName);
+            QVERIFY2(answeredSecond, rowName);
+            QVERIFY2(secondActive, rowName);
+            QVERIFY2(home, rowName);
+            QCOMPARE(state, QStringLiteral("home"));
+            QCOMPARE(ends, 1);
+            QCOMPARE(protectedEnds, 1);
+            QCOMPARE(built, 1);
+            QCOMPARE(secondRuns, 0);
+        };
+        row("Cancel button, Waiting", false, false);
+        QVERIFY2(!QTest::currentTestFailed(), "Cancel button, Waiting row");
+        row("Cancel button, Searching", true, false);
+        QVERIFY2(!QTest::currentTestFailed(), "Cancel button, Searching row");
+        row("window close, Waiting", false, true);
+        QVERIFY2(!QTest::currentTestFailed(), "window close, Waiting row");
+        row("window close, Searching", true, true);
+        QVERIFY2(!QTest::currentTestFailed(), "window close, Searching row");
+    }
+
+    void aRefusedEndInTheGapThenDismissedGoesOn()
+    {
+        // 0: the first question is answered, its End-before-stream gets 409, the second question
+        // is dismissed, and the second start works (no End). 1: the same, but the PC refuses the
+        // second start: the first failure shows with one End. 2: the first End-before-stream gets
+        // 500, its repeat 409; the second question is dismissed and the second start works.
+        auto row = [&](const char* rowName, bool searching, int kind) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            reachTheGap(client, rig, searching);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            answerTerminalOnceTheEndIsAccepted(client);
+            QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+            const int questionsBefore = seathub::g_showEndChoiceCalls;
+            bool stayedConnecting = true;
+            bool answeredFirst = false;
+            if (kind == 2) {
+                m_fake->queueEnd(500, QByteArrayLiteral("{}"));
+                m_fake->queueEnd(409, playConflictBody(
+                    QStringLiteral("You already have a session running."),
+                    QStringLiteral("SH-4K2XQ1")));
+            } else {
+                m_fake->queueEnd(409, playConflictBody(
+                    QStringLiteral("You already have a session running."),
+                    QStringLiteral("SH-4K2XQ1")));
+                m_fake->answerEnd(200);
+            }
+            const bool asked = client.requestEndChoice(nullptr);
+            seathub::g_endChoiceOpen = true;
+            const bool firstQuestion = seathub::g_endChoiceAnswer != nullptr
+                && seathub::g_showEndChoiceCalls == questionsBefore + 1;
+            if (firstQuestion) {
+                // Answer the first question plainly: Protected /end-before-stream, answered 409.
+                answeredFirst = answerTheGapQuestion(seathub::g_showEndChoiceActive);
+                // The 409 reopens the question; Hold until that one is dismissed.
+                seathub::g_endChoiceOpen = true;
+            }
+            if (kind == 2) {
+                stayedConnecting = stayedConnecting
+                    && waitWithEvents([&]() { return protectedEndRequests() >= 1; }, 5000)
+                    && client.appState() == QStringLiteral("connecting") && !client.connectFailed();
+                client.retryNow();
+            }
+            const bool askedAgain = waitWithEvents([&]() {
+                return seathub::g_showEndChoiceCalls > questionsBefore + 1;
+            }, 10000);
+            stayedConnecting = stayedConnecting && askedAgain
+                && client.appState() == QStringLiteral("connecting") && !client.connectFailed();
+            // Dismiss the second question: no answer, the dialog closes.
+            seathub::g_endChoiceOpen = false;
+            armTheReconnectAnswer();
+            if (kind == 1) {
+                // One turned-away PC check ends the search.
+                g_warmCheckTurnsAway = 1;
+            }
+            const bool secondStarted = waitWithEvents(
+                [&]() { return !rig.engine(1)->runs.isEmpty() || client.connectFailed(); }, 10000);
+            if (kind != 1 && secondStarted && !rig.engine(1)->runs.isEmpty()) {
+                emit rig.engine(1)->connectionStarted();
+                feedOneSample(client);
+            }
+            const bool finished = kind == 1
+                ? waitWithEvents([&]() { return endRequests() >= 1 && teardownDone.count() >= 1; }, 10000)
+                : waitWithEvents([&]() { return client.appState() == QStringLiteral("streaming"); }, 5000);
+            QTest::qWait(100);
+            const QString state = client.appState();
+            const bool failed = client.connectFailed();
+            const QString reason = client.stalledReasonText();
+            const int ends = endRequests();
+            const int protectedEnds = protectedEndRequests();
+            const int built = rig.built;
+            const int secondRuns = rig.engine(1)->runs.size();
+            const QJsonObject endBody = endBodyFor(m_fake, QStringLiteral("/api/sessions/s-live/end"));
+            client.session()->attachSession(nullptr);
+            QVERIFY2(!QTest::currentTestFailed(), rowName);
+            QVERIFY2(asked, rowName);
+            QVERIFY2(firstQuestion, rowName);
+            QVERIFY2(answeredFirst, rowName);
+            QVERIFY2(secondStarted, rowName);
+            QVERIFY2(finished, rowName);
+            if (kind == 0) {
+                QCOMPARE(state, QStringLiteral("streaming"));
+                QCOMPARE(ends, 0);
+                QCOMPARE(protectedEnds, 1);
+                QCOMPARE(built, 2);
+                QCOMPARE(secondRuns, 1);
+            } else if (kind == 1) {
+                QCOMPARE(state, QStringLiteral("connecting"));
+                QVERIFY2(failed, rowName);
+                QCOMPARE(reason,
+                         QStringLiteral("Starting Control stream establishment failed: Error 10060\n\n"
+                                        "Check your firewall and port forwarding rules for port(s): UDP 47998-48000"));
+                QCOMPARE(ends, 1);
+                QCOMPARE(protectedEnds, 1);
+                QCOMPARE(endBody.value(QStringLiteral("engine_stage")).toString(),
+                         QStringLiteral("Control stream establishment"));
+                QCOMPARE(endBody.value(QStringLiteral("engine_error")).toInt(), 10060);
+                QCOMPARE(endBody.value(QStringLiteral("failing_ports")).toString(),
+                         QStringLiteral("UDP 47998-48000"));
+                QCOMPARE(endBody.value(QStringLiteral("attempt_step")).toString(),
+                         QStringLiteral("engine_connect"));
+                QCOMPARE(endBody.value(QStringLiteral("port_test")).toObject()
+                             .value(QStringLiteral("failed_mask")).toInt(), 16);
+                QCOMPARE(built, 1);
+                QCOMPARE(secondRuns, 0);
+                client.dismissError();
+                QCOMPARE(client.appState(), QStringLiteral("home"));
+            } else {
+                QVERIFY2(stayedConnecting, rowName);
+                QCOMPARE(state, QStringLiteral("streaming"));
+                QCOMPARE(ends, 0);
+                QCOMPARE(protectedEnds, 2);
+                QCOMPARE(built, 2);
+                QCOMPARE(secondRuns, 1);
+            }
+        };
+        row("second start works, Waiting", false, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "second start works, Waiting row");
+        row("second start works, Searching", true, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "second start works, Searching row");
+        row("PC refuses, Waiting", false, 1);
+        QVERIFY2(!QTest::currentTestFailed(), "PC refuses, Waiting row");
+        row("PC refuses, Searching", true, 1);
+        QVERIFY2(!QTest::currentTestFailed(), "PC refuses, Searching row");
+        row("500 then 409 then dismissed, Waiting", false, 2);
+        QVERIFY2(!QTest::currentTestFailed(), "500 then 409, Waiting row");
+        row("500 then 409 then dismissed, Searching", true, 2);
+        QVERIFY2(!QTest::currentTestFailed(), "500 then 409, Searching row");
+    }
+
+    void aStopInTheGapStartsNothing()
+    {
+        // 0: End question open. 1: End unanswered. 2: question opened after the host answer and
+        // answered after the pairing answer (Searching only). 3: confirmed End sent. 4: time limit
+        // reached with the question open. 5: the player signs out. 6: the server signs the app out
+        // with the question open. 7: a session read says ENDING (sub 0) or COMPLETED (sub 1).
+        // 8: a newer Play is pressed while the late answer arrives.
+        auto row = [&](const char* rowName, bool searching, int kind, int sub) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            client.setSignedOutNoticeMs(60000);
+            reachTheGap(client, rig, searching);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            answerTerminalOnceTheEndIsAccepted(client);
+            const int dismissBefore = seathub::g_dismissEndChoiceCalls;
+            const int questionsBefore = seathub::g_showEndChoiceCalls;
+            QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+            QString expectState = QStringLiteral("connecting");
+            bool expectFailed = false;
+            bool dismissGrew = false;
+            bool done = true;
+            bool setup = true;
+            if (kind == 8) {
+                m_fake->queueEnd(409, playConflictBody(
+                    QStringLiteral("You already have a session running."),
+                    QStringLiteral("SH-4K2XQ1")));
+                m_fake->answerEnd(200);
+                setup = client.requestEndChoice(nullptr);
+                seathub::g_endChoiceOpen = true;
+                setup = setup && answerTheGapQuestion(seathub::g_showEndChoiceActive);
+                seathub::g_endChoiceOpen = true;
+                const bool askedAgain = waitWithEvents([&]() {
+                    return seathub::g_showEndChoiceCalls > questionsBefore + 1;
+                }, 10000);
+                setup = setup && askedAgain && answerTheGapQuestion(seathub::g_showEndChoiceActive);
+                // The End is answered and its teardown finishes, so the old session is over.
+                done = waitWithEvents([&]() {
+                    return client.appState() == QStringLiteral("home") && endRequests() >= 1
+                        && teardownDone.count() >= 1;
+                }, 10000);
+                const int endsOld = endRequests();
+                const int builtBeforePlay = rig.built;
+                m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-new\"}"));
+                m_fake->answerPairing(503);
+                client.start();
+                // The Play's answer has not been processed yet: the old session's late answers
+                // arrive now, while the Play is on the wire.
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                const bool newBegan = waitWithEvents([&]() {
+                    return client.attachedSessionId() == QStringLiteral("s-new");
+                }, 5000);
+                deliverLateHost(client, QStringLiteral("s-live"));
+                QByteArray newReady = reconnectAuthBody(QStringLiteral("READY"), true);
+                newReady.replace("\"s-live\"", "\"s-new\"");
+                m_fake->answerPairing(200, newReady);
+                const bool newStarted = waitWithEvents(
+                    [&]() { return !rig.engine(1)->runs.isEmpty(); }, 10000);
+                QByteArray newActive = reconnectAuthBody(QStringLiteral("ACTIVE"), false, QString());
+                newActive.replace("\"s-live\"", "\"s-new\"");
+                m_fake->answerPairing(200, newActive);
+                m_fake->answerSession(QStringLiteral("s-new"), QStringLiteral("ACTIVE"));
+                if (newStarted) {
+                    // Fail while the new Play is still Connecting: its own second start must run.
+                    failTheControlStage(rig.engine(1), 10062, QStringLiteral("UDP 48000"), 2u, 0x20u);
+                    emit rig.engine(1)->sessionFinished(0);
+                    emit rig.engine(1)->readyForDeletion();
+                }
+                const bool newSecondStarted = waitWithEvents(
+                    [&]() { return !rig.engine(2)->runs.isEmpty(); }, 10000);
+                if (newSecondStarted) {
+                    emit rig.engine(2)->connectionStarted();
+                    feedOneSample(client);
+                }
+                const bool newSecondStreaming = waitWithEvents(
+                    [&]() { return client.appState() == QStringLiteral("streaming"); }, 5000);
+                QTest::qWait(100);
+                const QString state = client.appState();
+                const int oldEndsAfter = endRequests();
+                const int newEnds = countPath(m_fake, QStringLiteral("/api/sessions/s-new/end"));
+                const int built = rig.built;
+                const int secondRuns = rig.engine(1)->runs.size();
+                const int thirdRuns = rig.engine(2)->runs.size();
+                QVERIFY2(!QTest::currentTestFailed(), rowName);
+                QVERIFY2(setup, rowName);
+                QVERIFY2(done, rowName);
+                QCOMPARE(endsOld, 1);
+                QCOMPARE(builtBeforePlay, 1);
+                QVERIFY2(newBegan, rowName);
+                QVERIFY2(newStarted, rowName);
+                QVERIFY2(newSecondStarted, rowName);
+                QVERIFY2(newSecondStreaming, rowName);
+                QCOMPARE(state, QStringLiteral("streaming"));
+                QCOMPARE(oldEndsAfter, 1);
+                QCOMPARE(newEnds, 0);
+                QCOMPARE(built, 3);
+                QCOMPARE(secondRuns, 1);
+                QCOMPARE(thirdRuns, 1);
+                return;
+            }
+            if (kind == 0) {
+                setup = client.requestEndChoice(nullptr)
+                    && seathub::g_showEndChoiceCalls == questionsBefore + 1;
+                seathub::g_endChoiceOpen = true;
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(100);
+            } else if (kind == 1) {
+                m_fake->holdEndOccurrence(1);
+                setup = client.requestEndChoice(nullptr)
+                    && seathub::g_showEndChoiceCalls == questionsBefore + 1;
+                seathub::g_endChoiceOpen = true;
+                setup = setup && answerTheGapQuestion(seathub::g_showEndChoiceActive);
+                setup = setup && waitWithEvents([&]() { return protectedEndRequests() >= 1; }, 5000);
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(100);
+            } else if (kind == 2) {
+                // The host answer attaches the next engine; the End question then goes through
+                // that engine's own request and its answer comes back on the engine's signal.
+                deliverLateHost(client, QStringLiteral("s-live"));
+                setup = rig.built == 2 && client.requestEndChoice(nullptr)
+                    && rig.engine(1)->endChoiceRequests == 1
+                    && seathub::g_showEndChoiceCalls == questionsBefore;
+                seathub::g_endChoiceOpen = true;
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(50);
+                emit rig.engine(1)->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
+                expectState = QStringLiteral("home");
+                done = waitWithEvents([&]() {
+                    return client.appState() == QStringLiteral("home") && protectedEndRequests() >= 1;
+                }, 10000);
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(100);
+            } else if (kind == 3) {
+                m_fake->queueEnd(409, playConflictBody(
+                    QStringLiteral("You already have a session running."),
+                    QStringLiteral("SH-4K2XQ1")));
+                m_fake->answerEnd(200);
+                setup = client.requestEndChoice(nullptr);
+                seathub::g_endChoiceOpen = true;
+                setup = setup && answerTheGapQuestion(seathub::g_showEndChoiceActive);
+                seathub::g_endChoiceOpen = true;
+                const bool askedAgain = waitWithEvents([&]() {
+                    return seathub::g_showEndChoiceCalls > questionsBefore + 1;
+                }, 10000);
+                seathub::g_endChoiceOpen = true;
+                setup = setup && askedAgain && answerTheGapQuestion(seathub::g_showEndChoiceActive);
+                expectState = QStringLiteral("home");
+                done = waitWithEvents([&]() {
+                    return client.appState() == QStringLiteral("home") && endRequests() >= 1
+                        && teardownDone.count() >= 1;
+                }, 10000);
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(100);
+            } else if (kind == 4) {
+                setup = client.requestEndChoice(nullptr);
+                seathub::g_endChoiceOpen = true;
+                setup = setup && QMetaObject::invokeMethod(&client, "handleHorizonReached",
+                                                           Qt::DirectConnection);
+                expectState = QStringLiteral("home");
+                done = waitWithEvents([&]() {
+                    return client.appState() == QStringLiteral("home") && endRequests() >= 1
+                        && teardownDone.count() >= 1;
+                }, 10000);
+                dismissGrew = seathub::g_dismissEndChoiceCalls > dismissBefore;
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(100);
+            } else if (kind == 5) {
+                setup = client.requestEndChoice(nullptr);
+                seathub::g_endChoiceOpen = true;
+                client.signOut();
+                expectState = QStringLiteral("signed_out");
+                done = waitWithEvents([&]() {
+                    return endRequests() >= 1
+                        && client.appState() == QStringLiteral("signed_out");
+                }, 5000);
+                dismissGrew = seathub::g_dismissEndChoiceCalls > dismissBefore;
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(100);
+            } else if (kind == 6) {
+                setup = client.requestEndChoice(nullptr);
+                seathub::g_endChoiceOpen = true;
+                emit client.sse()->revoked();
+                expectState = QStringLiteral("home");
+                // The visible outcome only: the notice on Home. At most one End is checked below.
+                done = waitWithEvents([&]() {
+                    return client.signedOutNotice()
+                        && client.appState() == QStringLiteral("home");
+                }, 10000);
+                dismissGrew = seathub::g_dismissEndChoiceCalls > dismissBefore;
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(100);
+            } else if (kind == 7) {
+                setup = client.requestEndChoice(nullptr);
+                seathub::g_endChoiceOpen = true;
+                // ENDING in the gap shows the first failure and ends once. A COMPLETED read with
+                // no end reason falls into the existing connecting branch: one pre-stream End
+                // (attempt_step rig_wait) and the generic start failure (raiseConnectFailure).
+                report(client, sessionIn(sub == 0 ? QStringLiteral("ENDING")
+                                                  : QStringLiteral("COMPLETED"),
+                                         QStringLiteral("s-live")));
+                expectFailed = true;
+                done = waitWithEvents([&]() { return client.connectFailed(); }, 5000);
+                dismissGrew = seathub::g_dismissEndChoiceCalls > dismissBefore;
+                deliverLateHost(client, QStringLiteral("s-live"));
+                deliverLatePairingCompleted(client, QStringLiteral("uuid-late"));
+                QTest::qWait(100);
+            }
+            const QString state = client.appState();
+            const bool failed = client.connectFailed();
+            const int ends = endRequests();
+            const int protectedEnds = protectedEndRequests();
+            const int built = rig.built;
+            const int secondRuns = rig.engine(1)->runs.size();
+            if (kind == 1) {
+                m_fake->releaseHeldEndAt(0);
+                QTest::qWait(50);
+            }
+            client.session()->attachSession(nullptr);
+            QVERIFY2(!QTest::currentTestFailed(), rowName);
+            QVERIFY2(setup, rowName);
+            QVERIFY2(done, rowName);
+            QCOMPARE(state, expectState);
+            if (expectFailed) {
+                QVERIFY2(failed, rowName);
+            }
+            QCOMPARE(built, kind == 2 ? 2 : 1);
+            QCOMPARE(secondRuns, 0);
+            if (kind == 0) {
+                QCOMPARE(ends, 0);
+                QCOMPARE(protectedEnds, 0);
+            } else if (kind == 1 || kind == 2) {
+                QCOMPARE(ends, 0);
+                QCOMPARE(protectedEnds, 1);
+            } else if (kind == 3) {
+                QCOMPARE(ends, 1);
+                QCOMPARE(protectedEnds, 1);
+            } else if (kind == 6 || kind == 7) {
+                // Server sign-out and session reads: at most one End.
+                QVERIFY2(ends <= 1, rowName);
+                QCOMPARE(protectedEnds, 0);
+            } else {
+                QCOMPARE(ends, 1);
+                QCOMPARE(protectedEnds, 0);
+            }
+            if (kind >= 4) {
+                QVERIFY2(dismissGrew, rowName);
+            }
+        };
+        row("End question open, Waiting", false, 0, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "End question open, Waiting row");
+        row("End question open, Searching", true, 0, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "End question open, Searching row");
+        row("End unanswered, Waiting", false, 1, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "End unanswered, Waiting row");
+        row("End unanswered, Searching", true, 1, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "End unanswered, Searching row");
+        row("question after host answer, Searching", true, 2, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "question after host answer row");
+        row("confirmed End sent, Waiting", false, 3, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "confirmed End sent, Waiting row");
+        row("confirmed End sent, Searching", true, 3, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "confirmed End sent, Searching row");
+        row("time limit with question open, Waiting", false, 4, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "time limit, Waiting row");
+        row("time limit with question open, Searching", true, 4, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "time limit, Searching row");
+        row("player signs out, Waiting", false, 5, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "player signs out, Waiting row");
+        row("player signs out, Searching", true, 5, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "player signs out, Searching row");
+        row("server signs app out, Waiting", false, 6, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "server signs app out, Waiting row");
+        row("server signs app out, Searching", true, 6, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "server signs app out, Searching row");
+        row("session read ENDING, Waiting", false, 7, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "session read ENDING, Waiting row");
+        row("session read ENDING, Searching", true, 7, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "session read ENDING, Searching row");
+        row("session read COMPLETED, Waiting", false, 7, 1);
+        QVERIFY2(!QTest::currentTestFailed(), "session read COMPLETED, Waiting row");
+        row("session read COMPLETED, Searching", true, 7, 1);
+        QVERIFY2(!QTest::currentTestFailed(), "session read COMPLETED, Searching row");
+        row("newer Play, Waiting", false, 8, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "newer Play, Waiting row");
+        row("newer Play, Searching", true, 8, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "newer Play, Searching row");
+    }
+
+    // === END OF TESTS (Tasks 1 and 2) ===
     void aRetriedEndWithoutAPortTestIsRetriedWithoutTheKey()
     {
         // An End whose Play ran no port test, and an old outbox entry written before ADR-0104, both

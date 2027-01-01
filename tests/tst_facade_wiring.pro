@@ -36,6 +36,8 @@ win32 {
     INCLUDEPATH += $$PWD/../libs/windows/include $$PWD/../libs/windows/include/x64
     # advapi32: RegDeleteTreeW, the Velopack uninstall hook's HKCU key removal (velopack_updater.cpp).
     LIBS += -L$$PWD/../libs/windows/lib/x64 -lSDL2 -lcrypt32 -ladvapi32 -llibcrypto
+    # The test file has more sections than a default object file holds (C1128).
+    msvc: QMAKE_CXXFLAGS += /bigobj
 }
 
 # Plan 15 (Task 2): `seathub_client.cpp` now calls `SeatHubTelemetry::*` (`telemetry.h`), so this
