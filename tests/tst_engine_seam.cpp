@@ -43,6 +43,7 @@ public:
     void run(QWindow* window) override
     {
         runs.append(window);
+        gamepadQuitAtRun = qgetenv("NO_GAMEPAD_QUIT");
     }
 
     void interrupt() override
@@ -61,6 +62,7 @@ public:
 
     QList<QWindow*> runs;
     QList<SDL_Surface*> published;
+    QByteArray gamepadQuitAtRun;
     int interrupts = 0;
 };
 
@@ -408,6 +410,22 @@ private slots:
 
         lifecycle.interrupt();
         QCOMPARE(engine->interrupts, 1);
+    }
+
+    /// 999.6 #39: Start+Select+L1+R1 on a controller ends the picture unless `NO_GAMEPAD_QUIT` is
+    /// `1`. The engine reads it at each button press, so it has to be set by the time it runs.
+    void theControllerQuitIsOffBeforeTheEngineRuns()
+    {
+        qunsetenv("NO_GAMEPAD_QUIT");
+
+        SessionLifecycle lifecycle;
+        auto* engine = new FakeEngineSession;
+        lifecycle.attachSession(engine);
+
+        QVERIFY(lifecycle.start(nullptr));
+
+        QCOMPARE(engine->runs.size(), 1);
+        QCOMPARE(engine->gamepadQuitAtRun, QByteArray("1"));
     }
 
     void theHudPublisherReachesTheAttachedSession()
