@@ -726,6 +726,9 @@ public:
     /// Test seam: overrides `kSignedOutNoticeMs` (3 s, L9, `timing.md`, D-07) the notice shows for
     /// before this client signs out.
     void setSignedOutNoticeMs(int milliseconds);
+    /// Test seam: the wait after the first engine's control-stage failure and the bound on the
+    /// second start's search, in milliseconds.
+    void setSecondStartWaitsMs(int waitMs, int boundMs);
 
     /// Launch (CUST-08, D-06): reads the stored credential, confirms it with `GET /api/me`, and
     /// opens on Home. Called once by main.qml; further calls are ignored.
@@ -1317,6 +1320,10 @@ private:
     static constexpr int kReconnectQuestionRecheckMs = 1000;
     /// Last-resort cap on one replacement engine start (plan's 30 s startup allowance).
     static constexpr int kReconnectStartupBoundMs = 30000;
+    /// The wait after the first engine's control-stage failure and the bound on the second
+    /// start's search (`timing.md`: the existing 30 s pairing clock).
+    static constexpr int kSecondStartWaitMs = 3000;
+    static constexpr int kSecondStartBoundMs = 30000;
     void handleReconnectPairingCompleted(quint64 tag, const QString& clientUuid);
     void handleReconnectPairingFailed(quint64 tag, const SeatHubFailure& failure);
 
@@ -1467,6 +1474,27 @@ private:
     /// A failed start stays on screen when its engine closes or its End cannot be sent: only a
     /// player's own End of this attempt still goes Home.
     bool keepsShownStartFailure() const { return m_connectFailed && !m_endDispatchedForAttempt; }
+    /// Plan 270101-udp: the one second start after a control-stream stage failure before any
+    /// picture. The phase runs None -> Releasing -> Waiting -> Searching -> Spent.
+    enum class SecondStartPhase { None, Releasing, Waiting, Searching, Spent };
+    enum class SecondStartVerdict { Stop, Hold, Go };
+    struct SecondStartFacts
+    {
+        QString stage;
+        int errorCode = -1;
+        QString failingPorts;
+        PortTestResult portTest;
+    };
+    bool inSecondStartGap() const;
+    bool inSecondStartSearch() const;
+    SecondStartVerdict secondStartVerdict() const;
+    void onSecondStartTimer();
+    void startSecondStartTimer(int milliseconds);
+    void stopSecondStartTimer();
+    void resetSecondStart();
+    void showPreStreamStageFailure(const QString& stage, int errorCode, const QString& failingPorts,
+                                   const PortTestResult& portTest, int attempt);
+    void showSecondStartFailure(bool cancelSearch = true);
     /// Play with no access token: there is nothing to allocate a session with, so the engine
     /// lifecycle is asked to run and - with no host attached to stream from - fails closed.
     void beginLocalAttempt();
@@ -1987,6 +2015,12 @@ private:
     int m_reconnectWindowMs = seathub::STREAM_RECONNECT_WINDOW_SECONDS * 1000;
     int m_startupBoundMs = kReconnectStartupBoundMs;
     bool m_hostDeferredForQuestion = false;
+    SecondStartPhase m_secondStartPhase = SecondStartPhase::None;
+    SecondStartFacts m_secondStartFacts;
+    QString m_secondStartSessionId;
+    int m_secondStartWaitMs = kSecondStartWaitMs;
+    int m_secondStartBoundMs = kSecondStartBoundMs;
+    QTimer* m_secondStartTimer = nullptr;
     std::atomic<bool> m_runPictureShown{false};
     std::atomic<bool> m_quitBeforeCode{false};
     bool m_endQuestionOpenAtRunEnd = false;

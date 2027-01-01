@@ -768,6 +768,12 @@ SeatHubClient::SeatHubClient(QObject* parent)
     m_reconnectWindow->setSingleShot(true);
     connect(m_reconnectWindow, &QTimer::timeout, this, &SeatHubClient::finishLostStream);
 
+    // Plan 270101-udp: the wait after the first engine's control-stage failure and the second
+    // start's own search, one single-shot timer for both phases.
+    m_secondStartTimer = new QTimer(this);
+    m_secondStartTimer->setSingleShot(true);
+    connect(m_secondStartTimer, &QTimer::timeout, this, &SeatHubClient::onSecondStartTimer);
+
     m_startupBoundTimer = new QTimer(this);
     m_startupBoundTimer->setSingleShot(true);
     connect(m_startupBoundTimer, &QTimer::timeout, this, &SeatHubClient::abandonReconnectStartup);
@@ -1424,6 +1430,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
     cancelReconnect();
     m_lostEnd = LostStreamEnd();
     m_hostDeferredForQuestion = false;
+    resetSecondStart();
     m_horizonExpired = false;
     m_serverGraceDeadline = QDateTime();
     m_reconnectDeadlineLocal = QDateTime();
@@ -6192,11 +6199,6 @@ void SeatHubClient::handleStageFailed(const QString& stage, int errorCode, const
     const PortTestResult portTest = seathub::PortTestRelay::take();
     const QJsonObject portTestObject = portTestJson(portTest);
 
-    // D-11: the server sees exactly what the customer's screen is about to say, before liveness
-    // stops - the engine's own stage, its code and the ports it named, whether this failure is
-    // pre-stream or (rarely) mid-stream.
-    m_liveness->reportFailure(stage, errorCode, failingPorts, portTestObject);
-
     // ADR-0105: the port-test result and the engine failure, as closed tokens plus the integer
     // code, recorded for this Play and sent at once (a failure-class event).
     const bool midStream = m_appState == QLatin1String(kStateStreaming);
@@ -6209,11 +6211,30 @@ void SeatHubClient::handleStageFailed(const QString& stage, int errorCode, const
         midStream ? classForStreamError(errorCode) : classForEngineStageName(stage), errorCode));
     deliverEvidence();
 
+    // Plan 270101-udp: the control stream stage failed before any picture. One second start is
+    // allowed, and nothing about this failure (report, error, End) goes out until it is settled.
+    if (inControlPlaneSession() && m_secondStartPhase == SecondStartPhase::None
+        && secondStartVerdict() != SecondStartVerdict::Stop
+        && stage.compare(QLatin1String("Control stream establishment"), Qt::CaseInsensitive) == 0
+        && failingPorts.startsWith(QLatin1String("UDP ")) && errorCode != -1) {
+        m_lastFailedStep = QStringLiteral("engine_connect");
+        noteStepOutcome(m_lastFailedStep, QStringLiteral("failed"), QStringLiteral("control_start"),
+                        m_playElapsed.isValid() ? m_playElapsed.elapsed() : -1, 1);
+        m_secondStartFacts.stage = stage;
+        m_secondStartFacts.errorCode = errorCode;
+        m_secondStartFacts.failingPorts = failingPorts;
+        m_secondStartFacts.portTest = portTest;
+        m_secondStartSessionId = m_sessionId;
+        m_secondStartPhase = SecondStartPhase::Releasing;
+        return;
+    }
+
     // CR-02: the replacement engine failed while the rental's drop is still pending. Do not route
     // this through the connecting/error screen: the saved End and the pending try belong to the
     // facade's reconnect cleanup, which runs once when this engine is released.
     if (m_reconnect.state() != seathub::StreamReconnect::State::Idle
         || m_appState == QLatin1String(kStateReconnecting)) {
+        m_liveness->reportFailure(stage, errorCode, failingPorts, portTestObject);
         m_lastFailedStep = m_streamStarted ? QStringLiteral("stream")
                                            : QStringLiteral("engine_connect");
         noteStepOutcome(m_lastFailedStep, QStringLiteral("failed"), classForEngineStageName(stage),
@@ -6231,6 +6252,7 @@ void SeatHubClient::handleStageFailed(const QString& stage, int errorCode, const
     }
 
     if (m_appState == QLatin1String(kStateStreaming)) {
+        m_liveness->reportFailure(stage, errorCode, failingPorts, portTestObject);
         m_lastFailedStep = QStringLiteral("stream");
         noteStepOutcome(m_lastFailedStep, QStringLiteral("failed"),
                         classForStreamError(errorCode),
@@ -6240,10 +6262,24 @@ void SeatHubClient::handleStageFailed(const QString& stage, int errorCode, const
         raiseFailure(mapLaunchError(stage));
         return;
     }
+    // The second engine's own pre-stream failure: today's path with its own facts and attempt 2.
+    showPreStreamStageFailure(stage, errorCode, failingPorts, portTest,
+                              m_secondStartPhase == SecondStartPhase::Spent ? 2 : 1);
+}
+
+void SeatHubClient::showPreStreamStageFailure(const QString& stage, int errorCode,
+                                              const QString& failingPorts,
+                                              const PortTestResult& portTest, int attempt)
+{
+    const QJsonObject portTestObject = portTestJson(portTest);
+    // D-11: the server sees exactly what the customer's screen is about to say, before liveness
+    // stops - the engine's own stage, its code and the ports it named.
+    m_liveness->reportFailure(stage, errorCode, failingPorts, portTestObject);
+
     const QString stageClass = classForEngineStageName(stage);
     m_lastFailedStep = QStringLiteral("engine_connect");
     noteStepOutcome(m_lastFailedStep, QStringLiteral("failed"), stageClass,
-                    m_playElapsed.isValid() ? m_playElapsed.elapsed() : -1, 1);
+                    m_playElapsed.isValid() ? m_playElapsed.elapsed() : -1, attempt);
     finishPlay(QStringLiteral("stage_failed"), QStringLiteral("failed"), m_lastFailedStep, stageClass);
     // Before the stream started the customer is on the connecting view: it stopped there, at the stage
     // the engine was in, and says so in the deck's words rather than sending them to the error view.
@@ -6352,6 +6388,14 @@ void SeatHubClient::handleConnectionStarted()
     if (!replacementStart) {
         m_stepBeforeDrop = m_lastFailedStep;
         setAppState(QString::fromLatin1(kStateStreaming));
+    }
+
+    // Plan 270101-udp: the second start's own success line (client.md:282-287), first time only -
+    // a later reconnect after a drop keeps m_streamStarted true and writes nothing here.
+    if (m_secondStartPhase == SecondStartPhase::Spent && !m_streamStarted) {
+        noteStepOutcome(QStringLiteral("engine_connect"), QStringLiteral("ok"),
+                        QStringLiteral("control_start"),
+                        m_playElapsed.isValid() ? m_playElapsed.elapsed() : -1, 2);
     }
 
     // C1 (D-05): the stream started on this client's side. Try again must never treat this
@@ -6490,8 +6534,11 @@ void SeatHubClient::handleSessionFinished(int portTestResult)
     m_sessionCommandIds.clear();
 
     // Moonlight's own message for this stream, when held, is the only text (ADR-0091).
+    // Plan 270101-udp: the first engine's port-test failure is not raised while it is closing
+    // for the second start; the second start's own result decides what is shown.
     if (portTestResult != 0 && portTestResult != -1 && m_failure.isEmpty()
-        && m_engineEndMessage.isEmpty()) {
+        && m_engineEndMessage.isEmpty()
+        && m_secondStartPhase != SecondStartPhase::Releasing) {
         raiseFailure(mapPortTestFailure(portTestResult));
     }
 }
@@ -6548,6 +6595,31 @@ void SeatHubClient::handleReadyForDeletion()
             finishEndedStream(false);
         }
         return;
+    }
+    if (m_secondStartPhase == SecondStartPhase::Releasing) {
+        if (secondStartVerdict() == SecondStartVerdict::Stop) {
+            seathub::dismissEndChoice();
+        } else {
+            // Keep an engine that carries an open End question: its answer arrives through that
+            // engine (`handleEndChoiceAnswered()`, `endQuestionOpenAtRunEnd()`).
+            if (!seathub::endChoiceOpen()) {
+                releaseEngineSession();
+            }
+            m_engineSessionId.clear();
+            m_engineFailed = false;
+            m_lastFailureClass.clear();
+            m_lastFailedStep.clear();
+            // The run facts `startFoundStream()` resets for a new run (8430-8436).
+            m_lastTerminationCode.store(kNoTerminationCode, std::memory_order_relaxed);
+            m_runPictureShown.store(false, std::memory_order_relaxed);
+            m_quitBeforeCode.store(false, std::memory_order_relaxed);
+            m_endQuestionOpenAtRunEnd = false;
+            m_firstNativeFaultCode.store(kNoTerminationCode, std::memory_order_relaxed);
+            seathub::PortTestRelay::reset();
+            m_secondStartPhase = SecondStartPhase::Waiting;
+            startSecondStartTimer(m_secondStartWaitMs);
+            return;
+        }
     }
     if (engineEndedForThisAttempt && m_streamStarted && startReconnectIfLost()) {
         return;
@@ -7455,8 +7527,12 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
                          m_seatHold.value(QStringLiteral("reference")).toString());
     }
 
-    // The connecting stages are the session's own state, as the control plane reports it.
-    if (m_appState == QLatin1String(kStateConnecting)) {
+    // The connecting stages are the session's own state, as the control plane reports it. Not while
+    // the second start is in its gap: a poll read there must not move the stage.
+    if (m_appState == QLatin1String(kStateConnecting)
+        && m_secondStartPhase != SecondStartPhase::Releasing
+        && m_secondStartPhase != SecondStartPhase::Waiting
+        && m_secondStartPhase != SecondStartPhase::Searching) {
         advanceConnectStage(connectStageForState(session.state));
     }
 
@@ -8074,6 +8150,120 @@ void SeatHubClient::setSignedOutNoticeMs(int milliseconds)
     m_signedOutNoticeMs = qMax(1, milliseconds);
 }
 
+void SeatHubClient::setSecondStartWaitsMs(int waitMs, int boundMs)
+{
+    m_secondStartWaitMs = qMax(1, waitMs);
+    m_secondStartBoundMs = qMax(1, boundMs);
+}
+
+bool SeatHubClient::inSecondStartGap() const
+{
+    return m_secondStartPhase == SecondStartPhase::Releasing
+        || m_secondStartPhase == SecondStartPhase::Waiting
+        || m_secondStartPhase == SecondStartPhase::Searching;
+}
+
+bool SeatHubClient::inSecondStartSearch() const
+{
+    return m_secondStartPhase != SecondStartPhase::None
+        && m_reconnect.state() == seathub::StreamReconnect::State::Idle;
+}
+
+SeatHubClient::SecondStartVerdict SeatHubClient::secondStartVerdict() const
+{
+    if (m_appState != QLatin1String(kStateConnecting)) {
+        return SecondStartVerdict::Stop;
+    }
+    if (!m_secondStartSessionId.isEmpty() && m_sessionId != m_secondStartSessionId) {
+        return SecondStartVerdict::Stop;
+    }
+    if (m_connectFailed || m_streamStarted || m_cancelRequested || m_endStopRequested
+        || m_sessionEnded || m_horizonExpired || m_pendingSignedOutNotice || m_signedOutNotice) {
+        return SecondStartVerdict::Stop;
+    }
+    if (m_reconnect.state() != seathub::StreamReconnect::State::Idle) {
+        return SecondStartVerdict::Stop;
+    }
+    if (seathub::endChoiceOpen() || m_endReaskScheduled
+        || (m_endDispatchedForAttempt && !m_endStopRequested)) {
+        return SecondStartVerdict::Hold;
+    }
+    return SecondStartVerdict::Go;
+}
+
+void SeatHubClient::startSecondStartTimer(int milliseconds)
+{
+    m_secondStartTimer->start(qMax(1, milliseconds));
+}
+
+void SeatHubClient::stopSecondStartTimer()
+{
+    if (m_secondStartTimer) {
+        m_secondStartTimer->stop();
+    }
+}
+
+void SeatHubClient::resetSecondStart()
+{
+    m_secondStartPhase = SecondStartPhase::None;
+    m_secondStartFacts = SecondStartFacts();
+    m_secondStartSessionId.clear();
+    if (m_secondStartTimer) {
+        m_secondStartTimer->stop();
+    }
+}
+
+void SeatHubClient::onSecondStartTimer()
+{
+    if (m_secondStartPhase != SecondStartPhase::Waiting
+        && m_secondStartPhase != SecondStartPhase::Searching) {
+        return;
+    }
+    const SecondStartVerdict verdict = secondStartVerdict();
+    if (verdict == SecondStartVerdict::Stop) {
+        return;
+    }
+    if (verdict == SecondStartVerdict::Hold) {
+        if (m_secondStartPhase == SecondStartPhase::Searching) {
+            cancelPairingBeforeJournalClose(m_pairing);
+        }
+        m_secondStartPhase = SecondStartPhase::Waiting;
+        startSecondStartTimer(kReconnectQuestionRecheckMs);
+        return;
+    }
+    if (m_secondStartPhase == SecondStartPhase::Waiting) {
+        // The engine kept while the End question was open is no longer needed.
+        releaseEngineSession();
+        m_secondStartPhase = SecondStartPhase::Searching;
+        startSecondStartTimer(m_secondStartBoundMs);
+        const QString sessionId = m_secondStartSessionId;
+        onClientThread(m_pairing, [this, sessionId]() { m_pairing->startReconnect(sessionId, 0); });
+        return;
+    }
+    // Searching: the bound has passed without an answer.
+    showSecondStartFailure();
+}
+
+void SeatHubClient::showSecondStartFailure(bool cancelSearch)
+{
+    const bool firstEngineStillClosing = m_secondStartPhase == SecondStartPhase::Releasing;
+    // A running search stops before the failure shows, so nothing keeps asking the PC.
+    if (cancelSearch && m_secondStartPhase == SecondStartPhase::Searching) {
+        cancelPairingBeforeJournalClose(m_pairing);
+    }
+    m_secondStartPhase = SecondStartPhase::Spent;
+    stopSecondStartTimer();
+    // Again, because the Releasing branch cleared it for the new run.
+    m_engineFailed = true;
+    const SecondStartFacts facts = m_secondStartFacts;
+    showPreStreamStageFailure(facts.stage, facts.errorCode, facts.failingPorts, facts.portTest, 1);
+    if (!firstEngineStillClosing) {
+        // finishEndedStream() releases the engine and clears m_engineSessionId; the shown failure
+        // stays on Connecting (part 1's keepsShownStartFailure()) until a press.
+        finishEndedStream(true);
+    }
+}
+
 void SeatHubClient::handleSseRevoked()
 {
     startSignedOutSequence();
@@ -8278,6 +8468,18 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
     // way whether or not a poll happened to read READY first.
     advanceConnectStage(kStageStream);
 
+    // Plan 270101-udp: the answer to the second start's search counts only while nothing stopped it.
+    if (inSecondStartSearch()) {
+        const SecondStartVerdict verdict = secondStartVerdict();
+        if (verdict == SecondStartVerdict::Stop || m_secondStartPhase != SecondStartPhase::Searching) {
+            return;
+        }
+        if (verdict == SecondStartVerdict::Hold) {
+            m_secondStartPhase = SecondStartPhase::Waiting;
+            startSecondStartTimer(kReconnectQuestionRecheckMs);
+            return;
+        }
+    }
     // CUST-22 / ADR-0176 (R4 F1): the customer answered the question while connecting, and that
     // attempt's End is already on the wire. Starting the engine now would stream the session the
     // customer just ended.
@@ -8313,7 +8515,16 @@ void SeatHubClient::handlePairingCompleted(const QString& clientUuid)
     // The engine session is attached and about to start: connecting is now under way (D-11). Said
     // before the start, which blocks for the whole stream in production.
     m_liveness->setStage(QStringLiteral("connecting"));
+    if (m_secondStartPhase == SecondStartPhase::Searching) {
+        m_secondStartPhase = SecondStartPhase::Spent;
+        stopSecondStartTimer();
+    }
     if (!m_session->start(m_hostWindow)) {
+        if (m_secondStartPhase == SecondStartPhase::Spent) {
+            // The refused second start shows the first failure, not engine_prepare.
+            showSecondStartFailure();
+            return;
+        }
         m_engineSessionId.clear();
         const EngineLaunchReason launchReason = m_engineLaunchReason == EngineLaunchReason::Started
             ? EngineLaunchReason::StartRefused : m_engineLaunchReason;
@@ -8485,6 +8696,18 @@ void SeatHubClient::handleHostResolved(const QString& sessionId, const PairedHos
                                  "attached or has already ended:" << sessionId;
         return;
     }
+    if (inSecondStartSearch()) {
+        const SecondStartVerdict verdict = secondStartVerdict();
+        if (verdict == SecondStartVerdict::Stop || m_secondStartPhase != SecondStartPhase::Searching) {
+            return;
+        }
+        if (verdict == SecondStartVerdict::Hold) {
+            // Drop it and keep the attached engine: the open question may belong to it.
+            m_secondStartPhase = SecondStartPhase::Waiting;
+            startSecondStartTimer(kReconnectQuestionRecheckMs);
+            return;
+        }
+    }
     if (m_streamStarted && m_reconnect.state() != seathub::StreamReconnect::State::Waiting) {
         // A try that was given up: build no engine for it.
         return;
@@ -8628,6 +8851,21 @@ void SeatHubClient::handlePairingFailed(const SeatHubFailure& failure)
     // read by the next Play's first pairing result.
     const PairingHandshakeResult classification = m_pairingClassification;
     m_pairingClassification = PairingHandshakeResult();
+
+    if (inSecondStartSearch()) {
+        const SecondStartVerdict verdict = secondStartVerdict();
+        if (verdict == SecondStartVerdict::Stop || m_secondStartPhase != SecondStartPhase::Searching) {
+            return;
+        }
+        if (verdict == SecondStartVerdict::Hold) {
+            m_secondStartPhase = SecondStartPhase::Waiting;
+            startSecondStartTimer(kReconnectQuestionRecheckMs);
+            return;
+        }
+        // Go: the refused second start shows the first failure, not this one.
+        showSecondStartFailure(false);
+        return;
+    }
 
     if (m_cancelRequested) {
         // 08-62 (W-3): a failure while the strict Cancel is unanswered is kept for this attempt.
