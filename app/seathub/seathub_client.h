@@ -1103,6 +1103,11 @@ private:
     /// 08-17 / B7: the one strict-Cancel journal-and-send path shared by `cancelConnecting()` and
     /// `confirmBootCancel()`; only the validated boot confirmation passes the marker as true.
     void sendStrictCancel(QWindow* owner, const QString& sessionId, bool bootCancelMinimumDisclosed);
+    /// What the attached attempt does with a `Confirmed` or `CancelLostToActive` answer, whether it
+    /// answered the button's own Cancel or the outbox's repeat of it. It acts once: after a
+    /// confirmation every later answer for the same attempt changes nothing.
+    void applyStrictCancelAnswer(QWindow* owner, const QString& sessionId,
+                                 ControlPlaneClient::CancelOutcome outcome);
     /// ADR-0187: apply one account frame's hold (from SSE or the fallback GET) and emit only on a
     /// change. Empty `holdId` clears the hold, which is how an ended or expired hold leaves Home.
     void applyReturnHold(const ReturnHoldInfo& hold);
@@ -1152,6 +1157,14 @@ private:
     void resetProfileData();
     void readTotals();
     void readAccount();
+    /// True when Play or Resume must wait: the account is not known yet and a saved End or Cancel
+    /// may belong to it. Reads the account and shows Home's ending state until that read answers.
+    bool waitForAccountBeforeStart();
+    /// The account read `waitForAccountBeforeStart()` was waiting for has answered: Home is ready
+    /// again, or stays ending while this account still has something unanswered.
+    void settleAccountWait();
+    /// An End given before the account was known takes the account of the same sign-in.
+    void adoptUnownedEnd();
     /// L5, D-06: the 10 s fallback `GET /api/account-state` read while the account push channel
     /// is paused. Its own 401 starts the D-07 signed-out sequence (`timing.md` L9), never an
     /// immediate sign-out.
@@ -1774,6 +1787,14 @@ private:
     /// the tap and the `/cancel` confirmation both reach for the same engine; this keeps the stop
     /// at one interrupt for the attempt. Reset by `beginSession()`.
     bool m_cancelStopRequested = false;
+    /// What the engine reports now belongs to an attempt the customer cancelled. Still true after
+    /// a repeated Cancel met a live session: this app stopped that engine, so its late answers are
+    /// neither a stream, a failure nor the answer to the End question that is open.
+    bool engineOfCancelledAttempt() const { return m_cancelRequested || m_cancelStopRequested; }
+    /// The server confirmed this attempt's Cancel and it was acted on. The button's request and the
+    /// outbox's repeat can both be answered; the later answer must not touch the screen again.
+    /// Reset by `beginSession()`.
+    bool m_cancelConfirmed = false;
     /// The session whose engine this client started, recorded immediately before
     /// `m_session->start` and cleared when the start is refused (DEF-02). An engine end is
     /// attributed to an attempt only while this still equals `m_sessionId`; a newer attempt
@@ -2098,6 +2119,10 @@ private:
     /// is cleared by this End's own 2xx/404 answer or the session's terminal teardown result.
     QString m_unconfirmedEndSessionId;
     QString m_unconfirmedEndAccountId;
+    /// The sign-in this End was given under, so an End without an account is never given to another.
+    quint64 m_unconfirmedEndAuthEpoch = 0;
+    /// A Play or Resume press is waiting for the account read (`waitForAccountBeforeStart()`).
+    bool m_waitingForAccount = false;
     bool m_unconfirmedEndFailed = false;
     EndReport m_unconfirmedEndReport;
     EndDelivery m_unconfirmedEndDelivery = EndDelivery::Legacy;

@@ -81,7 +81,8 @@ public:
     };
 
     /// Write (or overwrite) the entry for `sessionId`. Called before the first End POST. Returns
-    /// false only when the file could not be written - the caller still sends, but has no durable
+    /// false when the file could not be written, or when `accountId` is blank: no drain could ever
+    /// send a record that names no account. The caller still sends, but has no durable
     /// record, so it must keep Home unconfirmed and must not report the End as saved: a failure of
     /// the send then reaches the customer through the ordinary failure screen, never a ready Home.
     ///
@@ -150,6 +151,10 @@ public:
 
     /// Every strict-Cancel record queued for `accountId`, oldest filename first.
     QList<CancelEntry> cancelEntriesForAccount(const QString& accountId) const;
+
+    /// True when any End or strict-Cancel record is on disk, whichever account it belongs to. For
+    /// the moment before the signed-in account is known, when nobody can say whose record it is.
+    bool hasAnyRecord() const;
 
 private:
     QString pathFor(const QString& sessionId) const;

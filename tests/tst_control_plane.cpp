@@ -4017,6 +4017,22 @@ private slots:
         QCOMPARE(captured.statusCode, 0);
     }
 
+    // v3.1 lane 6, A35: a record without an account matches no sign-in and would never be sent.
+    void anEndWithoutAnAccountIsNotStored()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        EndReport stop;
+        stop.hasHold = true;
+        for (const EndDelivery delivery : { EndDelivery::Legacy, EndDelivery::Protected,
+                                            EndDelivery::Active, EndDelivery::WaitingRelease }) {
+            QVERIFY(!outbox.put(QStringLiteral("s-none"), QString(), false, stop, delivery));
+        }
+        QVERIFY(QDir(dir.path()).entryList(QDir::Files).isEmpty());
+        QVERIFY(!outbox.hasQueued(QStringLiteral("s-none")));
+    }
+
     // --- 08-17 (contract 3.65.0, B7): the disclosed boot Cancel marker -----------------------
 
     // The strict-Cancel journal carries the boot indicator only when it was explicitly recorded:

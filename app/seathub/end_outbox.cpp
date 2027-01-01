@@ -347,10 +347,30 @@ QList<EndOutbox::CancelEntry> EndOutbox::cancelEntriesForAccount(const QString& 
     return entries;
 }
 
+bool EndOutbox::hasAnyRecord() const
+{
+    QMutexLocker locker(&m_mutex);
+    const QDir root(m_directory);
+    if (!root.entryList({QStringLiteral("*.json"), QStringLiteral("*.protected"),
+                         QStringLiteral("*.waiting-release")},
+                        QDir::Files).isEmpty()) {
+        return true;
+    }
+    const QDir cancels(root.filePath(QStringLiteral("cancel")));
+    const QStringList accounts = cancels.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString& account : accounts) {
+        if (!QDir(cancels.filePath(account))
+                 .entryList({QStringLiteral("*.json")}, QDir::Files).isEmpty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool EndOutbox::put(const QString& sessionId, const QString& accountId, bool failed,
                     const EndReport& report, EndDelivery delivery, Entry* written)
 {
-    if (sessionId.isEmpty()) {
+    if (sessionId.isEmpty() || accountId.isEmpty()) {
         return false;
     }
 
