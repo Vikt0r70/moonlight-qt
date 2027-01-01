@@ -144,17 +144,16 @@ void HudOverlay::beginSession()
     m_compositor.setStartHintMinutes(-1);
     m_sessionActive.store(true);
 
-    // The window-size event watch (D-14): a best-effort improvement over `tick()`'s own
-    // `SDL_GetWindowSize()` fallback (`syncCompositorWindowSize()`), never required for
-    // correctness - only for how soon a resize reaches the compositor's own sizing.
+    // The window-size event watch (D-14): the only way the compositor learns the stream window's
+    // size. `connectionStarted` is handled before the engine creates that window, so its "shown"
+    // event gives the first size and the size events keep it current.
     if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
         SDL_AddEventWatch(&HudOverlay::watchEvents, this);
         m_watchingEvents = true;
     }
     else {
-        qCWarning(seathubHud) << "SDL's events subsystem is not initialised, so Time left's size"
-                                 " can only follow the tick's own fallback poll, not window-resize"
-                                 " events";
+        qCWarning(seathubHud) << "SDL's events subsystem is not initialised, so Time left is drawn"
+                                 " for the default window size";
     }
 
     // SDL's timer thread, not a QTimer: the streaming loop suspends Qt processing for the whole
@@ -280,28 +279,6 @@ qint64 HudOverlay::creditMinutes() const
     return m_credit;
 }
 
-void HudOverlay::syncCompositorWindowSize()
-{
-    // See this method's own header comment: the fallback path, for whenever nothing has told the
-    // compositor yet. The focused SDL window is the stream window (nothing else in the process is
-    // an SDL window while streaming), the same `SDL_GetWindowSize` the D3D11 renderer sizes its
-    // swapchain from.
-    SDL_Window* window = SDL_GetKeyboardFocus();
-    if (window == nullptr) {
-        window = SDL_GetMouseFocus();
-    }
-    if (window == nullptr) {
-        return;
-    }
-
-    int w = 0;
-    int h = 0;
-    SDL_GetWindowSize(window, &w, &h);
-    if (w > 0 && h > 0) {
-        m_compositor.setWindowSize(w, h);
-    }
-}
-
 void HudOverlay::tick()
 {
     if (!m_sessionActive.load()) {
@@ -309,11 +286,6 @@ void HudOverlay::tick()
     }
 
     const qint64 now = nowMs();
-
-    // D-14: kept current every tick, ahead of the compositor's own read below - `watchEvents()`'s
-    // window-size branch is the preferred, event-driven path and normally keeps this current
-    // already; this call is the fallback for whenever nothing has told the compositor yet.
-    syncCompositorWindowSize();
 
     // D-11: the Reminder window closes on the monotonic tick, not on the next fresh read - a
     // customer whose balance stops changing (no further liveness read arrives, or it repeats the
@@ -347,14 +319,26 @@ Uint32 SDLCALL HudOverlay::onTimer(Uint32, void* param)
 int SDLCALL HudOverlay::watchEvents(void* userdata, SDL_Event* event)
 {
     auto* self = static_cast<HudOverlay*>(userdata);
-    if (event->type == SDL_WINDOWEVENT
-        && (event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED
-            || event->window.event == SDL_WINDOWEVENT_RESIZED)) {
-        // D-14: the compositor's own window size, learned on the correct thread (the event watch
-        // runs synchronously from whichever thread pumps SDL's event queue, never the engine's
-        // decoder thread the compositor's own `rasterizeInstance()` must query nothing from).
-        if (event->window.data1 > 0 && event->window.data2 > 0) {
-            self->m_compositor.setWindowSize(event->window.data1, event->window.data2);
+    if (event->type == SDL_WINDOWEVENT) {
+        // D-14: the compositor's own window size, learned on the thread that sends the window
+        // event (the event watch runs synchronously there) and only stored. The timer thread asks
+        // no window anything: the stream thread can destroy it at any moment.
+        int w = 0;
+        int h = 0;
+        if (event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED
+            || event->window.event == SDL_WINDOWEVENT_RESIZED) {
+            w = event->window.data1;
+            h = event->window.data2;
+        }
+        else if (event->window.event == SDL_WINDOWEVENT_SHOWN) {
+            // The first size. "Shown" carries none, so the window is asked, here and only here.
+            SDL_Window* window = SDL_GetWindowFromID(event->window.windowID);
+            if (window != nullptr) {
+                SDL_GetWindowSize(window, &w, &h);
+            }
+        }
+        if (w > 0 && h > 0) {
+            self->m_compositor.setWindowSize(w, h);
         }
     }
 

@@ -149,16 +149,11 @@ private:
     void publishNow();
     void hidePublished();
     qint64 nowMs() const;
-    /// D-14: keeps the compositor's own window size current. `watchEvents()`'s window-size branch
-    /// below is the preferred, event-driven path (the correct thread, no query needed); this is
-    /// the fallback for whenever nothing has told the compositor yet - a session's first tick,
-    /// before any resize, or a window that never took focus. `SDL_GetWindowSize()` on the SDL
-    /// thread only (never from the compositor's own `rasterizeInstance()`, which runs on the
-    /// engine's decoder thread and must query nothing - `osd_compositor.h`'s own header comment,
-    /// Pitfall 11).
-    void syncCompositorWindowSize();
-
     static Uint32 SDLCALL onTimer(Uint32 interval, void* param);
+    /// D-14: keeps the compositor's own window size current, from the stream window's "shown"
+    /// and size events. It is the one place a window is asked its size: `tick()` runs on SDL's
+    /// timer thread and uses what was stored, and `rasterizeInstance()` on the decoder thread
+    /// queries nothing (`osd_compositor.h`'s own header comment, Pitfall 11).
     static int SDLCALL watchEvents(void* userdata, SDL_Event* event);
 
     Clock m_clock;

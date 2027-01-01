@@ -205,9 +205,7 @@ bool OverlayManager::updateOverlaySurface(OverlayType type, SDL_Surface* surface
 
     // Deliberately NOT setOverlayTextUpdated()/notifyOverlayUpdated(): those rasterise the
     // text field and would publish a text surface over the bitmap set one line above.
-    if (m_Renderer != nullptr) {
-        m_Renderer->notifyOverlayUpdated(type);
-    }
+    notifyRenderer(type);
 
     return true;
 }
@@ -278,7 +276,21 @@ SDL_Color OverlayManager::getOverlayColor(OverlayType type)
 
 void OverlayManager::setOverlayRenderer(IOverlayRenderer* renderer)
 {
+    // SeatHub: D-28 exception, see FORK-CHANGES.md. Waits for a notification that is running in
+    // the old renderer (the header has the contract).
+    std::lock_guard<std::mutex> lock(m_RendererLock);
     m_Renderer = renderer;
+}
+
+// SeatHub: D-28 exception, see FORK-CHANGES.md. The only place a renderer is notified. The pointer
+// is read here, under the lock, because a decoder reset may have detached the renderer while the
+// caller was still drawing.
+void OverlayManager::notifyRenderer(OverlayType type)
+{
+    std::lock_guard<std::mutex> lock(m_RendererLock);
+    if (m_Renderer != nullptr) {
+        m_Renderer->notifyOverlayUpdated(type);
+    }
 }
 
 // SeatHub: D-28 exception, see FORK-CHANGES.md and ADR-0045.
@@ -306,15 +318,18 @@ void OverlayManager::reassertPublishedSurface(OverlayType type)
         SDL_FreeSurface(oldSurface);
     }
 
-    if (m_Renderer != nullptr) {
-        m_Renderer->notifyOverlayUpdated(type);
-    }
+    notifyRenderer(type);
 }
 
 void OverlayManager::notifyOverlayUpdated(OverlayType type)
 {
-    if (m_Renderer == nullptr) {
-        return;
+    // SeatHub: D-28 exception, see FORK-CHANGES.md. With no renderer there is nothing to draw
+    // for. The lock is released before any drawing; notifyRenderer() looks again.
+    {
+        std::lock_guard<std::mutex> lock(m_RendererLock);
+        if (m_Renderer == nullptr) {
+            return;
+        }
     }
 
     // SeatHub: D-28 exception (ADR-0045 amendment, 2026-09-26), see FORK-CHANGES.md.
@@ -346,7 +361,7 @@ void OverlayManager::notifyOverlayUpdated(OverlayType type)
         }
 
         SDL_AtomicSetPtr((void**)&m_Overlays[type].surface, s);
-        m_Renderer->notifyOverlayUpdated(type);
+        notifyRenderer(type);
         return;
     }
 
@@ -426,5 +441,5 @@ void OverlayManager::notifyOverlayUpdated(OverlayType type)
     }
 
     // Notify the renderer
-    m_Renderer->notifyOverlayUpdated(type);
+    notifyRenderer(type);
 }

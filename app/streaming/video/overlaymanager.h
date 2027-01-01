@@ -7,6 +7,8 @@
 #include <SDL.h>
 #include <SDL_ttf.h>
 
+#include <mutex>
+
 namespace Overlay {
 
 enum OverlayType {
@@ -151,11 +153,17 @@ public:
     // the SDL_ttf fallback path.
     void setTextRasterizer(TextRasterizer rasterizer, void* context);
 
+    // SeatHub: D-28 exception, see FORK-CHANGES.md. Returns only once no thread is inside the
+    // previous renderer's `notifyOverlayUpdated()`, so the caller may delete that renderer. A
+    // renderer must therefore not call this, or anything here that publishes, from inside its
+    // notification: the lock is not recursive.
     void setOverlayRenderer(IOverlayRenderer* renderer);
 
 private:
     void notifyOverlayUpdated(OverlayType type);
     void reassertPublishedSurface(OverlayType type);
+    // SeatHub: D-28 exception, see FORK-CHANGES.md.
+    void notifyRenderer(OverlayType type);
 
     struct {
         bool enabled;
@@ -181,6 +189,9 @@ private:
         SDL_Surface* seatHubSurface;
     } m_Overlays[OverlayMax];
     IOverlayRenderer* m_Renderer;
+    // SeatHub: D-28 exception, see FORK-CHANGES.md. Guards `m_Renderer`, and is held while the
+    // renderer is being notified. Never held while a bitmap or text is drawn.
+    std::mutex m_RendererLock;
     QByteArray m_FontData;
 
     // SeatHub: D-28 exception, see FORK-CHANGES.md. CUST-17/D-23: the OverlayDebug line filter -
