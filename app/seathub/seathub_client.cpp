@@ -1136,6 +1136,9 @@ SeatHubClient::SeatHubClient(QObject* parent)
     // handler and not to `raiseFailure`, because ending a working stream over an undelivered
     // heartbeat is the failure mode this connection exists to prevent.
     connect(m_liveness, &LivenessTimer::livenessWarning, this, &SeatHubClient::onLivenessWarning);
+    // The pairing poll has stopped once the picture is up, so the answer to the liveness report is
+    // what tells this client that the server ended the rental or extended its time.
+    connect(m_liveness, &LivenessTimer::sessionAnswered, this, &SeatHubClient::handleLivenessAnswer);
 
     // CUST-15: the balance the liveness report's own wallet read produced. To the HUD it goes
     // straight from the network thread - a queued hop to this thread would wait out the whole
@@ -7946,6 +7949,31 @@ void SeatHubClient::onLivenessWarning()
     // session continues and the timer keeps retrying. Ending it here would turn a control-plane
     // outage into a customer-visible one.
     qCWarning(seathubClient) << "liveness grace window elapsed; session continues (D-33)";
+}
+
+void SeatHubClient::handleLivenessAnswer(const SessionInfo& session)
+{
+    if (session.id.isEmpty() || session.id != m_sessionId) {
+        return;
+    }
+    if (m_appState != QLatin1String(kStateStreaming)
+        && m_appState != QLatin1String(kStateReconnecting)) {
+        return;
+    }
+    // An answer already on its way when the rental ended must not stop the engine a second time.
+    if (m_sessionEnded || m_horizonExpired) {
+        return;
+    }
+
+    if (session.isTerminal()) {
+        handleSessionState(session);
+        return;
+    }
+    // An unreadable time would disarm the local stop, so only a valid one replaces it (D-33).
+    if (session.state == QLatin1String("ACTIVE")
+        && QDateTime::fromString(session.authorizedThrough, Qt::ISODate).isValid()) {
+        m_horizon->arm(session.authorizedThrough);
+    }
 }
 
 // ---------------------------------------------------------------------------

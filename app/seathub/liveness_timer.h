@@ -145,6 +145,9 @@ signals:
     void runningChanged();
     /// A report was accepted.
     void livenessReported();
+    /// The session the server answered an accepted report with. Never emitted for a failed report or
+    /// for an answer that is not a session.
+    void sessionAnswered(const SessionInfo& session);
     /// A report failed; `consecutiveFailures` is a count, not a verdict.
     void livenessFailed(int consecutiveFailures);
     /// The grace window elapsed with no success. NON-FATAL by contract: the stream keeps

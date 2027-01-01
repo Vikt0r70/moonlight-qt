@@ -938,6 +938,8 @@ private slots:
     // D-33: the only locally enforced end. Liveness failure is not one (see `onLivenessWarning`).
     void handleHorizonReached();
     void onLivenessWarning();
+    /// The session a liveness report was answered with, while a picture is up or being reconnected.
+    void handleLivenessAnswer(const SessionInfo& session);
     /// `finalSession` is the terminal read teardown ended on: the source of the end reason Home shows.
     /// `sessionId` is the session the teardown ran for. One that is no longer the attached session
     /// is a late step of an ended session and acts on nothing (UD-04 R06). `token` is the End intent

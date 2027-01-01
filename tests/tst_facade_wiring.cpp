@@ -1035,6 +1035,15 @@ public:
         m_sessionReadStatus = status;
     }
 
+    /// What `POST /api/sessions/{id}/liveness` answers. The default is a session under another id.
+    void answerLiveness(int status, const QByteArray& body = QByteArray())
+    {
+        QMutexLocker lock(&m_mutex);
+        m_livenessStatus = status;
+        m_livenessBody = body;
+        m_livenessCustom = true;
+    }
+
     /// What a profile list route answers for the page at `cursor` (empty for the first page). `path` is
     /// the route (`/api/sessions`, `/api/wallet/history`, `/api/topup-notices`). Status 0 is a
     /// transport failure. A page nobody answered for is an empty last page.
@@ -1425,6 +1434,12 @@ protected:
         if (path.endsWith(QLatin1String("/evidence"))) {
             return new FakeReply(evidenceStatus, evidenceBody, this);
         }
+        if (path.endsWith(QLatin1String("/liveness"))) {
+            QMutexLocker lock(&m_mutex);
+            if (m_livenessCustom) {
+                return new FakeReply(m_livenessStatus, m_livenessBody, this);
+            }
+        }
         if (path.endsWith(QLatin1String("/quality"))) {
             return new FakeReply(qualityStatus, qualityBody, this, qualityDelay);
         }
@@ -1688,6 +1703,9 @@ private:
     bool m_pairingCustom = false;
     QByteArray m_sessionBody;
     int m_sessionReadStatus = 200;
+    int m_livenessStatus = 200;
+    QByteArray m_livenessBody;
+    bool m_livenessCustom = false;
     int m_endStatus = 200;
     int m_endDelay = 0;
     QByteArray m_endBody = QByteArrayLiteral("{\"status\":true}");
@@ -2751,6 +2769,63 @@ private:
     QByteArray lastProtectedEndBody() const
     {
         return m_fake->bodyFor(QStringLiteral("/api/sessions/s-live/end-before-stream"));
+    }
+
+    /// The answers to the liveness reports, counted on the network thread. Declare it before the client.
+    struct LivenessAnswers
+    {
+        std::atomic<int> count{0};
+        std::atomic<bool> warned{false};
+    };
+
+    static void countLivenessAnswers(SeatHubClient& client, LivenessAnswers& answers)
+    {
+        connect(client.liveness(), &LivenessTimer::livenessReported, &client,
+                [&answers]() { ++answers.count; }, Qt::DirectConnection);
+        connect(client.liveness(), &LivenessTimer::livenessFailed, &client,
+                [&answers]() { ++answers.count; }, Qt::DirectConnection);
+        connect(client.liveness(), &LivenessTimer::livenessWarning, &client,
+                [&answers]() { answers.warned = true; }, Qt::DirectConnection);
+    }
+
+    /// Sends `reports` liveness reports and waits, without this thread's event loop, until every
+    /// report sent so far is answered. The facade has not seen those answers yet when this returns.
+    bool reportAndWait(SeatHubClient& client, LivenessAnswers& answers, int reports = 1)
+    {
+        LivenessTimer* liveness = client.liveness();
+        QMetaObject::invokeMethod(liveness, [liveness, reports]() {
+            for (int i = 0; i < reports; ++i) {
+                liveness->tick();
+            }
+        }, Qt::BlockingQueuedConnection);
+        return waitWithoutTheEventLoop([&]() {
+            return answers.count.load() == m_fake->countOfPathEndingWith(QStringLiteral("/liveness"));
+        });
+    }
+
+    static QByteArray livenessBody(const QString& state, const QString& id = QStringLiteral("s-live"),
+                                   const QDateTime& authorizedThrough = QDateTime())
+    {
+        QJsonObject body;
+        body.insert(QStringLiteral("id"), id);
+        body.insert(QStringLiteral("state"), state);
+        body.insert(QStringLiteral("quality_profile"), QStringLiteral("1080p60"));
+        body.insert(QStringLiteral("minutes_billed"), 0);
+        body.insert(QStringLiteral("reconnect_count"), 0);
+        body.insert(QStringLiteral("requested_at"), QStringLiteral("2026-09-19T00:00:00Z"));
+        if (authorizedThrough.isValid()) {
+            body.insert(QStringLiteral("authorized_through"),
+                        authorizedThrough.toUTC().toString(Qt::ISODateWithMs));
+        }
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    }
+
+    /// The session read that gives the running stream its first time limit.
+    static void authorizeThrough(SeatHubClient& client, const QDateTime& until)
+    {
+        SessionInfo info = sessionIn(QStringLiteral("ACTIVE"), QStringLiteral("s-live"));
+        info.authorizedThrough = until.toUTC().toString(Qt::ISODateWithMs);
+        report(client, info);
     }
 
     /// Lets the event loop run once without waiting for an engine.
@@ -16976,6 +17051,33 @@ private slots:
         QVERIFY(rig.engine(1)->interrupts.load() >= 1);
     }
 
+    void aFailedRentalInTheLivenessAnswerEndsTheReconnectTryOnce()
+    {
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        armTheReconnectAnswer();
+        bool answered = false;
+        rig.engine(1)->duringRun = [&]() {
+            // The server ended the rental while the replacement engine is starting.
+            m_fake->answerLiveness(200, livenessBody(QStringLiteral("FAILED")));
+            answered = reportAndWait(client, answers, 2);
+            letTheQueueRun();
+            emit rig.engine(1)->sessionFinished(0);
+            emit rig.engine(1)->readyForDeletion();
+        };
+        loseTheStream(rig.engine(0), -1);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 10000);
+        QVERIFY(answered);
+        QCOMPARE(rig.engine(1)->interrupts.load(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
+        QCOMPARE(endRequests(), 0);
+        QCOMPARE(rig.built, 2);
+    }
+
     void aSignOutDuringTheReplacementStartDoesNotReturnToPlay()
     {
         ReconnectRig rig;
@@ -17054,6 +17156,132 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!savedEndOnDisk(), 5000);
         letTheQueueRun();
         QCOMPARE(endRequests(), 1);
+    }
+
+    // --- the picture ends with the rental: the answer to a liveness report ------------------------
+
+    void aFailedRentalInTheLivenessAnswerClosesThePicture()
+    {
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerLiveness(200, livenessBody(QStringLiteral("FAILED")));
+        // Two answers wait for the facade at once; the picture is stopped for the first only.
+        QVERIFY(reportAndWait(client, answers, 2));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine(0)->interrupts.load(), 1, 5000);
+        letTheQueueRun();
+        QCOMPARE(rig.engine(0)->interrupts.load(), 1);
+        emit rig.engine(0)->sessionFinished(0);
+        emit rig.engine(0)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QCOMPARE(rig.built, 1);
+    }
+
+    void anErrorAnswerNeverClosesThePicture_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::newRow("500") << 500;
+        QTest::newRow("404") << 404;
+        QTest::newRow("no connection") << 0;
+    }
+
+    void anErrorAnswerNeverClosesThePicture()
+    {
+        QFETCH(int, status);
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        // The body names an ended rental, so only the failed answer can keep the picture.
+        m_fake->answerLiveness(status, livenessBody(QStringLiteral("FAILED")));
+        QVERIFY(reportAndWait(client, answers, 2));
+        letTheQueueRun();
+        QCOMPARE(rig.engine(0)->interrupts.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+    }
+
+    void anAnswerForAnEarlierRentalIsIgnored()
+    {
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerLiveness(200, livenessBody(QStringLiteral("COMPLETED"),
+                                                 QStringLiteral("s-earlier")));
+        QVERIFY(reportAndWait(client, answers));
+        letTheQueueRun();
+        QCOMPARE(rig.engine(0)->interrupts.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+    }
+
+    void anEndingAnswerDoesNotCloseThePicture()
+    {
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerLiveness(200, livenessBody(QStringLiteral("ENDING")));
+        QVERIFY(reportAndWait(client, answers));
+        letTheQueueRun();
+        QCOMPARE(rig.engine(0)->interrupts.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+    }
+
+    void aLaterAuthorizedThroughKeepsThePicture()
+    {
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        const QDateTime first = QDateTime::currentDateTimeUtc().addMSecs(3000);
+        authorizeThrough(client, first);
+        m_fake->answerLiveness(200, livenessBody(QStringLiteral("ACTIVE"), QStringLiteral("s-live"),
+                                                 first.addSecs(3600)));
+        QVERIFY(reportAndWait(client, answers));
+        letTheQueueRun();
+        QVERIFY2(QDateTime::currentDateTimeUtc() < first, "the answer came after the first time");
+        QTest::qWait(int(QDateTime::currentDateTimeUtc().msecsTo(first)) + 700);
+        QCOMPARE(rig.engine(0)->interrupts.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+    }
+
+    void withoutTheServerThePictureEndsAtAuthorizedThrough()
+    {
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        client.liveness()->setIntervalMs(100);
+        client.liveness()->setGraceMs(300);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        const QDateTime until = QDateTime::currentDateTimeUtc().addMSecs(3000);
+        authorizeThrough(client, until);
+        m_fake->answerWallet(0, QByteArray());
+        m_fake->answerLiveness(0);
+
+        QTRY_VERIFY_WITH_TIMEOUT(answers.warned.load(), 2500);
+        letTheQueueRun();
+        QCOMPARE(rig.engine(0)->interrupts.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine(0)->interrupts.load(), 1, 10000);
+        QVERIFY(QDateTime::currentDateTimeUtc() >= until);
+        emit rig.engine(0)->sessionFinished(0);
+        emit rig.engine(0)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QCOMPARE(rig.engine(0)->interrupts.load(), 1);
     }
 
     void aQuitEventLoggedFirstIsNotReconnected()

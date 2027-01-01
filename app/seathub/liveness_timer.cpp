@@ -426,6 +426,10 @@ void LivenessTimer::handleResult(const ControlPlaneResult& result)
         m_consecutiveFailures = 0;
         m_warned = false;
         emit livenessReported();
+        SessionInfo session;
+        if (SessionInfo::parse(result.body, &session)) {
+            emit sessionAnswered(session);
+        }
         return;
     }
 

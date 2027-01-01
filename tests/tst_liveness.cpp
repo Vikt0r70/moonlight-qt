@@ -546,6 +546,64 @@ private slots:
         QCOMPARE(fake->calls, callsAtStop);
     }
 
+    // --- the answer to a report carries the session ------------------------------------------
+
+    void aGoodAnswerIsHandedOn()
+    {
+        LivenessTimer timer;
+        auto* client = new ControlPlaneClient(&timer);
+        auto* fake = new FakeNetworkAccessManager;
+        fake->body = sessionBody();
+        client->setNetworkAccessManager(fake);
+        timer.setControlPlane(client);
+        timer.setIntervalMs(100000);
+        QSignalSpy reported(&timer, &LivenessTimer::livenessReported);
+        QSignalSpy answered(&timer, &LivenessTimer::sessionAnswered);
+
+        timer.start(QString::fromLatin1(kSessionId));
+
+        QTRY_COMPARE(reported.count(), 1);
+        QCOMPARE(answered.count(), 1);
+        const SessionInfo session = qvariant_cast<SessionInfo>(answered.at(0).at(0));
+        QCOMPARE(session.id, QString::fromLatin1(kSessionId));
+        QCOMPARE(session.state, QStringLiteral("ACTIVE"));
+        QCOMPARE(session.authorizedThrough, QStringLiteral("2026-09-19T02:00:00Z"));
+    }
+
+    void anErrorOrUnreadableAnswerIsNotHandedOn_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        // The error rows carry a whole session, so only their status can keep it back.
+        QTest::newRow("404") << 404 << sessionBody();
+        QTest::newRow("500") << 500 << sessionBody();
+        QTest::newRow("no connection") << 0 << QByteArray();
+        QTest::newRow("200 with broken JSON") << 200 << QByteArrayLiteral("{\"id\":\"aaaa");
+        QTest::newRow("200 that is not a session") << 200 << QByteArrayLiteral("{\"state\":\"FAILED\"}");
+    }
+
+    void anErrorOrUnreadableAnswerIsNotHandedOn()
+    {
+        QFETCH(int, status);
+        QFETCH(QByteArray, body);
+        LivenessTimer timer;
+        auto* client = new ControlPlaneClient(&timer);
+        auto* fake = new FakeNetworkAccessManager;
+        fake->status = status;
+        fake->body = body;
+        client->setNetworkAccessManager(fake);
+        timer.setControlPlane(client);
+        timer.setIntervalMs(100000);
+        QSignalSpy reported(&timer, &LivenessTimer::livenessReported);
+        QSignalSpy failed(&timer, &LivenessTimer::livenessFailed);
+        QSignalSpy answered(&timer, &LivenessTimer::sessionAnswered);
+
+        timer.start(QString::fromLatin1(kSessionId));
+
+        QTRY_COMPARE(reported.count() + failed.count(), 1);
+        QCOMPARE(answered.count(), 0);
+    }
+
     // --- D-33: a failed report is never a session end ---------------------------------------
 
     void failureBeforeTheGraceWindow_isNotAWarningYet()
