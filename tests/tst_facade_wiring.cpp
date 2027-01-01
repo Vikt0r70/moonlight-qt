@@ -15587,6 +15587,592 @@ private slots:
         }
     }
 
+    static bool waitUntil(const std::function<bool()>& done, int timeoutMs = 15000)
+    {
+        QElapsedTimer clock;
+        clock.start();
+        while (!done() && clock.elapsed() < timeoutMs) QTest::qWait(10);
+        return done();
+    }
+
+    static AccountStateInfo accountWithHold(const QString& holdId, const QString& kind)
+    {
+        AccountStateInfo state;
+        state.balanceMinutes = 90;
+        state.returnHold.holdId = holdId;
+        state.returnHold.kind = kind;
+        state.returnHold.expiresAt = QStringLiteral("2026-12-07T23:00:00Z");
+        return state;
+    }
+
+    void aFailedStartStaysOnTheScreenUntilAPress()
+    {
+        auto row = [&](const char* rowName, bool returnOnHold) {
+            freshCaseStorage();
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            if (QTest::currentTestFailed()) return;
+            auto* engine = new FakeEngineSession;
+            client.session()->attachSession(engine);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."), QStringLiteral("SH-2K2XQ1")));
+            m_fake->answerSession(QStringLiteral("s-stays"), QStringLiteral("COMPLETED"), QStringLiteral("CUSTOMER_ENDED"));
+            if (returnOnHold) {
+                ReturnHoldInfo hold;
+                hold.holdId = QStringLiteral("h-5555");
+                hold.kind = QStringLiteral("free");
+                hold.expiresAt = QStringLiteral("2026-12-07T23:00:00Z");
+                client.setReturnHoldForTests(hold);
+                m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-stays"), QStringLiteral("h-5555")));
+                client.resumeHold();
+            } else {
+                m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-stays\"}"));
+                client.start();
+            }
+            bool started = waitUntil([&]() { return client.attachedSessionId() == QStringLiteral("s-stays"); });
+            if (started)
+                started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                    Q_ARG(QString, QStringLiteral("uuid-stays")));
+            const int runs = engine->runs.size();
+            QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+            QString reasonBeforeClose;
+            if (started && runs == 1) {
+                emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+                emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+                reasonBeforeClose = client.stalledReasonText();
+                emit engine->readyForDeletion();
+                waitUntil([&teardownDone]() { return teardownDone.count() >= 1; });
+                QTest::qWait(100);
+            }
+            const QString stateAfterClose = client.appState();
+            const bool failedAfterClose = client.connectFailed();
+            const QString reasonAfterClose = client.stalledReasonText();
+            client.session()->attachSession(nullptr);
+            delete engine;
+            QVERIFY2(started, rowName);
+            QCOMPARE(runs, 1);
+            QCOMPARE(teardownDone.count(), 1);
+            QCOMPARE(stateAfterClose, QStringLiteral("connecting"));
+            QVERIFY(failedAfterClose);
+            QCOMPARE(reasonBeforeClose, QStringLiteral("Starting RTSP handshake failed: Error -1"));
+            QCOMPARE(reasonAfterClose, reasonBeforeClose);
+            client.dismissError();
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+            QVERIFY(!client.connectFailed());
+            QVERIFY(client.stalledReasonText().isEmpty());
+        };
+        row("new Play", false);
+        QVERIFY2(!QTest::currentTestFailed(), "new Play row");
+        row("return on a hold", true);
+        QVERIFY2(!QTest::currentTestFailed(), "return on a hold row");
+    }
+
+    void aFailedLaunchStaysOnTheScreenUntilAPress()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."), QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-launch"), QStringLiteral("COMPLETED"), QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-launch\"}"));
+        client.start();
+        bool started = waitUntil([&]() { return client.attachedSessionId() == QStringLiteral("s-launch"); });
+        if (started)
+            started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                Q_ARG(QString, QStringLiteral("uuid-launch")));
+        const int runs = engine->runs.size();
+        QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+        if (started && runs == 1) {
+            emit engine->displayLaunchError(QStringLiteral("No video received from host."));
+            emit engine->readyForDeletion();
+            waitUntil([&teardownDone]() { return teardownDone.count() >= 1; });
+            QTest::qWait(100);
+        }
+        const QString stateAfterClose = client.appState();
+        const bool failedAfterClose = client.connectFailed();
+        const QString reasonAfterClose = client.stalledReasonText();
+        client.session()->attachSession(nullptr);
+        delete engine;
+        QVERIFY(started);
+        QCOMPARE(runs, 1);
+        QCOMPARE(teardownDone.count(), 1);
+        QCOMPARE(stateAfterClose, QStringLiteral("connecting"));
+        QVERIFY(failedAfterClose);
+        QCOMPARE(reasonAfterClose, QStringLiteral("No video received from host."));
+        client.dismissError();
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QVERIFY(!client.connectFailed());
+        QVERIFY(client.stalledReasonText().isEmpty());
+    }
+
+    void aFailedStartStaysWhenItsEndCannotBeSent()
+    {
+        auto row = [&](bool useRetry) {
+            freshCaseStorage();
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            if (QTest::currentTestFailed()) return;
+            auto* engine = new FakeEngineSession;
+            client.session()->attachSession(engine);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."), QStringLiteral("SH-2K2XQ1")));
+            m_fake->answerEnd(0);
+            m_fake->answerSession(QStringLiteral("s-unsent"), QStringLiteral("COMPLETED"), QStringLiteral("CONNECT_FAILED"));
+            m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-unsent\"}"));
+            QSignalSpy teardownFailed(client.teardown(), &TeardownController::teardownFailed);
+            client.start();
+            bool started = waitUntil([&]() { return client.attachedSessionId() == QStringLiteral("s-unsent"); });
+            if (started)
+                started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                    Q_ARG(QString, QStringLiteral("uuid-unsent")));
+            const int runs = engine->runs.size();
+            if (started && runs == 1) {
+                emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+                emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+                emit engine->readyForDeletion();
+                waitUntil([&teardownFailed]() { return teardownFailed.count() >= 1; });
+                QTest::qWait(150);
+            }
+            const QString stateAfterClose = client.appState();
+            const bool failedAfterClose = client.connectFailed();
+            const QString reasonAfterClose = client.stalledReasonText();
+            client.session()->attachSession(nullptr);
+            delete engine;
+            QVERIFY(started);
+            QCOMPARE(runs, 1);
+            QVERIFY2(teardownFailed.count() >= 1, "the End was expected to fail");
+            QCOMPARE(stateAfterClose, QStringLiteral("connecting"));
+            QVERIFY(failedAfterClose);
+            QCOMPARE(reasonAfterClose, QStringLiteral("Starting RTSP handshake failed: Error -1"));
+            const int playsBefore = m_fake->requestPaths().count(QStringLiteral("/api/sessions"));
+            if (useRetry)
+                client.retry();
+            else
+                client.dismissError();
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+            QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+            QVERIFY(client.hasSavedEnd());
+            QTest::qWait(100);
+            const int endsBefore = m_fake->endRequestCount();
+            m_fake->answerEnd(200);
+            QVERIFY(QMetaObject::invokeMethod(&client, "onNetworkBack", Qt::DirectConnection));
+            QTRY_VERIFY_WITH_TIMEOUT(!client.hasSavedEnd(), 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+            QTest::qWait(150);
+            QVERIFY2(m_fake->endRequestCount() > endsBefore, "the saved End was expected to go out again");
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), playsBefore);
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        };
+        row(true);
+        QVERIFY2(!QTest::currentTestFailed(), "retry row");
+        row(false);
+        QVERIFY2(!QTest::currentTestFailed(), "dismissError row");
+    }
+
+    void aFailedReturnLeadsBackToTheNewHold()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        hold.expiresAt = QStringLiteral("2026-12-07T23:00:00Z");
+        client.setReturnHoldForTests(hold);
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."), QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-return"), QStringLiteral("COMPLETED"), QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-return"), QStringLiteral("h-1111")));
+        client.resumeHold();
+        bool started = waitUntil([&]() { return client.attachedSessionId() == QStringLiteral("s-return"); });
+        if (started)
+            started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                Q_ARG(QString, QStringLiteral("uuid-return")));
+        const int runs = engine->runs.size();
+        QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+        if (started && runs == 1) {
+            emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+            emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+            emit engine->readyForDeletion();
+            waitUntil([&teardownDone]() { return teardownDone.count() >= 1; });
+            QTest::qWait(100);
+        }
+        const QString stateAfterClose = client.appState();
+        const bool failedAfterClose = client.connectFailed();
+        client.session()->attachSession(nullptr);
+        delete engine;
+        QVERIFY(started);
+        QCOMPARE(runs, 1);
+        QCOMPARE(teardownDone.count(), 1);
+        QCOMPARE(stateAfterClose, QStringLiteral("connecting"));
+        QVERIFY(failedAfterClose);
+        const AccountStateInfo state = accountWithHold(QStringLiteral("h-2222"), QStringLiteral("free"));
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection, Q_ARG(AccountStateInfo, state)));
+        QCOMPARE(client.returnHoldId(), QStringLiteral("h-2222"));
+        client.dismissError();
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-return-next"), QStringLiteral("h-2222")));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-return-next"), 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-2222/resume")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/resume")), 1);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+    }
+
+    void tryAgainAfterAFailedReturnTakesTheHoldTheAccountLists()
+    {
+        auto row = [&](bool paidAndWhileEnding) {
+            freshCaseStorage();
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            if (QTest::currentTestFailed()) return;
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-1111");
+            hold.kind = QStringLiteral("free");
+            hold.expiresAt = QStringLiteral("2026-12-07T23:00:00Z");
+            client.setReturnHoldForTests(hold);
+            auto* engine = new FakeEngineSession;
+            client.session()->attachSession(engine);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."), QStringLiteral("SH-2K2XQ1")));
+            m_fake->answerSession(QStringLiteral("s-first"), QStringLiteral("COMPLETED"), QStringLiteral("CUSTOMER_ENDED"));
+            m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-first"), QStringLiteral("h-1111")));
+            client.resumeHold();
+            bool started = waitUntil([&]() { return client.attachedSessionId() == QStringLiteral("s-first"); });
+            if (started)
+                started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                    Q_ARG(QString, QStringLiteral("uuid-first")));
+            const int runs = engine->runs.size();
+            QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+            if (paidAndWhileEnding) m_fake->holdEndOccurrence(1);
+            if (started && runs == 1) {
+                emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+                emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+                if (paidAndWhileEnding) waitUntil([&]() { return m_fake->heldEndCount() >= 1; });
+                emit engine->readyForDeletion();
+                if (!paidAndWhileEnding) waitUntil([&teardownDone]() { return teardownDone.count() >= 1; });
+                QTest::qWait(100);
+            }
+            const QString stateAfterClose = client.appState();
+            const bool heldEnd = !paidAndWhileEnding || m_fake->heldEndCount() >= 1;
+            client.session()->attachSession(nullptr);
+            delete engine;
+            QVERIFY(started);
+            QCOMPARE(runs, 1);
+            QCOMPARE(stateAfterClose, QStringLiteral("connecting"));
+            QVERIFY(heldEnd);
+            const AccountStateInfo listed = paidAndWhileEnding
+                    ? accountWithHold(QStringLiteral("h-2222"), QStringLiteral("charged"))
+                    : accountWithHold(QStringLiteral("h-2222"), QStringLiteral("free"));
+            QVERIFY(QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection, Q_ARG(AccountStateInfo, listed)));
+            QCOMPARE(client.returnHoldId(), QStringLiteral("h-2222"));
+            QCOMPARE(client.returnHoldPaid(), paidAndWhileEnding);
+            m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-second"), QStringLiteral("h-2222")));
+            client.retry();
+            if (paidAndWhileEnding) {
+                QTest::qWait(150);
+                QVERIFY(client.retryBusy());
+                QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+                m_fake->answerEnd(200);
+                m_fake->releaseHeldEndAt(0);
+            }
+            QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-second"), 15000);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), 0);
+            if (!paidAndWhileEnding) {
+                QCOMPARE(teardownDone.count(), 1);
+                QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-2222/resume")), 1);
+                QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/resume")), 1);
+                return;
+            }
+            const int to2222 = m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-2222/resume"));
+            const int to1111 = m_fake->countOfPathEndingWith(QStringLiteral("/api/holds/h-1111/resume"));
+            m_fake->answerSession(QStringLiteral("s-second"), QStringLiteral("COMPLETED"), QStringLiteral("CONNECT_FAILED"));
+            emit client.pairing()->pairingFailed(SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+            QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(teardownDone.count(), 2, 15000);
+            QTRY_VERIFY_WITH_TIMEOUT(client.stalledReasonText() == QStringLiteral("The stream didn't start. Holding this PC uses your minutes."), 15000);
+            const QString wording = client.stalledReasonText();
+            const bool holdRight = to2222 == 1 && to1111 == 1;
+            const bool wordingRight = wording == QStringLiteral("The stream didn't start. Holding this PC uses your minutes.")
+                    && !wording.contains(QStringLiteral("You were not charged."));
+            QVERIFY2(holdRight && wordingRight,
+                     qPrintable(QStringLiteral("resume h-2222=%1 h-1111=%2 wording=%3").arg(to2222).arg(to1111).arg(wording)));
+        };
+        row(false);
+        QVERIFY2(!QTest::currentTestFailed(), "free row");
+        row(true);
+        QVERIFY2(!QTest::currentTestFailed(), "paid row");
+    }
+
+    void tryAgainAfterAFailedPlayWithAPaidHoldNeverSaysNotCharged()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."), QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerSession(QStringLiteral("s-play1"), QStringLiteral("COMPLETED"), QStringLiteral("CUSTOMER_ENDED"));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-play1\"}"));
+        client.start();
+        bool started = waitUntil([&]() { return client.attachedSessionId() == QStringLiteral("s-play1"); });
+        if (started)
+            started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                Q_ARG(QString, QStringLiteral("uuid-play1")));
+        const int runs = engine->runs.size();
+        QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+        if (started && runs == 1) {
+            emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+            emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+            emit engine->readyForDeletion();
+            waitUntil([&teardownDone]() { return teardownDone.count() >= 1; });
+            QTest::qWait(100);
+        }
+        const QString stateAfterClose = client.appState();
+        client.session()->attachSession(nullptr);
+        delete engine;
+        QVERIFY(started);
+        QCOMPARE(runs, 1);
+        QCOMPARE(teardownDone.count(), 1);
+        QCOMPARE(stateAfterClose, QStringLiteral("connecting"));
+        const AccountStateInfo listed = accountWithHold(QStringLiteral("h-2222"), QStringLiteral("charged"));
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection, Q_ARG(AccountStateInfo, listed)));
+        QCOMPARE(client.returnHoldId(), QStringLiteral("h-2222"));
+        QVERIFY(client.returnHoldPaid());
+        m_fake->answerSession(QStringLiteral("s-play2"), QStringLiteral("COMPLETED"), QStringLiteral("CONNECT_FAILED"));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-play2\"}"));
+        const int playsBefore = m_fake->requestPaths().count(QStringLiteral("/api/sessions"));
+        client.retry();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-play2"), 15000);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/sessions")), playsBefore + 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 0);
+        emit client.pairing()->pairingFailed(SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(teardownDone.count(), 2, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.stalledReasonText() == QStringLiteral("The stream didn't start. Holding this PC uses your minutes."), 15000);
+        QVERIFY2(!client.stalledReasonText().contains(QStringLiteral("You were not charged.")),
+                 qPrintable(client.stalledReasonText()));
+    }
+
+    void anEndAnsweredBeforeTheStartFailsStillGoesHome()
+    {
+        auto* engine = new FakeEngineSession;
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        client.session()->attachSession(engine);
+        beginStagedSession(client);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            delete engine;
+            QFAIL("beginStagedSession failed");
+        }
+        client.teardown()->setVerifyIntervalMs(1);
+        m_fake->holdEndOccurrence(1);
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("CANCELLED"));
+        const bool started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                       Q_ARG(QString, QStringLiteral("uuid-end-first")));
+        const int runs = engine->runs.size();
+        const bool asked = client.requestEndChoice(nullptr);
+        const int choices = engine->endChoiceRequests.load();
+        if (started && runs == 1 && asked && choices == 1)
+            emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
+        const bool held = waitUntil([&]() { return m_fake->heldEndCount() >= 1; });
+        const bool pathSeen = m_fake->requestPaths().contains(QStringLiteral("/api/sessions/s-stages/end-before-stream"));
+        QJsonObject sent;
+        if (pathSeen)
+            sent = QJsonDocument::fromJson(m_fake->bodyFor(QStringLiteral("/api/sessions/s-stages/end-before-stream"))).object();
+        if (held)
+            emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+        QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+        if (held)
+            emit engine->readyForDeletion();
+        waitUntil([&]() { return client.appState() == QStringLiteral("home"); });
+        const QString stateAfterClose = client.appState();
+        if (held) m_fake->releaseHeldEndAt(0);
+        waitUntil([&teardownDone]() { return teardownDone.count() >= 1; });
+        QTest::qWait(100);
+        const QString finalState = client.appState();
+        client.session()->attachSession(nullptr);
+        delete engine;
+        QVERIFY(started);
+        QCOMPARE(runs, 1);
+        QVERIFY(asked);
+        QCOMPARE(choices, 1);
+        QVERIFY(held);
+        QVERIFY(pathSeen);
+        QVERIFY2(!sent.value(QStringLiteral("failed")).toBool(), "a player's End must not be reported as a connection failure");
+        QCOMPARE(sent.value(QStringLiteral("hold")).toBool(), false);
+        QVERIFY(!sent.contains(QStringLiteral("attempt_step")));
+        QCOMPARE(stateAfterClose, QStringLiteral("home"));
+        QCOMPARE(finalState, QStringLiteral("home"));
+    }
+
+    void aCancelledStartStillGoesHomeWhenItsEngineCloses()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        beginStagedSession(client);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            delete engine;
+            QFAIL("beginStagedSession failed");
+        }
+        client.teardown()->setVerifyIntervalMs(1);
+        m_fake->holdNextCancelAnswer();
+        client.cancelConnecting(nullptr);
+        const bool cancelSeen = waitUntil([&]() { return m_fake->countOfPathEndingWith(QStringLiteral("/cancel")) >= 1; });
+        const bool runOk = client.session()->start(nullptr);
+        const int runs = engine->runs.size();
+        emit engine->readyForDeletion();
+        QTest::qWait(150);
+        const QString stateWhileHeld = client.appState();
+        m_fake->releaseHeldCancel(200);
+        waitUntil([&]() { return client.appState() == QStringLiteral("home"); });
+        const QString finalState = client.appState();
+        const bool failedAfter = client.connectFailed();
+        const QVariantMap failure = client.failure();
+        const int ends = m_fake->endRequestCount();
+        client.session()->attachSession(nullptr);
+        delete engine;
+        QVERIFY(cancelSeen);
+        QVERIFY(runOk);
+        QCOMPARE(runs, 1);
+        QCOMPARE(stateWhileHeld, QStringLiteral("connecting"));
+        QCOMPARE(finalState, QStringLiteral("home"));
+        QVERIFY(!failedAfter);
+        QVERIFY2(failure.isEmpty(), qPrintable(failure.value(QStringLiteral("error")).toString()));
+        QCOMPARE(ends, 0);
+    }
+
+    void aSignOutOverAFailedStartLeavesTheApp()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("CANCELLED"));
+        emit client.pairing()->pairingFailed(SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+        QVERIFY(!client.connectFailed());
+        QVERIFY2(client.failure().isEmpty(), qPrintable(client.failure().value(QStringLiteral("error")).toString()));
+        QVERIFY(client.stalledStepText().isEmpty());
+    }
+
+    void anUpdateFoundDuringAStartWaitsUntilItIsOver()
+    {
+        struct HoldableUpdateApplier : VelopackUpdater::UpdateApplier
+        {
+            QSemaphore release;
+            std::atomic<int> applies{0};
+            bool download(const QString&, const QString&, const QString&,
+                          const std::function<void(int)>& progress, QString* resolvedVersion,
+                          QString* resolvedPackageSha256, QString*) override
+            {
+                progress(30);
+                release.acquire();
+                progress(100);
+                *resolvedVersion = QStringLiteral("3.0.0");
+                *resolvedPackageSha256 = QStringLiteral("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                return true;
+            }
+            bool applyAfterExit(QString*) override
+            {
+                ++applies;
+                return true;
+            }
+        };
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        if (QTest::currentTestFailed()) QFAIL("home failed");
+        const QString feedFolder = m_dir->path() + QStringLiteral("/feed");
+        QVERIFY(QDir().mkpath(feedFolder + QStringLiteral("/api/releases")));
+        client.updates()->setBaseUrl(QUrl::fromLocalFile(feedFolder).toString());
+        client.updates()->setInstalledVersion(QStringLiteral("2.0.0"));
+        client.updates()->setReleasePublicKeyForTesting(releaseTestPublicKey());
+        client.updates()->setRetryStatePath(m_dir->path() + QStringLiteral("/retry.json"));
+        client.updates()->setJournalFolder(m_dir->path() + QStringLiteral("/journal"));
+        int quits = 0;
+        client.updates()->setExitHandler([&quits]() { ++quits; });
+        auto applier = std::make_shared<HoldableUpdateApplier>();
+        client.updates()->setUpdateApplier(applier);
+        const QString setupUrl = QStringLiteral("https://example.invalid/setup.exe");
+        const QString digest = QStringLiteral("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        QJsonObject row;
+        row.insert(QStringLiteral("version"), QStringLiteral("3.0.0"));
+        row.insert(QStringLiteral("url"), setupUrl);
+        row.insert(QStringLiteral("sha256"), digest);
+        row.insert(QStringLiteral("signature"), signReleaseRow(QStringLiteral("3.0.0"), setupUrl, digest));
+        QFile feed(feedFolder + QStringLiteral("/api/releases/client"));
+        QVERIFY(feed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        feed.write(QJsonDocument(row).toJson());
+        feed.close();
+        QSignalSpy checked(client.updates(), &UpdateFeedClient::checkFinished);
+        QVERIFY(client.updates()->checkForUpdates());
+        QVERIFY(waitUntil([&]() { return checked.count() >= 1; }));
+        QCOMPARE(client.updates()->state(), QStringLiteral("available"));
+        QVERIFY(client.updates()->downloadUpdate());
+        QVERIFY(waitUntil([&]() { return client.updates()->state() == QStringLiteral("downloading"); }));
+
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."), QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-update\"}"));
+        m_fake->answerSession(QStringLiteral("s-update"), QStringLiteral("COMPLETED"), QStringLiteral("CUSTOMER_ENDED"));
+        client.start();
+        bool started = waitUntil([&]() { return client.attachedSessionId() == QStringLiteral("s-update"); });
+        if (started)
+            started = QMetaObject::invokeMethod(&client, "handlePairingCompleted", Qt::DirectConnection,
+                                                Q_ARG(QString, QStringLiteral("uuid-update")));
+        const int runs = engine->runs.size();
+        const bool blockedOnConnecting = client.updates()->blockedBySession();
+        applier->release.release();
+        const bool readyWhileBlocked = started && runs == 1
+                && waitUntil([&]() { return client.updates()->state() == QStringLiteral("ready"); });
+        const bool blockedOnReady = client.updates()->blockedBySession();
+        const bool installRefused = !client.updates()->installDownloaded();
+        QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+        if (started && runs == 1) {
+            emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+            emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+            emit engine->readyForDeletion();
+            waitUntil([&teardownDone]() { return teardownDone.count() >= 1; });
+            QTest::qWait(100);
+        }
+        const bool blockedOverFailure = client.updates()->blockedBySession();
+        const QString stateOverFailure = client.appState();
+        client.session()->attachSession(nullptr);
+        delete engine;
+        QVERIFY2(started, "the engine did not start");
+        QCOMPARE(runs, 1);
+        QVERIFY2(blockedOnConnecting, "blockedBySession() was expected to be true on Connecting");
+        QVERIFY(readyWhileBlocked);
+        QVERIFY2(blockedOnReady, "blockedBySession() was expected to stay true while the download finished");
+        QVERIFY(installRefused);
+        QCOMPARE(quits, 0);
+        QCOMPARE(stateOverFailure, QStringLiteral("connecting"));
+        QVERIFY2(blockedOverFailure, "blockedBySession() was expected to stay true over the failure");
+        const int checksBeforeDismiss = checked.count();
+        client.dismissError();
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QTRY_VERIFY_WITH_TIMEOUT(!client.updates()->blockedBySession(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(checked.count(), checksBeforeDismiss + 1, 15000);
+        QTest::qWait(200);
+        QCOMPARE(checked.count(), checksBeforeDismiss + 1);
+        QTRY_VERIFY_WITH_TIMEOUT(client.updates()->state() != QStringLiteral("checking")
+                                 && client.updates()->state() != QStringLiteral("downloading"), 15000);
+        QVERIFY2(client.updates()->state() != QStringLiteral("ready"), qPrintable(client.updates()->state()));
+        QVERIFY(client.updates()->readyToInstall());
+    }
+
     /// Row 9 (neon WR-03, fallback writer): on a paused stream the 10 s fallback read is the first
     /// successful answer, so it must also re-read a failed empty account and restore `End hold`.
     void aFallbackReadAfterAFailedStartReReadsTheAccountAndRestoresEndHold()
@@ -18293,8 +18879,11 @@ private slots:
         QVERIFY(seathub::g_showEndChoiceActive);
         // The PC answers while the question is open: no engine starts.
         seathub::g_endChoiceOpen = true;
+        // Wait for the answer itself: the request alone may still be unanswered on a busy PC.
+        QSignalSpy answered(client.pairing(), &PairingController::reconnectCompleted);
         const int pollsBefore = pairingRequests();
         QTRY_VERIFY_WITH_TIMEOUT(pairingRequests() > pollsBefore, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(answered.count() > 0, 10000);
         letTheQueueRun();
         QVERIFY(rig.engine(1)->runs.isEmpty());
         QCOMPARE(client.appState(), QStringLiteral("reconnecting"));

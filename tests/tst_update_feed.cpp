@@ -365,6 +365,7 @@ private slots:
     void aRecordWithExtraCharactersAfterItsUuidIsRejected();
     void downloadUsesTheStagingGateAndRecordsTheHandOff();
     void updatesAreBlockedDuringAStream();
+    void aCheckAskedForWhileBlockedRunsOnceWhenTheBlockEnds();
     void forcedUpdateModalBlocksInteraction();
     void forcedUpdateModalIsNotShownDuringAStream();
     void forcedUpdateModalOnlySaysStartingWhileTheInstallerIsLaunched();
@@ -1947,6 +1948,29 @@ void TstUpdateFeed::theUninstallHookRemovesExactlyTheD45State()
 
     // With no roots (the environment gave none) nothing is derived, so nothing relative can be removed.
     QVERIFY(VelopackUpdater::d45State({}).directories.isEmpty());
+}
+
+void TstUpdateFeed::aCheckAskedForWhileBlockedRunsOnceWhenTheBlockEnds()
+{
+    UpdateFeedClient client;
+    client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setBaseUrl(QStringLiteral("http://127.0.0.1:1"));
+    int exits = 0;
+    useFake(client, &exits);
+    QSignalSpy finished(&client, &UpdateFeedClient::checkFinished);
+
+    client.setStreamingActive(true);
+    QVERIFY(client.blockedBySession());
+    client.sessionFinished();
+    QTest::qWait(200);
+    QCOMPARE(finished.count(), 0);
+
+    client.setStreamingActive(false);
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 15000);
+    QTRY_COMPARE_WITH_TIMEOUT(client.state(), QStringLiteral("failed"), 15000);
+    QTest::qWait(200);
+    QCOMPARE(finished.count(), 1);
+    QCOMPARE(exits, 0);
 }
 
 QTEST_MAIN(TstUpdateFeed)
