@@ -618,15 +618,15 @@ qint64 streamRecordNowMs()
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Local now moved onto the server's clock by the offset the last `stream.hello` gave
-// (`server_time = local_now + (m_helloServerUtc - m_helloLocalUtc)`); no new clock exchange.
-QDateTime serverNowFrom(const QDateTime& helloServerUtc, const QDateTime& helloLocalUtc)
+// The time on the server's clock: what the last `stream.hello` said, moved on by the steady time
+// since it arrived, so this PC's clock plays no part; no new clock exchange. Without a hello it is
+// this PC's own time.
+QDateTime serverNowFrom(const QDateTime& helloServerUtc, qint64 sinceHelloMs)
 {
-    const QDateTime local = QDateTime::currentDateTimeUtc();
-    if (!helloServerUtc.isValid() || !helloLocalUtc.isValid()) {
-        return local;
+    if (!helloServerUtc.isValid()) {
+        return QDateTime::currentDateTimeUtc();
     }
-    return local.addMSecs(helloLocalUtc.msecsTo(helloServerUtc));
+    return helloServerUtc.addMSecs(sinceHelloMs);
 }
 
 } // namespace
@@ -1111,6 +1111,7 @@ SeatHubClient::SeatHubClient(QObject* parent)
     connect(m_sse, &SseClient::serverTime, this, [this](const QDateTime& serverUtc) {
         m_helloServerUtc = serverUtc;
         m_helloLocalUtc = QDateTime::currentDateTimeUtc();
+        m_helloSteadyMs = steadyNowMs();
         m_pairing->setHelloClock(m_helloServerUtc, m_helloLocalUtc);
     });
 
@@ -4944,7 +4945,17 @@ void SeatHubClient::resumeHold()
             || m_homeStatus == QLatin1String(kHomePreviousEnding)) {
         return;
     }
-    beginResumeRequest(m_returnHoldId, m_returnHoldKind == QLatin1String("charged"));
+    // The step Try again takes, so a Resume waits exactly as a Play does: for an account not read
+    // yet and for a saved End or Cancel.
+    const RetryStep previous = m_retryStep;
+    m_retryStep = RetryStep{RetryStepKind::Resume, m_returnHoldId,
+                            m_returnHoldKind == QLatin1String("charged"), false};
+    startStep();
+    // Only a wait for the old session's End goes on by itself and reads the step again. Otherwise
+    // put the old one back: a Resume records itself when its answer arrives.
+    if (!m_retryBusy) {
+        m_retryStep = previous;
+    }
 }
 
 void SeatHubClient::beginResumeRequest(const QString& holdId, bool chargedHold)
@@ -6292,7 +6303,8 @@ void SeatHubClient::handleConnectionStarted()
         // A Play whose capsule opens late (account not yet known) must not reset the recorder of a
         // bad-ended Play still waiting for its check.
         retireEndedEvidenceSet();
-        evidence()->recorder.begin(streamRecordNowMs(), serverNowFrom(m_helloServerUtc, m_helloLocalUtc));
+        evidence()->recorder.begin(streamRecordNowMs(),
+                                   serverNowFrom(m_helloServerUtc, steadyNowMs() - m_helloSteadyMs));
     }
     const auto generation = m_playGeneration.load();
     const QElapsedTimer clock = m_playElapsed;
@@ -6649,7 +6661,7 @@ void SeatHubClient::noteServerGrace(const QDateTime& grace)
         return;
     }
     m_serverGraceDeadline = grace;
-    const QDateTime serverNow = serverNowFrom(m_helloServerUtc, m_helloLocalUtc);
+    const QDateTime serverNow = serverNowFrom(m_helloServerUtc, steadyNowMs() - m_helloSteadyMs);
     qint64 remaining = serverNow.msecsTo(grace);
     if (remaining < 0) remaining = 0;
     const qint64 candidate = steadyNowMs() + remaining;
@@ -7235,6 +7247,12 @@ void SeatHubClient::resetProfileData()
     m_accountError.clear();
     m_accountErrorReference.clear();
     emit accountStatusChanged();
+
+    // A Play or Resume waiting for the account lost its read with that visit: ask again, or Home
+    // stays busy for good.
+    if (m_waitingForAccount) {
+        readAccount();
+    }
 }
 
 void SeatHubClient::readTotals()
@@ -7430,9 +7448,7 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     // D-33: `authorized_through` is the control plane's horizon, and it moves forward when the
     // lease is renewed. Arming from here is the extension path; nothing in this client invents a
     // deadline of its own.
-    if (!session.authorizedThrough.isEmpty()) {
-        m_horizon->arm(session.authorizedThrough);
-    }
+    armHorizon(session.authorizedThrough);
 
     if (session.state == QLatin1String("REQUESTED") || session.state == QLatin1String("ALLOCATED")
         || session.state == QLatin1String("PREPARING")) {
@@ -8122,8 +8138,12 @@ void SeatHubClient::handleLivenessAnswer(const SessionInfo& session)
     if (session.id.isEmpty() || session.id != m_sessionId) {
         return;
     }
+    // A Cancel the server met with a live session can leave this window on Connecting with no engine
+    // to report the end, so the end is taken from here too. An unanswered Cancel keeps its own answer.
+    const bool endedWhileConnecting = m_appState == QLatin1String(kStateConnecting)
+        && m_activeTermsLatched && !m_cancelRequested && session.isTerminal();
     if (m_appState != QLatin1String(kStateStreaming)
-        && m_appState != QLatin1String(kStateReconnecting)) {
+        && m_appState != QLatin1String(kStateReconnecting) && !endedWhileConnecting) {
         return;
     }
     // An answer already on its way when the rental ended must not stop the engine a second time.
@@ -8135,11 +8155,21 @@ void SeatHubClient::handleLivenessAnswer(const SessionInfo& session)
         handleSessionState(session);
         return;
     }
-    // An unreadable time would disarm the local stop, so only a valid one replaces it (D-33).
-    if (session.state == QLatin1String("ACTIVE")
-        && QDateTime::fromString(session.authorizedThrough, Qt::ISODate).isValid()) {
-        m_horizon->arm(session.authorizedThrough);
+    if (session.state == QLatin1String("ACTIVE")) {
+        armHorizon(session.authorizedThrough);
     }
+}
+
+void SeatHubClient::armHorizon(const QString& authorizedThrough)
+{
+    // An unreadable time would disarm the local stop, so only a valid one replaces it (D-33).
+    const QDateTime until = QDateTime::fromString(authorizedThrough, Qt::ISODate);
+    if (!until.isValid()) {
+        return;
+    }
+    const qint64 leftMs =
+        serverNowFrom(m_helloServerUtc, steadyNowMs() - m_helloSteadyMs).msecsTo(until);
+    m_horizon->arm(QDateTime::currentDateTimeUtc().addMSecs(leftMs).toString(Qt::ISODateWithMs));
 }
 
 // ---------------------------------------------------------------------------

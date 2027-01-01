@@ -8078,6 +8078,8 @@ void TstUiScreens::homeTellsAWaitingAccountWhatToDo()
     QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
     QVERIFY2(screen, qPrintable(error));
     QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+    // Home disables Play while the account is still loading, which is how the fake starts.
+    client.setAccountState(QStringLiteral("ready"));
 
     auto* item = qobject_cast<QQuickItem*>(screen.data());
     QVERIFY(item);

@@ -1281,6 +1281,10 @@ private:
     bool commitReconnectPicture();
     bool reconnectReturnCommitted() const;
     static qint64 steadyNowMs();
+    /// Arms the local stop at the control plane's `authorized_through`. That instant is on the
+    /// server's clock, so what is left of it is measured there and then armed on this PC's clock,
+    /// which may be wrong. A value that cannot be read leaves the stop as it was (D-33).
+    void armHorizon(const QString& authorizedThrough);
     void noteServerGrace(const QDateTime& grace);
     qint64 remainingReconnectGraceMs() const;
     /// Stops the try (window timer, pairing reads, a built engine that never started).
@@ -2088,9 +2092,11 @@ private:
     int m_stallWindows = 0;
     qint64 m_stallDurationMs = 0;
     quint64 m_stallGeneration = 0;
-    /// The last `stream.hello` server time and when it arrived locally (main thread).
+    /// The last `stream.hello` server time and when it arrived, by this PC's clock and by the steady
+    /// clock, which a later correction of the PC's clock does not move (main thread).
     QDateTime m_helloServerUtc;
     QDateTime m_helloLocalUtc;
+    qint64 m_helloSteadyMs = 0;
     /// Network timeline (main thread): coalesced change count and the last reported state.
     int m_networkTransitions = 0;
     QTimer* m_endOutboxTimer = nullptr;

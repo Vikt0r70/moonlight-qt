@@ -482,6 +482,7 @@ public:
                 }
             }
         };
+        collect(m_meHolds);
         collect(m_walletHolds);
         collect(m_cancelHolds);
         collect(m_resumeHolds);
@@ -577,6 +578,18 @@ public:
     {
         releaseOneShot(m_contactHolds, QStringLiteral("releaseHeldContact"),
                        QStringLiteral("/api/me/contact"));
+    }
+    /// Keeps the next `/api/me` answer pending until `releaseHeldMe()`.
+    void holdNextMeAnswer()
+    {
+        QMutexLocker lock(&m_mutex);
+        HoldSlot slot;
+        slot.route = QStringLiteral("/api/me");
+        m_meHolds.append(slot);
+    }
+    void releaseHeldMe()
+    {
+        releaseOneShot(m_meHolds, QStringLiteral("releaseHeldMe"), QStringLiteral("/api/me"));
     }
     void answerLogout(int status)
     {
@@ -1331,7 +1344,19 @@ protected:
             return new FakeReply(contentStatus, contentBody, this);
         }
         if (path == QLatin1String("/api/me")) {
-            return new FakeReply(meStatus, meBody, this);
+            bool hold = false;
+            {
+                QMutexLocker lock(&m_mutex);
+                hold = hasPendingHoldLocked(m_meHolds);
+            }
+            auto* reply = new FakeReply(meStatus, meBody, this, hold ? 600000 : 0);
+            ReleaseAction deliver;
+            if (hold) {
+                QMutexLocker lock(&m_mutex);
+                bindHoldLocked(m_meHolds, reply, path, &deliver);
+            }
+            deliverRelease(deliver);
+            return reply;
         }
         if (path == QLatin1String("/api/me/contact")) {
             int contactStatus = 0;
@@ -1736,6 +1761,7 @@ private:
     int m_walletStatus = 200;
     QByteArray m_walletBody;
     QList<HoldSlot> m_walletHolds;
+    QList<HoldSlot> m_meHolds;
     int m_contactStatus = 404;
     QByteArray m_contactBody = QByteArrayLiteral("{\"detail\":\"Not Found\"}");
     QList<HoldSlot> m_contactHolds;
@@ -17801,6 +17827,287 @@ private slots:
         emit rig.engine(0)->readyForDeletion();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
         QCOMPARE(rig.engine(0)->interrupts.load(), 1);
+    }
+
+    // --- a PC clock that is wrong: `authorized_through` is read by the server's clock (F1) --------
+
+    void aPcClockThatRunsAheadNeverStopsAPaidPicture_data()
+    {
+        QTest::addColumn<bool>("bySessionRead");
+        QTest::newRow("liveness answer") << false;
+        QTest::newRow("session read") << true;
+    }
+
+    void aPcClockThatRunsAheadNeverStopsAPaidPicture()
+    {
+        QFETCH(bool, bySessionRead);
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        // The server's clock is an hour behind this PC's. Half an hour of paid time is left by the
+        // server's clock, and that instant is already past by this PC's.
+        const QDateTime serverNow = QDateTime::currentDateTimeUtc().addSecs(-3600);
+        emit client.sse()->serverTime(serverNow);
+        const QDateTime until = serverNow.addSecs(1800);
+        if (bySessionRead) {
+            authorizeThrough(client, until);
+        } else {
+            m_fake->answerLiveness(200, livenessBody(QStringLiteral("ACTIVE"),
+                                                     QStringLiteral("s-live"), until));
+            QVERIFY(reportAndWait(client, answers));
+        }
+        letTheQueueRun();
+        letTheQueueRun();
+        QCOMPARE(rig.engine(0)->interrupts.load(), 0);
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+    }
+
+    void aRentalOverByTheServersClockStopsThePictureOnce_data()
+    {
+        QTest::addColumn<int>("serverMinusPcSecs");
+        QTest::addColumn<bool>("bySessionRead");
+        QTest::newRow("PC ahead, liveness answer") << -3600 << false;
+        QTest::newRow("PC ahead, session read") << -3600 << true;
+        QTest::newRow("PC behind, liveness answer") << 3600 << false;
+        QTest::newRow("PC behind, session read") << 3600 << true;
+    }
+
+    void aRentalOverByTheServersClockStopsThePictureOnce()
+    {
+        QFETCH(int, serverMinusPcSecs);
+        QFETCH(bool, bySessionRead);
+        ReconnectRig rig;
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginPictureStream(client, rig);
+        QVERIFY(!QTest::currentTestFailed());
+        const QDateTime serverNow = QDateTime::currentDateTimeUtc().addSecs(serverMinusPcSecs);
+        emit client.sse()->serverTime(serverNow);
+        const QDateTime until = serverNow.addSecs(-1800);
+        if (bySessionRead) {
+            authorizeThrough(client, until);
+        } else {
+            m_fake->answerLiveness(200, livenessBody(QStringLiteral("ACTIVE"),
+                                                     QStringLiteral("s-live"), until));
+            QVERIFY(reportAndWait(client, answers));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine(0)->interrupts.load(), 1, 5000);
+        letTheQueueRun();
+        QCOMPARE(rig.engine(0)->interrupts.load(), 1);
+        emit rig.engine(0)->sessionFinished(0);
+        emit rig.engine(0)->readyForDeletion();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 5000);
+        QCOMPARE(rig.engine(0)->interrupts.load(), 1);
+    }
+
+    // --- Connecting is left when the server ends a rental a Cancel had met live (F2) -------------
+
+    void aRentalTheServerEndsAfterACancelMetItLiveLeavesConnecting()
+    {
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        seathub::g_showEndChoiceCalls = 0;
+
+        m_fake->answerCancel(409, playConflictBody(
+                                      QStringLiteral("You already have a session running."),
+                                      QStringLiteral("SH-4K2XQ1")));
+        client.cancelConnecting(nullptr);
+        // The End question opens and is left unanswered.
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+
+        m_fake->answerLiveness(200, livenessBody(QStringLiteral("FAILED"),
+                                                 QStringLiteral("s-stages")));
+        QVERIFY(reportAndWait(client, answers));
+        QTRY_VERIFY_WITH_TIMEOUT(client.appState() != QLatin1String("connecting"), 5000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void aTerminalLivenessAnswerDoesNotEndAnOrdinaryStart()
+    {
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        m_fake->answerLiveness(200, livenessBody(QStringLiteral("FAILED"),
+                                                 QStringLiteral("s-stages")));
+        QVERIFY(reportAndWait(client, answers));
+        letTheQueueRun();
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+    }
+
+    void aTerminalLivenessAnswerLeavesAnUnansweredCancelToItsOwnAnswer_data()
+    {
+        QTest::addColumn<bool>("metItLiveBefore");
+        QTest::newRow("first Cancel") << false;
+        QTest::newRow("second Cancel, after one met it live") << true;
+    }
+
+    void aTerminalLivenessAnswerLeavesAnUnansweredCancelToItsOwnAnswer()
+    {
+        QFETCH(bool, metItLiveBefore);
+        LivenessAnswers answers;
+        SeatHubClient client;
+        countLivenessAnswers(client, answers);
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        seathub::g_showEndChoiceCalls = 0;
+        int cancels = 1;
+        if (metItLiveBefore) {
+            m_fake->answerCancel(409, playConflictBody(
+                                          QStringLiteral("You already have a session running."),
+                                          QStringLiteral("SH-4K2XQ1")));
+            client.cancelConnecting(nullptr);
+            QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+            cancels = 2;
+        }
+        m_fake->answerCancel(200);
+        m_fake->holdNextCancelAnswer();
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), cancels,
+                                  15000);
+
+        m_fake->answerLiveness(200, livenessBody(QStringLiteral("FAILED"),
+                                                 QStringLiteral("s-stages")));
+        QVERIFY(reportAndWait(client, answers));
+        letTheQueueRun();
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+
+        m_fake->releaseHeldCancel(200);
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+    }
+
+    // --- Profile opened while a Play waits for the account (F4) ----------------------------------
+
+    void leavingProfileWhileAPlayWaitsForTheAccountNeverLeavesPlayDead()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHomeWithoutAnAccount(client);
+        QVERIFY(!QTest::currentTestFailed());
+        saveACancel(accountAId(), QStringLiteral("s-old"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerMe(200, accountBody());
+        m_fake->answerCancel(200);
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-next\"}"));
+        const int reads = m_fake->countOfPathEndingWith(QStringLiteral("/api/me"));
+        m_fake->holdNextMeAnswer();
+
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")),
+                                  reads + 1, 15000);
+        QCOMPARE(client.homeStatus(), QStringLiteral("ending"));
+        client.openProfile();
+        client.closeProfile();
+        m_fake->releaseHeldMe();
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-next"), 15000);
+    }
+
+    void signingOutWhileAPlayWaitsForTheAccountStartsNoNewRead()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHomeWithoutAnAccount(client);
+        QVERIFY(!QTest::currentTestFailed());
+        saveACancel(accountAId(), QStringLiteral("s-old"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerMe(200, accountBody());
+        const int reads = m_fake->countOfPathEndingWith(QStringLiteral("/api/me"));
+        m_fake->holdNextMeAnswer();
+
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")),
+                                  reads + 1, 15000);
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+        m_fake->releaseHeldMe();
+        QTest::qWait(300);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me")), reads + 1);
+    }
+
+    // --- Resume waits like Play (F5) -------------------------------------------------------------
+
+    void resumeWaitsForASavedCancelLikePlay_data()
+    {
+        QTest::addColumn<bool>("accountKnown");
+        QTest::newRow("account not read yet") << false;
+        QTest::newRow("account known") << true;
+    }
+
+    void resumeWaitsForASavedCancelLikePlay()
+    {
+        QFETCH(bool, accountKnown);
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        if (accountKnown) {
+            reachHome(client, 90);
+        } else {
+            reachHomeWithoutAnAccount(client);
+        }
+        QVERIFY(!QTest::currentTestFailed());
+        saveACancel(accountAId(), QStringLiteral("s-old"));
+        QVERIFY(!QTest::currentTestFailed());
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+        m_fake->answerMe(200, accountBody());
+        m_fake->answerCancel(200);
+        m_fake->holdNextCancelAnswer();
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                     QStringLiteral("h-1111")));
+
+        client.resumeHold();
+        QTest::qWait(300);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions/s-old/cancel")), 1, 15000);
+
+        m_fake->releaseHeldCancel(200);
+        QTRY_COMPARE_WITH_TIMEOUT(client.homeStatus(), QStringLiteral("ready"), 15000);
+        // As with Play, the press that waited is not repeated by itself: the customer presses again.
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 0);
+        client.setReturnHoldForTests(hold);
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"), 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+    }
+
+    void resumeWithNothingSavedGoesOutAtOnce()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        m_fake->answerResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                     QStringLiteral("h-1111")));
+
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"), 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/resume")), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 0);
     }
 
     void aQuitEventLoggedFirstIsNotReconnected()
