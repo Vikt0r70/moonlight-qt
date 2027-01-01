@@ -1531,6 +1531,13 @@ void SeatHubClient::setAppState(const QString& state)
     if (m_appState == state) {
         return;
     }
+    // Leaving Connecting by any path (Home, sign-out, error) settles the second start's gap.
+    if (m_secondStartPhase != SecondStartPhase::None
+        && m_appState == QLatin1String(kStateConnecting)
+        && state != QLatin1String(kStateConnecting)) {
+        stopSecondStartTimer();
+        m_secondStartPhase = SecondStartPhase::Spent;
+    }
     // Logged so a run's own log records the whole UI lifecycle. Without this the only way to
     // tell how far the tracer reached is a screenshot, and "did the window hide before the
     // stream window existed" (D-01) is not something a screenshot can answer.
@@ -3475,6 +3482,12 @@ void SeatHubClient::raiseConnectFailure(const SeatHubFailure& failure, const QSt
     if (m_connectFailed) {
         qCInfo(seathubClient) << "connecting already stopped; not replacing what the customer reads";
         return;
+    }
+
+    // A shown failure settles the second start's gap.
+    if (m_secondStartPhase != SecondStartPhase::None) {
+        stopSecondStartTimer();
+        m_secondStartPhase = SecondStartPhase::Spent;
     }
 
     // CUST-21: a wait-ending error ends the wait; nothing about the place is drawn under a stage
@@ -5481,14 +5494,31 @@ void SeatHubClient::signOut()
     // WR-07: signing out during a reconnect try still makes the normal End attempt while the
     // credential is authenticated. The request is issued before the revoke below; offline it is
     // non-blocking and the durable record stays for the next start of this account.
-    if (m_reconnect.state() != seathub::StreamReconnect::State::Idle && m_lostEnd.saved
+    const bool secondStartGapEndsOnSignOut = m_secondStartPhase == SecondStartPhase::Releasing
+        || m_secondStartPhase == SecondStartPhase::Waiting
+        || m_secondStartPhase == SecondStartPhase::Searching;
+    const bool reconnectEndsOnSignOut = m_reconnect.state() != seathub::StreamReconnect::State::Idle
+        && m_lostEnd.saved;
+    if ((reconnectEndsOnSignOut || secondStartGapEndsOnSignOut)
         && m_controlPlane && m_controlPlane->hasAccessToken()) {
         const QString endSessionId = m_sessionId;
-        const bool failed = m_lostEnd.failed;
-        const EndReport report = m_lostEnd.report;
-        EndOutbox::Entry entry = m_lostEnd.entry;
-        bool durable = m_lostEnd.durable
-            && !m_returnEndRemoved.load(std::memory_order_acquire);
+        EndReport report;
+        bool failed = false;
+        EndOutbox::Entry entry;
+        bool durable = false;
+        if (reconnectEndsOnSignOut) {
+            failed = m_lostEnd.failed;
+            report = m_lostEnd.report;
+            entry = m_lostEnd.entry;
+            durable = m_lostEnd.durable && !m_returnEndRemoved.load(std::memory_order_acquire);
+        } else {
+            // A fresh report for the gap: the first failure's step when the first engine is still
+            // closing, none once the Releasing branch cleared it.
+            report = newEndReport();
+            report.attemptStep = m_lastFailedStep;
+            report.portTest = portTestJson(seathub::PortTestRelay::take());
+            failed = !report.customerQuit && !report.attemptStep.isEmpty();
+        }
         if (!durable) {
             durable = m_endOutbox.put(endSessionId, m_accountId, failed, report,
                                       EndDelivery::Legacy, &entry);
@@ -5510,6 +5540,11 @@ void SeatHubClient::signOut()
                     });
                 });
         }
+    }
+    if (secondStartGapEndsOnSignOut) {
+        cancelPairingBeforeJournalClose(m_pairing);
+        seathub::dismissEndChoice();
+        releaseEngineSession();
     }
     m_returnEndRemoved.store(false, std::memory_order_release);
     m_deferredAttachedEnd = DeferredAttachedEnd();
@@ -7557,6 +7592,13 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         return;
     }
 
+    // Plan 270101-udp: an ENDING read during the gap shows the first failure and ends once. The
+    // terminal branch below stays as it is.
+    if (session.state == QLatin1String("ENDING") && inSecondStartGap()) {
+        showSecondStartFailure();
+        return;
+    }
+
     if (session.isTerminal()) {
         // 08-62 (W-3): a terminal answer ends the attempt; a pairing result kept for it is dropped.
         clearKeptPairing();
@@ -8114,6 +8156,15 @@ void SeatHubClient::startSignedOutSequence()
         return;
     }
 
+    // Plan 270101-udp: the server signed the app out during the second start's gap.
+    if (m_secondStartPhase == SecondStartPhase::Waiting
+        || m_secondStartPhase == SecondStartPhase::Searching) {
+        m_pendingSignedOutNotice = true;
+        cancelPairingBeforeJournalClose(m_pairing);
+        seathub::dismissEndChoice();
+        finishEndedStream(true);
+        return;
+    }
     if (m_session->active() || m_appState == QLatin1String(kStateStreaming)) {
         m_pendingSignedOutNotice = true;
         return;
@@ -8321,6 +8372,14 @@ void SeatHubClient::handleHorizonReached()
                m_streamStarted ? QStringLiteral("stream") : m_lastFailedStep);
     m_liveness->stop();
     m_sessionChannel->close();
+    // Plan 270101-udp: the time limit during the gap ends the rental once and goes Home.
+    if (m_secondStartPhase == SecondStartPhase::Waiting
+        || m_secondStartPhase == SecondStartPhase::Searching) {
+        cancelPairingBeforeJournalClose(m_pairing);
+        seathub::dismissEndChoice();
+        finishEndedStream(true);
+        return;
+    }
     if (streamLost) {
         finishLostStream();
         return;
@@ -9477,7 +9536,8 @@ void SeatHubClient::handleTeardownFailed(const SeatHubFailure& failure, const QS
     setRetryBusy(false);
     if (hasRecord) {
         updateHomeStatusForEndOutbox();
-        if (!keepsShownStartFailure()) {
+        // Not Home during the gap: the rental's End is still unanswered there.
+        if (!keepsShownStartFailure() && !inSecondStartGap()) {
             setAppState(!m_signedIn ? QString::fromLatin1(kStateSignedOut)
                                     : QString::fromLatin1(kStateHome));
         }
