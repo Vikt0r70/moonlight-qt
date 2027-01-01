@@ -21670,6 +21670,79 @@ private slots:
         QVERIFY2(!QTest::currentTestFailed(), "500 then 409, Searching row");
     }
 
+    /// Review finding B1: the End question may sit on the first engine itself. 0: it is asked after
+    /// that engine's run and before its release, and answered afterwards. 1: the run closed it
+    /// unanswered. 2: the player signs out before the release. None may start a second engine.
+    void aStopOnTheClosingFirstEngineStartsNothing()
+    {
+        auto row = [&](const char* rowName, int kind) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            client.setSecondStartWaitsMs(5, 5000);
+            beginConnectingStream(client, rig);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            answerTerminalOnceTheEndIsAccepted(client);
+            // A second start would find the PC at once.
+            armTheReconnectAnswer();
+            rig.engine(0)->questionOpenAtRunEnd = kind == 1;
+            failTheControlStage(rig.engine(0), 10060, QStringLiteral("UDP 47998-48000"), 1u, 0x10u);
+            emit rig.engine(0)->sessionFinished(0);
+            bool setup = true;
+            if (kind == 0) {
+                setup = client.requestEndChoice(nullptr)
+                    && rig.engine(0)->endChoiceRequests == 1;
+                seathub::g_endChoiceOpen = true;
+            } else if (kind == 2) {
+                client.signOut();
+            }
+            emit rig.engine(0)->readyForDeletion();
+            if (kind == 0) {
+                QTest::qWait(50);
+                seathub::g_endChoiceOpen = false;
+                emit rig.engine(0)->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
+            }
+            const QString expectState = kind == 0 ? QStringLiteral("home")
+                : kind == 1                       ? QStringLiteral("connecting")
+                                                  : QStringLiteral("signed_out");
+            const bool ended = waitWithEvents([&]() {
+                return client.appState() == expectState
+                    && (kind == 0 ? protectedEndRequests() : endRequests()) >= 1;
+            }, 5000);
+            // Longer than the shortened wait, so a second start would have begun by now.
+            QTest::qWait(1200);
+            const QString state = client.appState();
+            const bool failed = client.connectFailed();
+            const int ends = endRequests();
+            const int protectedEnds = protectedEndRequests();
+            const int built = rig.built;
+            const int secondRuns = rig.engine(1)->runs.size();
+            client.session()->attachSession(nullptr);
+            QVERIFY2(!QTest::currentTestFailed(), rowName);
+            QVERIFY2(setup, rowName);
+            QVERIFY2(ended, rowName);
+            QCOMPARE(state, expectState);
+            QCOMPARE(failed, kind == 1);
+            QCOMPARE(built, 1);
+            QCOMPARE(secondRuns, 0);
+            QCOMPARE(ends, kind == 0 ? 0 : 1);
+            QCOMPARE(protectedEnds, kind == 0 ? 1 : 0);
+        };
+        QFETCH(int, kind);
+        row(QTest::currentDataTag(), kind);
+    }
+
+    void aStopOnTheClosingFirstEngineStartsNothing_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::newRow("question asked before the release") << 0;
+        QTest::newRow("question closed by the run") << 1;
+        QTest::newRow("signed out before the release") << 2;
+    }
+
     void aStopInTheGapStartsNothing()
     {
         // 0: End question open. 1: End unanswered. 2: question opened after the host answer and
