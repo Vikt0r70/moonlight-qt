@@ -60,6 +60,8 @@ struct AccountStateInfo
     QString openTopupNoticeId;
     /// `SignupStage`: `email_pending` | `phone_pending` | `complete`.
     QString signupStage;
+    /// `access_status` (`pending` for a waiting account), empty when the server sent none.
+    QString accessStatus;
     /// The held PC, or an empty `holdId` when the account has none.
     ReturnHoldInfo returnHold;
 

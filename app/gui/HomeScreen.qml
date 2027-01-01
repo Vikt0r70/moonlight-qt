@@ -77,6 +77,9 @@ Item {
     readonly property string arabicOutcome: (client && client.endReasonTextArabic)
                                             ? String(client.endReasonTextArabic) : ""
     readonly property bool contactSupport: client && client.contactSupportVisible === true
+    // The account's number is saved and it waits for an operator to activate it.
+    readonly property bool accountWaiting: client !== undefined && client !== null
+                                           && client.accountWaiting === true
 
     // ADR-0187 AD-2: the held PC. There is no countdown and no client clock; the next account frame
     // or the first `hold_expired` is what clears a stale hold.
@@ -454,17 +457,52 @@ Item {
             font.pixelSize: Metrics.fontBody
         }
 
-        // v2.0 03-06 (DD-6): offered only by the combined PC-problem outcome. It opens the website
-        // home through the facade's own openSupport() - the compiled URL (T-03-16).
+        // What a waiting account is told, in both languages. Play above stays pressable.
+        Text {
+            id: accountWaitingLine
+            objectName: "accountWaitingLine"
+            width: parent.width
+            visible: root.accountWaiting
+            text: qsTr("Your account is waiting for activation. Contact RentaPC and we'll activate it.")
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: Tokens.foregroundMutedDefault
+            font.family: Tokens.fontSansDefault
+            font.pixelSize: Metrics.fontBody
+        }
+
+        Text {
+            id: accountWaitingLineArabic
+            objectName: "accountWaitingLineArabic"
+            width: parent.width
+            visible: root.accountWaiting
+            text: "حسابك بانتظار التفعيل. تواصل مع RentaPC وسنقوم بتفعيله."
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            horizontalAlignment: Text.AlignLeft
+            LayoutMirroring.enabled: false
+            color: Tokens.foregroundMutedDefault
+            font.family: Tokens.fontArabicDefault
+            font.pixelSize: Metrics.fontBody
+        }
+
+        // v2.0 03-06 (DD-6): offered by the combined PC-problem outcome, where it opens the website
+        // home through the facade's own openSupport() - the compiled URL (T-03-16) - and to a
+        // waiting account, where it opens the activation chat.
         SeatHubButton {
             id: contactSupportButton
             objectName: "contactSupportButton"
             width: parent.width
             variant: "ghost"
-            visible: root.contactSupport
+            visible: root.contactSupport || root.accountWaiting
             text: qsTr("Contact support")
 
-            onClicked: root.client.openSupport()
+            onClicked: {
+                if (root.accountWaiting)
+                    root.client.openActivationContact()
+                else
+                    root.client.openSupport()
+            }
         }
 
         // ADR-0187 AD-2, ADR-0189 AD-1/AD-2: the held PC. Nothing is drawn without a hold, there is no

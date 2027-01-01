@@ -558,6 +558,26 @@ public:
         releaseOneShot(m_walletHolds, QStringLiteral("releaseHeldWallet"),
                        QStringLiteral("/api/wallet"));
     }
+    /// What `GET /api/me/contact` answers (phase 6 Task 10). Unset, it is today's server, which has
+    /// no such route. Status 0 is a transport failure.
+    void answerContact(int status, const QByteArray& body)
+    {
+        QMutexLocker lock(&m_mutex);
+        m_contactStatus = status;
+        m_contactBody = body;
+    }
+    void holdNextContactAnswer()
+    {
+        QMutexLocker lock(&m_mutex);
+        HoldSlot slot;
+        slot.route = QStringLiteral("/api/me/contact");
+        m_contactHolds.append(slot);
+    }
+    void releaseHeldContact()
+    {
+        releaseOneShot(m_contactHolds, QStringLiteral("releaseHeldContact"),
+                       QStringLiteral("/api/me/contact"));
+    }
     void answerLogout(int status)
     {
         QMutexLocker lock(&m_mutex);
@@ -1313,6 +1333,25 @@ protected:
         if (path == QLatin1String("/api/me")) {
             return new FakeReply(meStatus, meBody, this);
         }
+        if (path == QLatin1String("/api/me/contact")) {
+            int contactStatus = 0;
+            QByteArray contactBody;
+            bool hold = false;
+            {
+                QMutexLocker lock(&m_mutex);
+                contactStatus = m_contactStatus;
+                contactBody = m_contactBody;
+                hold = hasPendingHoldLocked(m_contactHolds);
+            }
+            auto* reply = new FakeReply(contactStatus, contactBody, this, hold ? 600000 : 0);
+            ReleaseAction deliver;
+            if (hold) {
+                QMutexLocker lock(&m_mutex);
+                bindHoldLocked(m_contactHolds, reply, path, &deliver);
+            }
+            deliverRelease(deliver);
+            return reply;
+        }
         if (path == QLatin1String("/api/wallet")) {
             bool hold = false;
             {
@@ -1697,6 +1736,9 @@ private:
     int m_walletStatus = 200;
     QByteArray m_walletBody;
     QList<HoldSlot> m_walletHolds;
+    int m_contactStatus = 404;
+    QByteArray m_contactBody = QByteArrayLiteral("{\"detail\":\"Not Found\"}");
+    QList<HoldSlot> m_contactHolds;
     int m_logoutStatus = 204;
     int m_pairingStatus = 404;
     QByteArray m_pairingBody;
@@ -22266,6 +22308,352 @@ private slots:
         client.openSupport();
         QCOMPARE(opened.size(), 1);
         QCOMPARE(opened.first(), SeatHubWeb::homeUrl());
+    }
+
+    // --- Phase 6 Task 10: a waiting account is told so, and reaches us -----------------------------
+
+    /// `GET /api/me` of an account whose number is saved. An empty status is a server that sends
+    /// none.
+    static QByteArray accountBodyWith(const QString& accessStatus, bool withPhone = true)
+    {
+        QJsonObject body = QJsonDocument::fromJson(accountBody()).object();
+        body.insert(QStringLiteral("signup_stage"), QStringLiteral("phone_pending"));
+        if (!accessStatus.isEmpty()) {
+            body.insert(QStringLiteral("access_status"), accessStatus);
+        }
+        if (!withPhone) {
+            body.remove(QStringLiteral("phone_e164"));
+        }
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    }
+
+    /// The server's 403 for a waiting account, and the 403 it sends today (kind `access.required`,
+    /// which the body does not carry, and no `code`).
+    static QByteArray waitingRefusalBody()
+    {
+        return QByteArrayLiteral(
+            "{\"status_code\":403,\"status\":false,\"error\":\"Your account is waiting for "
+            "activation. Contact RentaPC and we'll activate it.\",\"reference\":\"SH-4W2XQ1\","
+            "\"code\":\"account_waiting\"}");
+    }
+
+    static QByteArray accessRefusalBody()
+    {
+        return QByteArrayLiteral(
+            "{\"status_code\":403,\"status\":false,\"error\":\"Verify your phone number to open "
+            "your account.\",\"reference\":\"SH-5W2XQ1\"}");
+    }
+
+    /// A password sign-in of the account `me` describes. The server closes the wallet to a waiting
+    /// account.
+    void signInAccount(SeatHubClient& client, const QByteArray& me)
+    {
+        const bool pending = QJsonDocument::fromJson(me).object()
+                                 .value(QStringLiteral("access_status"))
+                                 .toString()
+            == QLatin1String("pending");
+        m_fake->answerLogin(200, QByteArrayLiteral("{\"access_token\":\"sb_at_from_login\"}"));
+        m_fake->answerMe(200, me);
+        m_fake->answerWallet(pending ? 403 : 200, pending ? waitingRefusalBody() : walletBody(90));
+        client.signInWithPassword(QStringLiteral("lina@example.com"), QStringLiteral("irrelevant"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("home"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.accountStatus(), QStringLiteral("ready"), 15000);
+    }
+
+    void signInFresh(SeatHubClient& client, const QByteArray& me)
+    {
+        isolateStore(client);
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        signInAccount(client, me);
+    }
+
+    void pushAccessStatus(SeatHubClient& client, const QString& accessStatus)
+    {
+        AccountStateInfo state;
+        state.signupStage = QStringLiteral("phone_pending");
+        state.accessStatus = accessStatus;
+        QVERIFY(QMetaObject::invokeMethod(&client, "handleAccountState", Qt::DirectConnection,
+                                          Q_ARG(AccountStateInfo, state)));
+    }
+
+    void aWaitingAccountIsToldAfterSignIn()
+    {
+        SeatHubClient client;
+        QSignalSpy told(&client, &SeatHubClient::accountWaitingChanged);
+        signInFresh(client, accountBodyWith(QStringLiteral("pending")));
+        QVERIFY(!QTest::currentTestFailed());
+
+        QVERIFY(client.accountWaiting());
+        QVERIFY(client.property("accountWaiting").toBool());
+        QCOMPARE(told.count(), 1);
+    }
+
+    void aPendingAccountWithoutANumberIsNotCalledWaiting()
+    {
+        SeatHubClient client;
+        signInFresh(client, accountBodyWith(QStringLiteral("pending"), false));
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(!client.accountWaiting());
+
+        pushAccessStatus(client, QStringLiteral("pending"));
+        QVERIFY(!client.accountWaiting());
+    }
+
+    void anUnsentOrUnknownAccessStatusIsNotWaiting_data()
+    {
+        QTest::addColumn<QString>("accessStatus");
+        QTest::newRow("none sent") << QString();
+        QTest::newRow("a value this build does not know") << QStringLiteral("on_hold");
+    }
+
+    void anUnsentOrUnknownAccessStatusIsNotWaiting()
+    {
+        QFETCH(QString, accessStatus);
+        SeatHubClient client;
+        signInFresh(client, accountBodyWith(accessStatus));
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(!client.accountWaiting());
+    }
+
+    void theWaitingStateEndsWithTheActivation()
+    {
+        SeatHubClient client;
+        signInFresh(client, accountBodyWith(QStringLiteral("pending")));
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(client.accountWaiting());
+
+        pushAccessStatus(client, QString());
+        QVERIFY(client.accountWaiting());
+
+        pushAccessStatus(client, QStringLiteral("approved"));
+        QVERIFY(!client.accountWaiting());
+        QVERIFY(client.signedIn());
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/auth/login")), 1);
+    }
+
+    void aPendingFrameMarksAnAccountWithANumber()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(!client.accountWaiting());
+
+        pushAccessStatus(client, QStringLiteral("pending"));
+        QVERIFY(client.accountWaiting());
+    }
+
+    /// The paused-stream read answers the same account as the frame does.
+    void theFallbackReadEndsTheWaitingState()
+    {
+        SeatHubClient client;
+        signInFresh(client, accountBodyWith(QStringLiteral("pending")));
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(client.accountWaiting());
+
+        client.setAccountFallbackMs(50);
+        m_fake->answerAccountState(200, QByteArrayLiteral(
+            "{\"topic\":\"account:acc-1\",\"at\":\"2027-01-01T00:00:00Z\","
+            "\"account\":{\"wallet\":{\"balance_minutes\":0},\"live_session_id\":\"\","
+            "\"open_topup_notice\":null,\"signup_stage\":\"phone_pending\","
+            "\"access_status\":\"approved\"}}"));
+        emit client.sse()->pausedChanged(true);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.accountWaiting(), 15000);
+        emit client.sse()->pausedChanged(false);
+    }
+
+    void aPendingFrameLeavesARunningPictureAlone()
+    {
+        SeatHubClient client;
+        auto* engine = new FakeEngineSession;
+        WalletTicks ticks;
+        beginStreaming(client, engine, &ticks, 90, 90);
+        QVERIFY(!QTest::currentTestFailed());
+
+        pushAccessStatus(client, QStringLiteral("pending"));
+        QVERIFY(client.accountWaiting());
+        QTest::qWait(200);
+        QCOMPARE(client.appState(), QStringLiteral("streaming"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+    }
+
+    void playOnAWaitingAccountStaysOnHome()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(!client.accountWaiting());
+        m_fake->answerPlay(403, waitingRefusalBody());
+
+        client.start();
+        QTRY_VERIFY_WITH_TIMEOUT(client.accountWaiting(), 15000);
+        QCOMPARE(client.appState(), QStringLiteral("home"));
+        QCOMPARE(client.homeStatus(), QStringLiteral("ready"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/sessions")), 1);
+    }
+
+    void anotherRefusalKeepsTheErrorScreen()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerPlay(403, accessRefusalBody());
+
+        client.start();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("error"), 15000);
+        QVERIFY(!client.accountWaiting());
+    }
+
+    void aStartedPlayEndsTheWaitingState()
+    {
+        SeatHubClient client;
+        signInFresh(client, accountBodyWith(QStringLiteral("pending")));
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(client.accountWaiting());
+        m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-activated\"}"));
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+
+        client.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!client.accountWaiting(), 15000);
+        QCOMPARE(client.appState(), QStringLiteral("connecting"));
+    }
+
+    void theContactButtonOpensTheServersLink()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QList<QUrl> opened;
+        client.setUrlOpener([&opened](const QUrl& url) {
+            opened.append(url);
+            return true;
+        });
+        const QByteArray link = QByteArrayLiteral(
+            "https://wa.me/962789688634?text=%D9%85%D8%B1%D8%AD%D8%A8%D8%A7%20a%26b");
+        m_fake->answerContact(200, "{\"whatsapp_url\":\"" + link + "\"}");
+
+        client.openActivationContact();
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 15000);
+        QCOMPARE(opened.first().toEncoded(), link);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me/contact")), 1);
+
+        // Each press reads the address again.
+        client.openActivationContact();
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 2, 15000);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me/contact")), 2);
+    }
+
+    void anUnusableContactAnswerOpensThePlainChat_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("no such route") << 404 << QByteArray("{\"detail\":\"Not Found\"}");
+        QTest::newRow("no connection") << 0 << QByteArray();
+        QTest::newRow("no address") << 200 << QByteArray("{}");
+        QTest::newRow("not text") << 200 << QByteArray("{\"whatsapp_url\":5}");
+        QTest::newRow("http") << 200
+                              << QByteArray("{\"whatsapp_url\":\"http://wa.me/962789688634\"}");
+        QTest::newRow("another host")
+            << 200 << QByteArray("{\"whatsapp_url\":\"https://example.com/962789688634\"}");
+        QTest::newRow("a host that only starts alike")
+            << 200 << QByteArray("{\"whatsapp_url\":\"https://wa.me.example.com/1\"}");
+        QTest::newRow("wa.me as a user name")
+            << 200 << QByteArray("{\"whatsapp_url\":\"https://wa.me@example.com/1\"}");
+    }
+
+    void anUnusableContactAnswerOpensThePlainChat()
+    {
+        QFETCH(int, status);
+        QFETCH(QByteArray, body);
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QList<QUrl> opened;
+        client.setUrlOpener([&opened](const QUrl& url) {
+            opened.append(url);
+            return true;
+        });
+        m_fake->answerContact(status, body);
+
+        client.openActivationContact();
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 15000);
+        QTest::qWait(100);
+        QCOMPARE(opened.size(), 1);
+        QCOMPARE(opened.first(), QUrl(QStringLiteral("https://wa.me/962789688634")));
+    }
+
+    void aSecondPressWhileTheAddressIsReadOpensNothingMore()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QList<QUrl> opened;
+        client.setUrlOpener([&opened](const QUrl& url) {
+            opened.append(url);
+            return true;
+        });
+        m_fake->answerContact(200, QByteArrayLiteral(
+                                       "{\"whatsapp_url\":\"https://wa.me/962789688634?text=a\"}"));
+        m_fake->holdNextContactAnswer();
+
+        client.openActivationContact();
+        client.openActivationContact();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/me/contact")), 1, 15000);
+        m_fake->releaseHeldContact();
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 15000);
+        QTest::qWait(200);
+        QCOMPARE(opened.size(), 1);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me/contact")), 1);
+    }
+
+    void aContactAnswerAfterASignOutIsDropped()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QList<QUrl> opened;
+        client.setUrlOpener([&opened](const QUrl& url) {
+            opened.append(url);
+            return true;
+        });
+        m_fake->answerContact(200, QByteArrayLiteral(
+                                       "{\"whatsapp_url\":\"https://wa.me/962789688634?text=a\"}"));
+        m_fake->holdNextContactAnswer();
+        client.openActivationContact();
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/me/contact")), 1, 15000);
+
+        client.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+        m_fake->releaseHeldContact();
+        QTest::qWait(300);
+        QCOMPARE(opened.size(), 0);
+
+        // The dropped press does not keep the next account's button shut.
+        signInAccount(client, accountBodyWith(QStringLiteral("pending")));
+        QVERIFY(!QTest::currentTestFailed());
+        client.openActivationContact();
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 15000);
+    }
+
+    void signingOutForgetsTheWaitingState()
+    {
+        SeatHubClient client;
+        signInFresh(client, accountBodyWith(QStringLiteral("pending")));
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(client.accountWaiting());
+
+        client.signOut();
+        QVERIFY(!client.accountWaiting());
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 15000);
+
+        // Another account, whose answer names no status, does not inherit it.
+        signInAccount(client, accountBodyWith(QString()));
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(!client.accountWaiting());
     }
 
     void theArabicRunAndContactSupportAreForgottenWhenTheNextSessionBegins()

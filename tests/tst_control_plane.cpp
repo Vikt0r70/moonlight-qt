@@ -2831,6 +2831,46 @@ private slots:
         QVERIFY(!AccountInfo::parse(emptyId, &account));
     }
 
+    void theAccountReadCarriesTheAccessStatus()
+    {
+        // Phase 6 Task 10: empty means the server sent none. The same object is parsed into again,
+        // so a field the next answer leaves out does not survive from the one before.
+        QJsonObject body;
+        body.insert(QStringLiteral("id"), QStringLiteral("abc"));
+        AccountInfo account;
+
+        body.insert(QStringLiteral("access_status"), QStringLiteral("pending"));
+        QVERIFY(AccountInfo::parse(body, &account));
+        QCOMPARE(account.accessStatus, QStringLiteral("pending"));
+
+        body.insert(QStringLiteral("access_status"), QStringLiteral("approved"));
+        QVERIFY(AccountInfo::parse(body, &account));
+        QCOMPARE(account.accessStatus, QStringLiteral("approved"));
+
+        body.remove(QStringLiteral("access_status"));
+        QVERIFY(AccountInfo::parse(body, &account));
+        QCOMPARE(account.accessStatus, QString());
+    }
+
+    void fetchContact_getsTheDocumentedRouteWithTheCredential()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        client.setAccessToken(QStringLiteral("opaque-access-token"));
+        fake->status = 200;
+        fake->body = QByteArrayLiteral("{\"whatsapp_url\":\"https://wa.me/962789688634\"}");
+
+        bool called = false;
+        client.fetchContact([&](const ControlPlaneResult&) { called = true; });
+        QTRY_VERIFY(called);
+
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/me/contact"));
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("GET"));
+        QCOMPARE(fake->lastRequest.rawHeader("Authorization"),
+                 QByteArrayLiteral("Bearer opaque-access-token"));
+    }
+
     void fetchMe_withoutACredential_attachesNoAuthorizationHeader()
     {
         ControlPlaneClient client;

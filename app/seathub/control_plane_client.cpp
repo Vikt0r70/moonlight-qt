@@ -355,6 +355,7 @@ bool AccountInfo::parse(const QJsonObject& body, AccountInfo* out)
     account.email = body.value(QStringLiteral("email")).toString();
     account.phoneE164 = body.value(QStringLiteral("phone_e164")).toString();
     account.emailVerified = body.value(QStringLiteral("email_verified")).toBool(false);
+    account.accessStatus = body.value(QStringLiteral("access_status")).toString();
 
     *out = account;
     return true;
@@ -1616,6 +1617,11 @@ void ControlPlaneClient::logout(Callback callback)
 void ControlPlaneClient::fetchMe(Callback callback)
 {
     send(QStringLiteral("GET"), QStringLiteral("/api/me"), QByteArray(), true, callback);
+}
+
+void ControlPlaneClient::fetchContact(Callback callback)
+{
+    send(QStringLiteral("GET"), QStringLiteral("/api/me/contact"), QByteArray(), true, callback);
 }
 
 void ControlPlaneClient::fetchTelemetry(Callback callback)

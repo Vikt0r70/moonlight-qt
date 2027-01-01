@@ -351,6 +351,8 @@ struct AccountInfo
     QString email;
     QString phoneE164;
     bool emailVerified = false;
+    /// `access_status` (`pending` for a waiting account), empty when the server sent none.
+    QString accessStatus;
 
     static bool parse(const QJsonObject& body, AccountInfo* out);
 };
@@ -691,6 +693,10 @@ public:
 
     /// `GET /api/me`. Authenticated. `Account`.
     void fetchMe(Callback callback);
+
+    /// `GET /api/me/contact`. Authenticated. `whatsapp_url`: where a waiting account reaches
+    /// RentaPC.
+    void fetchContact(Callback callback);
 
     /// `GET /api/me/telemetry` (06.3.1 D-01, contract 3.2.0). Authenticated. `TelemetryConfig`:
     /// the Sentry DSN this account's SeatHub should use, or null when telemetry is off. A 401

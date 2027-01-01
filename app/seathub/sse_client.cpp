@@ -39,6 +39,7 @@ bool AccountStateInfo::parse(const QJsonObject& account, AccountStateInfo* out)
     }
 
     info.signupStage = account.value(QStringLiteral("signup_stage")).toString();
+    info.accessStatus = account.value(QStringLiteral("access_status")).toString();
 
     // ADR-0187 AD-3: the held PC, or nothing. Null, an object without a hold id and a non-object
     // all read as "no hold"; a `host_id` is never read even if an old server sent one.

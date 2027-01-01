@@ -544,6 +544,34 @@ private slots:
         QCOMPARE(spy.at(0).at(0).value<AccountStateInfo>().balanceMinutes, qint64(-3));
     }
 
+    void theAccountFrameCarriesTheAccessStatus_data()
+    {
+        QTest::addColumn<QByteArray>("member");
+        QTest::addColumn<QString>("expected");
+        QTest::newRow("pending") << QByteArray(",\"access_status\":\"pending\"")
+                                 << QStringLiteral("pending");
+        QTest::newRow("approved") << QByteArray(",\"access_status\":\"approved\"")
+                                  << QStringLiteral("approved");
+        QTest::newRow("missing") << QByteArray() << QString();
+    }
+
+    void theAccountFrameCarriesTheAccessStatus()
+    {
+        // Phase 6 Task 10: empty means the server sent none.
+        QFETCH(QByteArray, member);
+        QFETCH(QString, expected);
+
+        SseClient client;
+        QSignalSpy spy(&client, &SseClient::accountState);
+        client.feed(QByteArray("event: account.state\n"
+                               "data: {\"topic\":\"account:acc-1\",\"at\":\"2027-01-01T00:00:00Z\","
+                               "\"account\":{\"wallet\":{\"balance_minutes\":0},\"live_session_id\":\"\","
+                               "\"open_topup_notice\":null,\"signup_stage\":\"phone_pending\"")
+                    + member + QByteArray("}}\n\n"));
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.at(0).at(0).value<AccountStateInfo>().accessStatus, expected);
+    }
+
     // --- Task 2: the connection --------------------------------------------------------------
 
     void liveOnlyAfterAliveWhenHelloNamesIt()

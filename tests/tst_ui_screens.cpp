@@ -360,6 +360,7 @@ class FakeShellClient : public QObject
     // positive case can switch it on; every existing slot's default (false) is unchanged, so their
     // instant reveals keep working exactly as before.
     Q_PROPERTY(bool animationEffects READ animationEffects NOTIFY animationEffectsChanged)
+    Q_PROPERTY(bool accountWaiting READ accountWaiting NOTIFY accountWaitingChanged)
     // D-04, ADR-0067.
     Q_PROPERTY(bool liveUpdatesPaused READ liveUpdatesPaused NOTIFY liveUpdatesPausedChanged)
     // D-07, ADR-0067.
@@ -837,7 +838,17 @@ public:
     }
     Q_INVOKABLE void openSupport() { ++m_supportOpens; }
     int supportOpens() const { return m_supportOpens; }
+    // Phase 6 Task 10: the waiting account, set the way the facade sets it.
+    bool accountWaiting() const { return m_accountWaiting; }
+    void setAccountWaiting(bool waiting)
+    {
+        m_accountWaiting = waiting;
+        emit accountWaitingChanged();
+    }
+    Q_INVOKABLE void openActivationContact() { ++m_activationOpens; }
+    int activationOpens() const { return m_activationOpens; }
 signals:
+    void accountWaitingChanged();
     void outcomeExtrasChanged();
     void queuePlaceTextChanged();
     void startPathChanged();
@@ -1081,6 +1092,8 @@ private:
     QString m_supportHolidayText;
     QString m_supportHolidayTextArabic;
     int m_supportOpens = 0;
+    bool m_accountWaiting = false;
+    int m_activationOpens = 0;
     QString m_identity = QStringLiteral("+962 7 0001 0002");
     QString m_reference;
     QVariantMap m_failure;
@@ -1335,6 +1348,7 @@ private slots:
     void waitingShowsTheCustomersPlaceInBothLanguages();
     void theClientRaisesNoNotificationOfAnyKind();
     void homeNoLongerCarriesTheBalanceElement();
+    void homeTellsAWaitingAccountWhatToDo();
     void appHeaderCarriesTheWordmarkTheBalanceAndTheMenuInThatOrder();
     void theShellGivesEverySignedInViewTheHeaderAndNeitherSignInNorTheSplash();
     void balancePillDrawsEachOfItsStates();
@@ -8049,6 +8063,80 @@ void TstUiScreens::homeShowsBothLinesOfAStartupOutcome()
     QVERIFY(effectivelyVisible(support));
     QMetaObject::invokeMethod(support, "clicked");
     QCOMPARE(client.supportOpens(), 1);
+}
+
+// Phase 6 Task 10: a waiting account reads what to do in both languages, reaches RentaPC from the
+// support button and can still press Play.
+void TstUiScreens::homeTellsAWaitingAccountWhatToDo()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    QString error;
+    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
+    QVERIFY2(screen, qPrintable(error));
+    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
+
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(960, 640);
+    item->setParentItem(window.contentItem());
+    item->setPosition(QPointF(0, 64));
+    item->setSize(QSizeF(960, 576));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+
+    auto* english = screen->findChild<QQuickItem*>(QStringLiteral("accountWaitingLine"));
+    auto* arabic = screen->findChild<QQuickItem*>(QStringLiteral("accountWaitingLineArabic"));
+    auto* support = screen->findChild<QQuickItem*>(QStringLiteral("contactSupportButton"));
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    QVERIFY(english && arabic && support && play);
+
+    QVERIFY(!effectivelyVisible(english));
+    QVERIFY(!effectivelyVisible(arabic));
+    QVERIFY(!effectivelyVisible(support));
+
+    client.setAccountWaiting(true);
+    window.grabWindow();
+    QVERIFY(effectivelyVisible(english));
+    QVERIFY(effectivelyVisible(arabic));
+    QVERIFY(effectivelyVisible(support));
+    QCOMPARE(english->property("text").toString(),
+             QStringLiteral("Your account is waiting for activation. Contact RentaPC and we'll "
+                            "activate it."));
+    QCOMPARE(arabic->property("text").toString(),
+             QStringLiteral("حسابك بانتظار التفعيل. تواصل مع RentaPC وسنقوم بتفعيله."));
+    QCOMPARE(arabic->property("font").value<QFont>().family(), QString::fromLatin1(kArabicFamily));
+    QCOMPARE(arabic->property("horizontalAlignment").toInt(), int(Qt::AlignLeft));
+    for (QQuickItem* line : { english, arabic }) {
+        QCOMPARE(line->property("textFormat").toInt(), 0); // Text.PlainText
+        QVERIFY(line->property("wrapMode").toInt() != 0);
+        QTRY_VERIFY(line->property("paintedWidth").toReal() <= line->width());
+        const QRectF scene = line->mapRectToScene(QRectF(0, 0, line->width(), line->height()));
+        QVERIFY(scene.left() >= 0.0 && scene.right() <= 960.0 && scene.bottom() <= 640.0);
+    }
+
+    // The keyboard reaches the button from Play.
+    QVERIFY(play->property("enabled").toBool());
+    play->forceActiveFocus();
+    QTRY_VERIFY(play->hasActiveFocus());
+    QTest::keyClick(&window, Qt::Key_Tab, Qt::ShiftModifier);
+    QTRY_VERIFY(support->hasActiveFocus());
+
+    QVERIFY(support->property("enabled").toBool());
+    QVERIFY(QMetaObject::invokeMethod(support, "clicked"));
+    QCOMPARE(client.activationOpens(), 1);
+    QCOMPARE(client.supportOpens(), 0);
+
+    client.setAccountWaiting(false);
+    QVERIFY(!effectivelyVisible(english));
+    QVERIFY(!effectivelyVisible(arabic));
+    QVERIFY(!effectivelyVisible(support));
 }
 
 // No Arabic text means no Arabic element: an empty Text would still take its gap in the column.

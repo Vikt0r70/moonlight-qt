@@ -3590,6 +3590,64 @@ void SeatHubClient::openSupport()
     }
 }
 
+void SeatHubClient::openActivationContact()
+{
+    // One read per press: a second press while it is still open opens nothing more.
+    if (m_contactReadOpen && m_contactReadEpoch == m_authEpoch) {
+        return;
+    }
+    m_contactReadOpen = true;
+    m_contactReadEpoch = m_authEpoch;
+    startNetworkThreads();
+
+    const quint64 epoch = m_authEpoch;
+    m_controlPlane->fetchContact([this, epoch](const ControlPlaneResult& result) {
+        onClientThread(this, [this, epoch, result]() {
+            // Signed out since the press: nothing is opened for the account that left.
+            if (epoch != m_authEpoch) {
+                return;
+            }
+            m_contactReadOpen = false;
+            // T-06-06: the server's link is opened only as an `https` address of `wa.me`, unchanged.
+            QUrl address(result.ok
+                             ? result.body.value(QStringLiteral("whatsapp_url")).toString()
+                             : QString());
+            if (address.scheme() != QLatin1String("https")
+                    || address.host() != QLatin1String("wa.me")) {
+                address = SeatHubWeb::activationChatUrl();
+            }
+            if (m_urlOpener) {
+                m_urlOpener(address);
+            }
+        });
+    });
+}
+
+void SeatHubClient::applyAccessStatus(const QString& accessStatus)
+{
+    // An answer that names no status says nothing about it.
+    if (accessStatus.isEmpty()) {
+        return;
+    }
+    if (accessStatus != QLatin1String("pending")) {
+        setAccountWaiting(false);
+    }
+    // Only an account with a saved number is waiting for an operator. One without is left as it is:
+    // the account read held here may be older than the number.
+    else if (!m_account.value(QStringLiteral("phone")).toString().isEmpty()) {
+        setAccountWaiting(true);
+    }
+}
+
+void SeatHubClient::setAccountWaiting(bool waiting)
+{
+    if (m_accountWaiting == waiting) {
+        return;
+    }
+    m_accountWaiting = waiting;
+    emit accountWaitingChanged();
+}
+
 void SeatHubClient::setEngineEndMessage(const QString& text)
 {
     if (m_engineEndMessage == text) {
@@ -3965,6 +4023,8 @@ void SeatHubClient::postPlayRequest()
             }
 
             setHomeStatus(QString::fromLatin1(kHomeReady));
+            // A Play the server accepted proves the account is activated.
+            setAccountWaiting(false);
             beginSession(sessionId);
             noteStepOutcome(QStringLiteral("allocate"), QStringLiteral("ok"), {}, m_playElapsed.elapsed());
         });
@@ -4011,6 +4071,10 @@ void SeatHubClient::endPlayRepeat()
 
 void SeatHubClient::applyPlayFailure(const ControlPlaneResult& result)
 {
+    // A pending account with a saved number is refused with its own `code`; every other 403 is a
+    // real failure.
+    const bool waitingForActivation = result.statusCode == 403
+        && result.body.value(QStringLiteral("code")).toString() == QLatin1String("account_waiting");
     QString allocationClass;
     if (result.failure == QLatin1String("NO_HOST_AVAILABLE")) {
         allocationClass = QStringLiteral("no_host");
@@ -4018,7 +4082,7 @@ void SeatHubClient::applyPlayFailure(const ControlPlaneResult& result)
     else if (result.statusCode == 402) {
         allocationClass = QStringLiteral("refused_balance");
     }
-    else if (result.statusCode == 409) {
+    else if (result.statusCode == 409 || waitingForActivation) {
         allocationClass = QStringLiteral("refused_state");
     }
     else if (result.statusCode == 0) {
@@ -4047,6 +4111,13 @@ void SeatHubClient::applyPlayFailure(const ControlPlaneResult& result)
     // the right answer is the sentence and the next thing to do, not the error screen.
     if (result.failure == QLatin1String("NO_HOST_AVAILABLE")) {
         setHomeStatus(QString::fromLatin1(kHomeBusy));
+        return;
+    }
+
+    // The account waits for activation: Home stays, and says what to do.
+    if (waitingForActivation) {
+        setAccountWaiting(true);
+        setHomeStatus(QString::fromLatin1(kHomeReady));
         return;
     }
 
@@ -5541,6 +5612,7 @@ void SeatHubClient::signOut()
 
     setSignedIn(false);
     m_account.clear();
+    setAccountWaiting(false);
     m_identity.clear();
     // D-17/Plan 30: the next sign-in's reports are never tagged with a previous customer's id on
     // a shared PC.
@@ -5693,6 +5765,7 @@ void SeatHubClient::setAccount(const AccountInfo& account)
     m_account.insert(QStringLiteral("email"), account.email);
     m_account.insert(QStringLiteral("phone"), account.phoneE164);
     m_account.insert(QStringLiteral("email_verified"), account.emailVerified);
+    applyAccessStatus(account.accessStatus);
 
     // What the customer is shown as: the first of the four the account has.
     m_identity.clear();
@@ -7699,6 +7772,7 @@ void SeatHubClient::handleAccountState(const AccountStateInfo& account)
     if (m_signedIn) {
         setBalance(account.balanceMinutes);
         applyReturnHold(account.returnHold);
+        applyAccessStatus(account.accessStatus);
         // H12 / ADR-0203 AM-4: the account's own live session is how a reopened RentaPC finds a
         // seat the customer already kept while waiting. It is read passively and starts nothing.
         noteLiveSession(account.liveSessionId);
@@ -7897,6 +7971,8 @@ void SeatHubClient::fetchAccountStateFallback()
                                            &account)) {
                 setBalance(account.balanceMinutes);
                 applyReturnHold(account.returnHold);
+                // While the stream is down this read is how an activation arrives.
+                applyAccessStatus(account.accessStatus);
                 // H12: the fallback read answers the same account fact the pushed frame carries, so
                 // a wait that survives with push down is still found and shown.
                 noteLiveSession(account.liveSessionId);

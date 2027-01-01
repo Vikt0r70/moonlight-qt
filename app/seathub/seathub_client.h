@@ -268,6 +268,9 @@ class SeatHubClient : public QObject
     // under the English one, non-mirrored, ADR-0043) and whether `Contact support` is offered.
     Q_PROPERTY(QString endReasonTextArabic READ endReasonTextArabic NOTIFY outcomeExtrasChanged)
     Q_PROPERTY(bool contactSupportVisible READ contactSupportVisible NOTIFY outcomeExtrasChanged)
+    // The account's number is saved and no operator has activated it yet (`access_status`
+    // `pending`, or a Play refused with `account_waiting`). Never judged by `signup_stage`.
+    Q_PROPERTY(bool accountWaiting READ accountWaiting NOTIFY accountWaitingChanged)
 
     // CUST-26 / CONT-02 (OpenAPI 3.46.0, ADR-0160): the live public content the website's operator
     // edits, read anonymously from `GET /api/content`. Each text pair is shown only while the server
@@ -485,6 +488,10 @@ public:
     bool contactSupportVisible() const { return m_contactSupportVisible; }
     /// `Contact support` opens the website home page through the same opener as every other link.
     Q_INVOKABLE void openSupport();
+    bool accountWaiting() const { return m_accountWaiting; }
+    /// The waiting account's `Contact support`: reads `GET /api/me/contact` and opens its
+    /// `whatsapp_url` unchanged when it is an `https://wa.me` address, else the plain chat.
+    Q_INVOKABLE void openActivationContact();
     QString publicGreetingText() const { return m_publicContent.greeting.en; }
     QString publicGreetingTextArabic() const { return m_publicContent.greeting.ar; }
     bool publicGreetingVisible() const { return m_publicContent.greeting.present; }
@@ -840,6 +847,7 @@ signals:
     void connectingFromHoldChanged();
     void endReasonTextChanged();
     void outcomeExtrasChanged();
+    void accountWaitingChanged();
     void publicContentChanged();
     void publicContentStatusChanged();
     void engineEndMessageChanged();
@@ -1338,6 +1346,9 @@ private:
     /// an interactive sign-in settles `accountStatus()` at "ready" the same way a launch restore
     /// does instead of leaving it "loading" until a restart.
     void setAccount(const AccountInfo& account);
+    /// Every account answer's `access_status` (empty = none sent) and the one writer of the flag.
+    void applyAccessStatus(const QString& accessStatus);
+    void setAccountWaiting(bool waiting);
     void adoptJournal();
     bool m_journalAdopted = false;
     /// D-17/Plan 30: resends every quality report this outbox is holding for `m_accountId`, once
@@ -1546,6 +1557,10 @@ private:
     QString m_endReasonText;
     QString m_endReasonTextArabic;
     bool m_contactSupportVisible = false;
+    bool m_accountWaiting = false;
+    /// A contact read is open for the sign-in it was pressed in; a sign-out moves the epoch on.
+    bool m_contactReadOpen = false;
+    quint64 m_contactReadEpoch = 0;
     /// 04-06/CUST-26: the last successful public content read, and the state of the latest one.
     PublicContent m_publicContent;
     QString m_publicContentStatus = QStringLiteral("idle");
