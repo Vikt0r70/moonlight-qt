@@ -17904,9 +17904,9 @@ private slots:
         QCOMPARE(rig.engine(0)->interrupts.load(), 1);
     }
 
-    // --- Connecting is left when the server ends a rental a Cancel had met live (F2) -------------
+    // --- Connecting stops when the server ends a rental a Cancel had met live (F2) ---------------
 
-    void aRentalTheServerEndsAfterACancelMetItLiveLeavesConnecting()
+    void aRentalTheServerEndsAfterACancelMetItLiveStopsConnecting()
     {
         LivenessAnswers answers;
         SeatHubClient client;
@@ -17927,8 +17927,10 @@ private slots:
         m_fake->answerLiveness(200, livenessBody(QStringLiteral("FAILED"),
                                                  QStringLiteral("s-stages")));
         QVERIFY(reportAndWait(client, answers));
-        QTRY_VERIFY_WITH_TIMEOUT(client.appState() != QLatin1String("connecting"), 5000);
-        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        // The connecting view stays, as for any start the server ends: it says what stopped.
+        QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 5000);
+        QCOMPARE(client.stalledReasonText(), QStringLiteral("Something went wrong on our side."));
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1, 15000);
     }
 
     void aTerminalLivenessAnswerDoesNotEndAnOrdinaryStart()
