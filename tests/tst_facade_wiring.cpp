@@ -17953,8 +17953,9 @@ private slots:
         QVERIFY(!client.hasSavedEnd());
         QCOMPARE(pairingRequests(), 2);
         // ADR-0096 pin: the next liveness report carries no engine error after the return.
-        QCOMPARE(client.liveness()->stage(), QStringLiteral("streaming"));
-        QCOMPARE(client.liveness()->reportedState(), QStringLiteral("streaming"));
+        // Both are set on the network thread, queued behind the returned picture.
+        QTRY_COMPARE_WITH_TIMEOUT(client.liveness()->stage(), QStringLiteral("streaming"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.liveness()->reportedState(), QStringLiteral("streaming"), 5000);
         QVERIFY(!client.liveness()->hasEngineError());
         QCOMPARE(client.liveness()->engineError(), 0);
         QVERIFY(client.engineEndMessage().isEmpty());
@@ -21313,6 +21314,8 @@ private slots:
         const int built = rig.built;
         const int ends = endRequests();
         const int protectedEnds = protectedEndRequests();
+        // The stage is set on the network thread, queued behind the returned picture.
+        waitWithEvents([&]() { return client.liveness()->stage() == QStringLiteral("streaming"); }, 5000);
         const QString livenessStage = client.liveness()->stage();
         QVERIFY2(thirdStarted, "the reconnect after the second start never ran");
         QVERIFY2(streamingAfterReconnect, "the reconnect never reached streaming");
