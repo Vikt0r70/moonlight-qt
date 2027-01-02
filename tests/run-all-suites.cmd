@@ -116,6 +116,7 @@ call :suite tst_end_choice
 call :suite tst_stream_record
 call :suite tst_stream_reconnect
 call :suite tst_stream_close
+call :suite tst_tv_wall
 
 if defined FAILED goto :failed
 

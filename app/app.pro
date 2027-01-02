@@ -272,6 +272,8 @@ SOURCES += \
     seathub/osd_renderer.cpp \
     seathub/osd_compositor.cpp \
     seathub/single_instance.cpp \
+    seathub/tv_wall_scene.cpp \
+    seathub/tv_wall_item.cpp \
     streaming/streamutils.cpp \
     backend/autoupdatechecker.cpp \
     path.cpp \
@@ -363,6 +365,8 @@ HEADERS += \
     seathub/osd_compositor.h \
     seathub/single_instance.h \
     seathub/stats_catalogue.h \
+    seathub/tv_wall_scene.h \
+    seathub/tv_wall_item.h \
     streaming/video/decoder.h \
     streaming/streamutils.h \
     backend/autoupdatechecker.h \

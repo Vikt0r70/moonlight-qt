@@ -57,6 +57,7 @@
 #include "seathub/update_feed_client.h"
 #include "seathub/reporting_consent.h"
 #include "seathub/velopack_updater.h"
+#include "seathub/tv_wall_item.h"
 
 #if defined(Q_OS_WIN32)
 #define IS_UNSPECIFIED_HANDLE(x) ((x) == INVALID_HANDLE_VALUE || (x) == NULL)
@@ -789,6 +790,7 @@ int main(int argc, char *argv[])
                                                "SettingsBridge is owned by SeatHubClient");
     qmlRegisterUncreatableType<UpdateFeedClient>("SeatHub", 1, 0, "UpdateFeedClient",
                                                  "UpdateFeedClient is owned by SeatHubClient");
+    qmlRegisterType<seathub::TvWallItem>("SeatHub.Look", 1, 0, "TvWall");
 
     // The design tokens. Tokens.qml is a byte-for-byte copy of seathub-web's generated
     // `npm run tokens:build` output (Phase 2.1, D-20/D-54); Metrics.qml is the fork-side

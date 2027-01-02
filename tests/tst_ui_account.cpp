@@ -4,6 +4,7 @@
  *****************************************************************************/
 
 #include "ui_fixture.h"
+#include "seathub/tv_wall_item.h"
 
 using namespace UiFixture;
 
@@ -60,6 +61,7 @@ void TstUiAccount::initTestCase()
 {
     QVERIFY2(!guiDir().isEmpty(), "app/gui could not be located from the test binary");
     QQuickStyle::setStyle(QStringLiteral("Basic"));
+    qmlRegisterType<seathub::TvWallItem>("SeatHub.Look", 1, 0, "TvWall");
 }
 
 void TstUiAccount::restoreSplashShowsItsLineAndNeverTheSignInForm()

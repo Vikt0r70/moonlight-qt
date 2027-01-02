@@ -4,4 +4,8 @@
 include(ui_fixture.pri)
 
 TARGET = tst_ui_account
-SOURCES += tst_ui_account.cpp
+SOURCES += tst_ui_account.cpp \
+    ../app/seathub/tv_wall_scene.cpp \
+    ../app/seathub/tv_wall_item.cpp
+HEADERS += ../app/seathub/tv_wall_scene.h \
+    ../app/seathub/tv_wall_item.h
