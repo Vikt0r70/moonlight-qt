@@ -25847,10 +25847,10 @@ private slots:
         };
 
         QJsonObject me = QJsonDocument::fromJson(accountBody()).object();
-        me.insert(QStringLiteral("username"), QStringLiteral("omar79"));
+        me.insert(QStringLiteral("username"), QStringLiteral("player1"));
         signInAccount(client, QJsonDocument(me).toJson(QJsonDocument::Compact));
         QVERIFY(!QTest::currentTestFailed());
-        QTRY_VERIFY_WITH_TIMEOUT(said(QStringLiteral("Signed in as omar79")), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(said(QStringLiteral("Signed in as player1")), 15000);
 
         emit client.sse()->liveUpdatesBack();
         QVERIFY(said(QStringLiteral("Reconnected to RentaPC")));
