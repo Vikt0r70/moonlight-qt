@@ -306,6 +306,9 @@ struct SessionInfo
     /// non-boolean leave it false so the facade falls back to a `boot` start.
     bool hasCancelMinimumApplies = false;
     bool cancelMinimumApplies = false;
+    /// 06-07: a failed return to a kept PC whose time was not given back, because the limit of
+    /// returns without proof was reached. Only a JSON `true` counts.
+    bool returnOverLimit = false;
     /// 3.59.0/ADR-0203 AD-8: the seat this session keeps, when the customer held it. `minutes` is one
     /// of 10/30/60, or 0 under `noLimit`; `billingFrom` is the press for a boot start and empty for a
     /// queue start, which bills from READY. `hasSeatHold` false means no hold (absent, null or a

@@ -11,6 +11,7 @@
 
 #include <QString>
 #include <QUrl>
+#include <QUrlQuery>
 
 namespace SeatHubWeb {
 
@@ -32,12 +33,22 @@ inline QUrl homeUrl()
 
 // The plain activation chat: where a waiting account's `Contact support` goes when the server's own
 // address (`GET /api/me/contact`) could not be read or is not an `https://wa.me` one. The app adds
-// no message to it.
+// no message to it there; `supportChatUrl` is the same chat with one.
 inline constexpr const char* kActivationChatUrl = "https://wa.me/962789688634";
 
 inline QUrl activationChatUrl()
 {
     return QUrl(QString::fromLatin1(kActivationChatUrl));
+}
+
+/// 06-07: the same chat with the message already written.
+inline QUrl supportChatUrl(const QString& message)
+{
+    QUrl chat = activationChatUrl();
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("text"), message);
+    chat.setQuery(query);
+    return chat;
 }
 
 /// The full address for one of the three paths above. An unknown path yields an empty URL, so a

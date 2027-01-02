@@ -24,7 +24,8 @@
         "return_hold_id": null,
         "start_path": null,
         "seat_hold": null,
-        "cancel_minimum_applies": false
+        "cancel_minimum_applies": false,
+        "return_over_limit": null
       },
       "copy": {
         "en_long": "Your PC had a problem, and no other free PC is available right now. You were not charged. Contact support.",
@@ -57,7 +58,8 @@
         "return_hold_id": null,
         "start_path": null,
         "seat_hold": null,
-        "cancel_minimum_applies": false
+        "cancel_minimum_applies": false,
+        "return_over_limit": null
       },
       "copy": {
         "en_long": "We can't start a PC right now. Please try again later. You were not charged.",
@@ -90,7 +92,8 @@
         "return_hold_id": null,
         "start_path": null,
         "seat_hold": null,
-        "cancel_minimum_applies": false
+        "cancel_minimum_applies": false,
+        "return_over_limit": null
       },
       "copy": {
         "en_long": "Our team cancelled your request for a PC. You were not charged.",
@@ -174,7 +177,8 @@
         "return_hold_id": null,
         "start_path": null,
         "seat_hold": null,
-        "cancel_minimum_applies": false
+        "cancel_minimum_applies": false,
+        "return_over_limit": null
       },
       "copy": null,
       "contact_support": false

@@ -244,7 +244,12 @@ SeatHubFailure mapEndBlame(const QString& blame, const QString& reference)
 
 QString overLimitWording(const QString& text)
 {
-    return text;
+    QString cut = text;
+    // With the space before it, or the one after it when it opens the text.
+    cut.remove(QStringLiteral(" You were not charged."));
+    cut.remove(QStringLiteral("You were not charged. "));
+    cut.remove(QStringLiteral("You were not charged."));
+    return cut;
 }
 
 QString chargedHoldWording(const QString& text, bool chargedHold)

@@ -54,6 +54,9 @@ Item {
     readonly property string arabicOutcome: root.client && root.client.endReasonTextArabic
                                             ? String(root.client.endReasonTextArabic) : ""
     readonly property bool contactSupport: root.client && root.client.contactSupportVisible === true
+    // 06-07: a return to a kept PC that failed past the limit got no time back, and says so.
+    readonly property string returnOverLimit: root.client && root.client.returnOverLimitText
+                                              ? String(root.client.returnOverLimitText) : ""
     // CUST-21/ADR-0171: the customer's own place while a live hostless wait is open, in both
     // approved scripts. Separate from the stage line, which names progress and never a number.
     readonly property string queuePlace: root.client && root.client.queuePlaceText
@@ -343,6 +346,19 @@ Item {
                 lineHeight: 1.4
             }
 
+            Text {
+                objectName: "returnOverLimitLine"
+                width: parent.width
+                visible: text.length > 0
+                text: root.returnOverLimit
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Tokens.foregroundDefault
+                font.family: Tokens.fontSansDefault
+                font.pixelSize: Metrics.fontBody
+                lineHeight: 1.4
+            }
+
             Row {
                 objectName: "stalledReferenceRow"
                 spacing: Metrics.s2
@@ -569,15 +585,15 @@ Item {
             }
         }
 
-        // v2.0 03-06 (REQ-CUST01, DD-6): only the combined PC-problem outcome (copy.md row 652) offers
-        // this, beside the two ways on. It opens the website home through the facade's own
-        // openSupport() - the compiled URL, never anything the server sent (T-03-16).
+        // v2.0 03-06 (REQ-CUST01, DD-6): the combined PC-problem outcome (copy.md row 652) offers
+        // this, beside the two ways on, and so does a return that got no time back (06-07). The
+        // facade's openSupport() picks the compiled address (T-03-16).
         SeatHubButton {
             id: contactSupportButton
             objectName: "contactSupportButton"
             width: parent.width
             variant: "ghost"
-            visible: root.failed && root.contactSupport
+            visible: root.failed && (root.contactSupport || root.returnOverLimit.length > 0)
             text: qsTr("Contact support")
 
             onClicked: root.client.openSupport()

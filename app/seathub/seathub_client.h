@@ -489,7 +489,7 @@ public:
     QString endReasonText() const { return m_endReasonText; }
     QString endReasonTextArabic() const { return m_endReasonTextArabic; }
     bool contactSupportVisible() const { return m_contactSupportVisible; }
-    QString returnOverLimitText() const { return QString(); }
+    QString returnOverLimitText() const;
     /// `Contact support` opens the website home page through the same opener as every other link.
     Q_INVOKABLE void openSupport();
     bool accountWaiting() const { return m_accountWaiting; }
@@ -1161,6 +1161,11 @@ private:
     int jitteredReconnectDelay(int baseMs) const;
     double reconnectJitter() const;
     void setEndReasonText(const QString& text, const QString& endReason = QString());
+    /// 06-07: the server said this return got no time back. Rewrites a failure already shown.
+    void noteReturnOverLimit(const QString& endReference);
+    void clearReturnOverLimit();
+    /// The reference the over-limit sentence and its chat message carry, or empty.
+    QString returnOverLimitReference() const;
     /// The Arabic line and the support control for `endReason`. `arabicOverride`, when given, is
     /// used instead of the table lookup - the `PLAY_COOLDOWN` sentence needs the server's own
     /// English and how long, which that reason does not know on its own.
@@ -1636,6 +1641,9 @@ private:
     QString m_endReasonText;
     QString m_endReasonTextArabic;
     bool m_contactSupportVisible = false;
+    // 06-07: this failed return got no time back, and the session's own reference for it.
+    bool m_returnOverLimit = false;
+    QString m_returnOverLimitReference;
     bool m_accountWaiting = false;
     /// A contact read is open for the sign-in it was pressed in; a sign-out moves the epoch on.
     bool m_contactReadOpen = false;

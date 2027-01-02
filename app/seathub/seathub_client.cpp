@@ -1344,6 +1344,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
         emit cancelUnconfirmedChanged();
     }
     setAttachedSession(sessionId);
+    clearReturnOverLimit(); // 06-07: the sentence belongs to the attempt before this one.
     // H12 / ADR-0203 AM-4: this attempt owns the screen, so a waiting seat recovered for another
     // device's wait is no longer shown, and nothing of it may be reused for this Play.
     m_seatHoldSessionId.clear();
@@ -1541,6 +1542,11 @@ void SeatHubClient::setAppState(const QString& state)
         stopSecondStartTimer();
         m_secondStartPhase = SecondStartPhase::Spent;
     }
+    // 06-07: Home has a `Contact support` too, which must not open the chat of a return.
+    if (m_appState == QLatin1String(kStateConnecting)
+        && state != QLatin1String(kStateConnecting)) {
+        clearReturnOverLimit();
+    }
     // Logged so a run's own log records the whole UI lifecycle. Without this the only way to
     // tell how far the tracer reached is a screenshot, and "did the window hide before the
     // stream window existed" (D-01) is not something a screenshot can answer.
@@ -1609,6 +1615,7 @@ void SeatHubClient::setSignedIn(bool signedIn)
         m_activeTermsLatched = false;
         m_endReaskScheduled = false;
         ++m_endReaskToken;
+        clearReturnOverLimit(); // 06-07: it was this account's return.
     }
     emit signedInChanged();
     updateDiagnosticsNotice();
@@ -3493,9 +3500,72 @@ bool SeatHubClient::connectingSession() const
     return m_appState == QLatin1String(kStateConnecting) && inControlPlaneSession();
 }
 
+QString SeatHubClient::returnOverLimitReference() const
+{
+    // The shape check of `searchableReference` is what lets only an `SH-` code into the address.
+    const QString shown = SeatHubFailure::searchableReference(
+        m_failure.value(QStringLiteral("reference")).toString());
+    return shown.isEmpty() ? m_returnOverLimitReference : shown;
+}
+
+QString SeatHubClient::returnOverLimitText() const
+{
+    if (!m_returnOverLimit || !m_connectFailed) {
+        return QString();
+    }
+    const QString text = QStringLiteral(
+        "Your time on this PC kept running during this try, and we did not give it back "
+        "automatically. If the fault was ours, we will give back the time or minutes it cost you. ");
+    const QString reference = returnOverLimitReference();
+    return reference.isEmpty()
+               ? text + QStringLiteral("Contact support.")
+               : text + QStringLiteral("Contact support and send us the reference %1.").arg(reference);
+}
+
+void SeatHubClient::noteReturnOverLimit(const QString& endReference)
+{
+    const QString shownBefore = returnOverLimitText();
+    const QString reference = SeatHubFailure::searchableReference(endReference);
+    if (!reference.isEmpty()) {
+        m_returnOverLimitReference = reference;
+    }
+    if (m_returnOverLimit) {
+        if (returnOverLimitText() != shownBefore) {
+            emit returnOverLimitChanged();
+        }
+        return;
+    }
+    m_returnOverLimit = true;
+    // A failure already on the screen was written before this was known.
+    if (m_connectFailed) {
+        m_failure.insert(QStringLiteral("error"),
+                         overLimitWording(m_failure.value(QStringLiteral("error")).toString()));
+        if (!m_stalledReasonPlain) {
+            m_stalledReasonText = overLimitWording(m_stalledReasonText);
+        }
+        if (!m_endReasonTextArabic.isEmpty()) {
+            m_endReasonTextArabic.clear();
+            emit outcomeExtrasChanged();
+        }
+        emit failureChanged();
+        emit connectFailedChanged();
+    }
+    emit returnOverLimitChanged();
+}
+
+void SeatHubClient::clearReturnOverLimit()
+{
+    m_returnOverLimitReference.clear();
+    if (m_returnOverLimit) {
+        m_returnOverLimit = false;
+        emit returnOverLimitChanged();
+    }
+}
+
 void SeatHubClient::clearStall()
 {
     m_sessionRefused = false;
+    clearReturnOverLimit();
     if (!m_connectFailed && m_stalledStepText.isEmpty() && m_stalledReasonText.isEmpty()) {
         return;
     }
@@ -3558,6 +3628,12 @@ void SeatHubClient::raiseConnectFailure(const SeatHubFailure& failure, const QSt
         reasonText = shown.error.toHtmlEscaped();
     }
 
+    // 06-07: `You were not charged.` is untrue for a return that got no time back.
+    if (m_returnOverLimit && !failure.verbatim) {
+        shown.error = overLimitWording(shown.error);
+        reasonText = overLimitWording(reasonText);
+    }
+
     m_failure = shown.toVariantMap();
     // Stopped at the stage that was active. Before anything was read that is the first one: it is
     // where a session that exists begins.
@@ -3565,12 +3641,18 @@ void SeatHubClient::raiseConnectFailure(const SeatHubFailure& failure, const QSt
     m_stalledReasonText = reasonText;
     m_stalledReasonPlain = failure.verbatim;
     setOutcomeExtras(endReason);
+    if (m_returnOverLimit) {
+        // The Arabic lines of some endings also say nothing was taken.
+        m_endReasonTextArabic.clear();
+        emit outcomeExtrasChanged();
+    }
     m_connectFailed = true;
     qCInfo(seathubClient) << "connecting stopped at stage" << m_connectStage;
 
     m_sessionChannel->close();
     emit failureChanged();
     emit connectFailedChanged();
+    emit returnOverLimitChanged();
 }
 
 void SeatHubClient::resetConnecting()
@@ -3647,12 +3729,22 @@ void SeatHubClient::setOutcomeExtras(const QString& endReason, const QString& ar
 
 void SeatHubClient::openSupport()
 {
-    // DD-6: the support channel is NEEDS-USER (owner has not chosen WhatsApp, email or a form), so
-    // `Contact support` opens the website home, where the customer can reach the team, and nothing
-    // the server sent. Change this one line when the owner names the channel.
-    if (m_urlOpener) {
-        m_urlOpener(SeatHubWeb::homeUrl());
+    // DD-6: `Contact support` opens the website home, where the customer can reach the team, and
+    // nothing the server sent. 06-07: while the screen says a return got no time back, it opens the
+    // support chat instead, and only the shape-checked reference goes into the message.
+    if (!m_urlOpener) {
+        return;
     }
+    if (returnOverLimitText().isEmpty()) {
+        m_urlOpener(SeatHubWeb::homeUrl());
+        return;
+    }
+    QString message = QStringLiteral("Hi RentaPC, my return to a PC failed.");
+    const QString reference = returnOverLimitReference();
+    if (!reference.isEmpty()) {
+        message += QStringLiteral(" Reference: %1").arg(reference);
+    }
+    m_urlOpener(SeatHubWeb::supportChatUrl(message));
 }
 
 void SeatHubClient::openActivationContact()
@@ -7889,6 +7981,9 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
                                         : QString::fromLatin1(kStateHome));
             }
             else {
+                if (session.returnOverLimit) {
+                    noteReturnOverLimit(session.endReference);
+                }
                 raiseConnectFailure(SeatHubFailure::generic(), session.endReason,
                                     session.minutesBilled);
             }
@@ -7933,8 +8028,13 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         if (quietReason) {
             setEndReasonText(QString(), QString());
         } else {
-            setEndReasonText(endSentence(session.endReason, session.minutesBilled),
-                             session.endReason);
+            const QString line = endSentence(session.endReason, session.minutesBilled);
+            const bool overLimit = session.returnOverLimit || m_returnOverLimit;
+            setEndReasonText(overLimit ? overLimitWording(line) : line, session.endReason);
+            if (overLimit && !m_endReasonTextArabic.isEmpty()) {
+                m_endReasonTextArabic.clear();
+                emit outcomeExtrasChanged();
+            }
         }
     }
 }
@@ -9540,9 +9640,20 @@ void SeatHubClient::finishAttachedEnd(const SessionInfo& finalSession, const QSt
         if (quietReason) {
             setEndReasonText(QString(), QString());
         } else {
-            setEndReasonText(endSentence(finalSession.endReason, finalSession.minutesBilled),
-                             finalSession.endReason);
+            const QString line = endSentence(finalSession.endReason, finalSession.minutesBilled);
+            const bool overLimit = finalSession.returnOverLimit || m_returnOverLimit;
+            setEndReasonText(overLimit ? overLimitWording(line) : line, finalSession.endReason);
+            if (overLimit && !m_endReasonTextArabic.isEmpty()) {
+                m_endReasonTextArabic.clear();
+                emit outcomeExtrasChanged();
+            }
         }
+    }
+
+    // 06-07: only this session's own read, and only while its failure is on the screen.
+    if (m_connectFailed && finalSession.returnOverLimit && !m_sessionId.isEmpty()
+        && sessionId == m_sessionId && m_appState == QLatin1String(kStateConnecting)) {
+        noteReturnOverLimit(finalSession.endReference);
     }
 
     // 06.1's ADR item 4 / J-22: the connecting view already showed the client's own best guess the
@@ -9562,6 +9673,9 @@ void SeatHubClient::finishAttachedEnd(const SessionInfo& finalSession, const QSt
         SeatHubFailure blamed = mapEndBlame(finalSession.endBlame, finalSession.endReference);
         // ADR-0223: a return to a charged hold is not free; the blame sentence says so too.
         blamed.error = chargedHoldWording(blamed.error, m_attemptFromChargedHold);
+        if (m_returnOverLimit) {
+            blamed.error = overLimitWording(blamed.error);
+        }
         if (m_stalledReasonPlain) {
             // ADR-0091: the sentence stays Moonlight's; only the server's reference is taken.
             m_failure.insert(QStringLiteral("reference"), blamed.reference);
@@ -9572,6 +9686,10 @@ void SeatHubClient::finishAttachedEnd(const SessionInfo& finalSession, const QSt
         }
         emit failureChanged();
         emit connectFailedChanged();
+        if (m_returnOverLimit) {
+            // The reference in the sentence may just have arrived.
+            emit returnOverLimitChanged();
+        }
     }
 
     // BL-02: defer completion only while a replacement engine is still inside its blocking start.
