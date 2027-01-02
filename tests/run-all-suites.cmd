@@ -99,6 +99,9 @@ call :suite tst_teardown
 call :suite tst_threading
 call :suite tst_token_store
 call :suite tst_ui_screens
+call :suite tst_ui_account
+call :suite tst_ui_play
+call :suite tst_ui_settings
 call :suite tst_update_feed
 call :suite tst_install_journal
 call :suite tst_update_retry
