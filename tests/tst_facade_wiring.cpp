@@ -21620,6 +21620,376 @@ private slots:
         QCOMPARE(ends, 1);
         QCOMPARE(body.value(QStringLiteral("hold")), QJsonValue(true));
         QCOMPARE(body.value(QStringLiteral("hold_minutes")).toInt(), 30);
+        QCOMPARE(body.value(QStringLiteral("active_end_confirmed")), QJsonValue(true));
+    }
+
+    // ---- 06-07 Task 1b: an End question without an answer ends the rental -------------------------
+
+    /// The refused End's second question stays open: the rental ends with one End that carries no
+    /// choice, whatever the first answer was.
+    void aRefusedEndWithoutASecondAnswerEndsTheRental()
+    {
+        const QString end = QStringLiteral("/api/sessions/s-live/end");
+        auto row = [&](const char* rowName, const EndChoiceAnswer& given) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            client.setEndQuestionAnswerMs(200);
+            reachTheGap(client, rig, false);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            answerTerminalOnceTheEndIsAccepted(client);
+            m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("ACTIVE"));
+            m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                                   QStringLiteral("SH-4K2XQ1")));
+            m_fake->answerEnd(200);
+            QSignalSpy teardownDone(client.teardown(), &TeardownController::teardownCompleted);
+            const bool asked = client.requestEndChoice(nullptr);
+            bool answeredFirst = false;
+            if (seathub::g_endChoiceAnswer) {
+                seathub::g_endChoiceOpen = false;
+                seathub::g_endChoiceAnswer(given);
+                answeredFirst = true;
+            }
+            seathub::g_endChoiceNumber = 1;
+            seathub::g_endChoiceOpen = true;
+            waitWithEvents([&]() {
+                return client.appState() == QStringLiteral("home") && endRequests() >= 1
+                    && teardownDone.count() >= 1;
+            }, 5000);
+            QTest::qWait(300);
+            const QString state = client.appState();
+            const int ends = endRequests();
+            const int protectedEnds = protectedEndRequests();
+            const QJsonObject body = endBodyFor(m_fake, end);
+            const int built = rig.built;
+            client.session()->attachSession(nullptr);
+            QVERIFY2(asked, rowName);
+            QVERIFY2(answeredFirst, rowName);
+            QCOMPARE(ends, 1);
+            QCOMPARE(protectedEnds, 1);
+            QVERIFY2(!body.contains(QStringLiteral("hold")), rowName);
+            QVERIFY2(!body.contains(QStringLiteral("hold_minutes")), rowName);
+            QVERIFY2(!body.contains(QStringLiteral("active_end_confirmed")), rowName);
+            QCOMPARE(state, QStringLiteral("home"));
+            QCOMPARE(built, 1);
+        };
+        row("Cancel my session", EndChoiceAnswer{false, -1, false});
+        QVERIFY2(!QTest::currentTestFailed(), "Cancel my session row");
+        row("Hold my seat, 30 minutes", EndChoiceAnswer{true, 30, false});
+        QVERIFY2(!QTest::currentTestFailed(), "Hold my seat, 30 minutes row");
+    }
+
+    void aCancelThatMeetsALiveStreamEndsWithoutAnAnswer()
+    {
+        SeatHubClient client;
+        client.setEndQuestionAnswerMs(200);
+        reachConnectingWithStartPath(client, QStringLiteral("boot"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(409,
+                             playConflictBody(QStringLiteral("You already have a session running."),
+                                              QStringLiteral("SH-4K2XQ1")));
+        seathub::g_endChoiceNumber = 1;
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
+
+        QTRY_COMPARE_WITH_TIMEOUT(seathub::g_showEndChoiceCalls, 1, 15000);
+        QVERIFY(!seathub::g_showEndChoiceFirst.hold);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1, 5000);
+        QTest::qWait(300);
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1);
+        const QJsonObject body = endBodyFor(m_fake, QStringLiteral("/api/sessions/s-hold/end"));
+        QVERIFY(!body.contains(QStringLiteral("hold")));
+        QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
+        QVERIFY(!body.contains(QStringLiteral("active_end_confirmed")));
+    }
+
+    /// Opens the Cancel's second question as number 1, then shows `numberAfter` before the time is
+    /// over, and says how many Ends went out.
+    void endsAfterTheQuestionNumberBecomes(int numberAfter, int* ends)
+    {
+        SeatHubClient client;
+        client.setEndQuestionAnswerMs(200);
+        reachConnectingWithStartPath(client, QStringLiteral("boot"));
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(409,
+                             playConflictBody(QStringLiteral("You already have a session running."),
+                                              QStringLiteral("SH-4K2XQ1")));
+        seathub::g_endChoiceNumber = 1;
+        client.confirmBootCancel(nullptr, QStringLiteral("s-hold"), true);
+        QVERIFY(waitWithEvents([]() { return seathub::g_showEndChoiceCalls == 1; }, 15000));
+        seathub::g_endChoiceNumber = numberAfter;
+        QTest::qWait(500);
+        *ends = m_fake->countOfPathEndingWith(QStringLiteral("/end"));
+    }
+
+    void aDismissedSecondQuestionIsNotEnded()
+    {
+        int ends = -1;
+        endsAfterTheQuestionNumberBecomes(0, &ends);
+        QCOMPARE(ends, 0);
+    }
+
+    void aQuestionOpenedLaterIsNotEndedByTheOldTime()
+    {
+        int ends = -1;
+        endsAfterTheQuestionNumberBecomes(2, &ends);
+        QCOMPARE(ends, 0);
+    }
+
+    void aSecondCancelGetsItsOwnTime()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        client.setEndQuestionAnswerMs(3000);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerCancel(409,
+                             playConflictBody(QStringLiteral("You already have a session running."),
+                                              QStringLiteral("SH-4K2XQ1")));
+        seathub::g_endChoiceNumber = 1;
+        client.cancelConnecting(nullptr);
+        QVERIFY(waitWithEvents([]() { return seathub::g_showEndChoiceCalls == 1; }, 15000));
+        QElapsedTimer clock;
+        clock.start();
+
+        QTest::qWait(1500);
+        seathub::g_endChoiceNumber = 0; // Keep playing
+        seathub::g_endChoiceNumber = 2;
+        client.cancelConnecting(nullptr);
+        QVERIFY(waitWithEvents([]() { return seathub::g_showEndChoiceCalls == 2; }, 1000));
+
+        // Past the first question's 3000 ms, short of the second one's.
+        QTest::qWait(qMax(1, 3700 - int(clock.elapsed())));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/end")), 1, 5000);
+    }
+
+    void anUnansweredFirstQuestionInTheGapEndsTheRental()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setEndQuestionAnswerMs(200);
+        seathub::g_endChoiceNumber = 1;
+        reachTheGap(client, rig, false);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        answerTerminalOnceTheEndIsAccepted(client);
+        m_fake->answerEnd(200);
+        waitWithEvents([&]() {
+            return client.appState() == QStringLiteral("home") && endRequests() >= 1;
+        }, 5000);
+        QTest::qWait(300);
+        const QString state = client.appState();
+        const int ends = endRequests();
+        const int protectedEnds = protectedEndRequests();
+        const QJsonObject body = endBodyFor(m_fake, QStringLiteral("/api/sessions/s-live/end"));
+        const int built = rig.built;
+        client.session()->attachSession(nullptr);
+        QCOMPARE(ends, 1);
+        QCOMPARE(protectedEnds, 0);
+        QVERIFY(!body.contains(QStringLiteral("hold")));
+        QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
+        QVERIFY(!body.contains(QStringLiteral("active_end_confirmed")));
+        QCOMPARE(state, QStringLiteral("home"));
+        QCOMPARE(built, 1);
+    }
+
+    void keepPlayingInTheGapLetsTheSecondStartGoOn()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setEndQuestionAnswerMs(1500);
+        seathub::g_endChoiceNumber = 1;
+        reachTheGap(client, rig, false);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        const int pairingsBefore = pairingRequests();
+        QTest::qWait(300);
+        armTheReconnectAnswer();
+        seathub::g_endChoiceOpen = false; // Keep playing
+        seathub::g_endChoiceNumber = 0;
+        const bool searched =
+            waitWithEvents([&]() { return pairingRequests() > pairingsBefore; }, 5000);
+        QTest::qWait(2500);
+        const int ends = endRequests();
+        client.session()->attachSession(nullptr);
+        QVERIFY(searched);
+        QCOMPARE(ends, 0);
+    }
+
+    /// The Cancel stopped a running engine that has not finished when the time is over.
+    void theTimeLimitEndsTheRentalWhileAStoppedEngineCloses()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        client.setEndQuestionAnswerMs(500);
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+
+        auto* engine = new FakeEngineSession;
+        client.session()->attachSession(engine);
+        auto cleanup = qScopeGuard([&]() {
+            client.session()->attachSession(nullptr);
+            delete engine;
+        });
+
+        seathub::g_endChoiceNumber = 1;
+        m_fake->holdNextCancelAnswer();
+        client.cancelConnecting(nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(m_fake->countOfPathEndingWith(QStringLiteral("/cancel")), 1, 15000);
+        QVERIFY(client.session()->start(nullptr));
+        m_fake->answerCancel(409, playConflictBody(
+                                      QStringLiteral("You already have a session running."),
+                                      QStringLiteral("SH-4K2XQ1")));
+        m_fake->releaseHeldCancel(503);
+        QTRY_VERIFY_WITH_TIMEOUT(client.cancelUnconfirmed(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->confirmedActiveRequests.load(), 1, 8000);
+
+        const bool stoppedAgain =
+            waitWithEvents([&]() { return engine->interrupts.load() == 2; }, 5000);
+        emit engine->sessionFinished(0);
+        emit engine->readyForDeletion();
+        const QString end = QStringLiteral("/api/sessions/s-stages/end");
+        waitWithEvents([&]() { return countPath(m_fake, end) >= 1; }, 5000);
+        QTest::qWait(300);
+
+        QCOMPARE(engine->interrupts.load(), 2);
+        QVERIFY(stoppedAgain);
+        QCOMPARE(countPath(m_fake, end), 1);
+        const QJsonObject body = endBodyFor(m_fake, end);
+        QVERIFY(!body.contains(QStringLiteral("hold")));
+        QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
+        QVERIFY(!body.contains(QStringLiteral("active_end_confirmed")));
+    }
+
+    void anUnansweredQuestionAfterAFailedStartEndsTheRental()
+    {
+        auto engine = std::make_unique<FakeEngineSession>();
+        SeatHubClient client;
+        client.setEndQuestionAnswerMs(200);
+        client.session()->attachSession(engine.get());
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("READY"));
+        m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+        m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                               QStringLiteral("SH-4K2XQ1")));
+        m_fake->answerEnd(200);
+        const QString end = QStringLiteral("/api/sessions/s-stages/end");
+
+        const bool asked = client.requestEndChoice(nullptr);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
+        seathub::g_endChoiceNumber = 1;
+        const bool held = waitWithEvents([&]() { return m_fake->heldEndCount() == 1; }, 5000);
+        emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+        const bool failedOnScreen = client.connectFailed();
+        if (held) {
+            m_fake->releaseHeldEndAt(0);
+        }
+        waitWithEvents([&]() { return countPath(m_fake, end) >= 1; }, 5000);
+        QTest::qWait(300);
+        const int guardedEnds =
+            countPath(m_fake, QStringLiteral("/api/sessions/s-stages/end-before-stream"));
+        const int ends = countPath(m_fake, end);
+        const QJsonObject body = endBodyFor(m_fake, end);
+        client.session()->attachSession(nullptr);
+
+        QVERIFY(asked);
+        QVERIFY(held);
+        QVERIFY(failedOnScreen);
+        QCOMPARE(ends, 1);
+        QCOMPARE(guardedEnds, 1);
+        QVERIFY(!body.contains(QStringLiteral("hold")));
+        QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
+        QVERIFY(!body.contains(QStringLiteral("active_end_confirmed")));
+    }
+
+    /// A question asked again is left open while the first engine is still there, and that engine
+    /// fails at the control stage: before the time runs out (`failsBeforeTheTime`) or after it.
+    void endByTimeWithTheFirstEngine(bool failsBeforeTheTime)
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setEndQuestionAnswerMs(200);
+        client.setSecondStartWaitsMs(100, 30000);
+        beginConnectingStream(client, rig);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        FakeEngineSession* first = rig.engine(0);
+        const QString end = QStringLiteral("/api/sessions/s-live/end");
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("READY"));
+        m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                               QStringLiteral("SH-4K2XQ1")));
+        m_fake->answerEnd(200);
+
+        const bool asked = client.requestEndChoice(nullptr);
+        emit first->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
+        seathub::g_endChoiceNumber = 1;
+        seathub::g_endChoiceOpen = true;
+        const bool askedAgain = waitWithEvents([&]() {
+            return first->endChoiceRequests + first->confirmedActiveRequests >= 2;
+        }, 5000);
+        if (failsBeforeTheTime) {
+            failTheControlStage(first, 10060, QStringLiteral("UDP 47998-48000"));
+        }
+        const bool timeRanOut = waitWithEvents([&]() { return first->interrupts >= 1; }, 5000);
+        seathub::g_endChoiceOpen = false;
+        seathub::g_endChoiceNumber = 0;
+        if (!failsBeforeTheTime) {
+            failTheControlStage(first, 10060, QStringLiteral("UDP 47998-48000"));
+        }
+        // A second search, were one started, would succeed.
+        armTheReconnectAnswer();
+        // 1 is a port test that found something: it must not put the error screen over Home.
+        emit first->sessionFinished(failsBeforeTheTime ? 1 : 0);
+        emit first->readyForDeletion();
+        waitWithEvents([&]() {
+            return countPath(m_fake, end) >= 1 || !rig.engine(1)->runs.isEmpty();
+        }, 5000);
+        QTest::qWait(1000);
+        const bool secondRun = !rig.engine(1)->runs.isEmpty();
+        if (secondRun) {
+            emit rig.engine(1)->connectionStarted();
+        }
+        const int ends = countPath(m_fake, end);
+        const QJsonObject body = endBodyFor(m_fake, end);
+        const int built = rig.built;
+        const QString state = client.appState();
+        client.session()->attachSession(nullptr);
+
+        QVERIFY(asked);
+        QVERIFY(askedAgain);
+        QVERIFY(timeRanOut);
+        QCOMPARE(ends, 1);
+        QVERIFY(!body.contains(QStringLiteral("hold")));
+        QVERIFY(!body.contains(QStringLiteral("hold_minutes")));
+        QVERIFY(!body.contains(QStringLiteral("active_end_confirmed")));
+        QCOMPARE(built, 1);
+        QVERIFY(!secondRun);
+        if (failsBeforeTheTime) {
+            QCOMPARE(state, QStringLiteral("home"));
+        } else {
+            QVERIFY(state != QStringLiteral("streaming"));
+        }
+    }
+
+    void theTimeLimitEndsTheRentalWhileTheFirstEngineCloses()
+    {
+        endByTimeWithTheFirstEngine(true);
+    }
+
+    void theTimeLimitEndsTheRentalWhileTheFirstEngineStarts()
+    {
+        endByTimeWithTheFirstEngine(false);
     }
 
     void aRefusedEndInTheGapThenAnsweredEndsOnce()

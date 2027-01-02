@@ -729,6 +729,8 @@ public:
     /// Test seam: the wait after the first engine's control-stage failure and the bound on the
     /// second start's search, in milliseconds.
     void setSecondStartWaitsMs(int waitMs, int boundMs);
+    /// Test seam: how long an End question the app opened or kept waits for an answer.
+    void setEndQuestionAnswerMs(int milliseconds);
 
     /// Launch (CUST-08, D-06): reads the stored credential, confirms it with `GET /api/me`, and
     /// opens on Home. Called once by main.qml; further calls are ignored.
@@ -1913,6 +1915,7 @@ private:
     /// none).
     EndChoiceAnswer m_endReaskFirst{true, 10, false};
     int m_endReaskNumber = 0;
+    int m_endQuestionAnswerMs = 0;
     /// The exact intent handed to the current teardown, read back from disk after its durable
     /// write. A delayed answer retires only these bytes, so a newer confirmed record survives.
     EndOutbox::Entry m_sentEndEntry;

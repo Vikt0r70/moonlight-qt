@@ -8237,6 +8237,11 @@ void SeatHubClient::setSignedOutNoticeMs(int milliseconds)
     m_signedOutNoticeMs = qMax(1, milliseconds);
 }
 
+void SeatHubClient::setEndQuestionAnswerMs(int milliseconds)
+{
+    m_endQuestionAnswerMs = milliseconds;
+}
+
 void SeatHubClient::setSecondStartWaitsMs(int waitMs, int boundMs)
 {
     m_secondStartWaitMs = qMax(1, waitMs);
