@@ -21,6 +21,7 @@
 
 #include <QtTest>
 
+#include <QColor>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -1021,6 +1022,94 @@ private slots:
 #else
         QSKIP("the notice window is Windows-only");
 #endif
+    }
+
+    // 10-08 Task 2: the native setup window paints the look's colours. Every colour named in the
+    // window (`reporting_consent_window::colours`, app/seathub/reporting_consent_store.h) equals
+    // the one of its name in app/gui/Look.qml. Both files are read as text, so the check needs no
+    // Qt in the Win32 setup program. `lineStrong` is not a hex value there: it is white at 0.22
+    // over `card`, each part rounded.
+    void theSetupColoursAreTheLooks()
+    {
+        const QString root = forkRoot();
+        QVERIFY2(!root.isEmpty(), "installer/bootstrapper/bootstrapper.rc not found above the test exe");
+        QString look, store;
+        QVERIFY2(readText(root, QStringLiteral("app/gui/Look.qml"), &look), "cannot read app/gui/Look.qml");
+        QVERIFY2(readText(root, QStringLiteral("app/seathub/reporting_consent_store.h"), &store),
+                 "cannot read app/seathub/reporting_consent_store.h");
+
+        const QRegularExpression inkDark(QStringLiteral(
+            "readonly property color dark:\\s*\"#([0-9a-fA-F]{6})\""));
+        const QRegularExpressionMatch inkMatch = inkDark.match(look);
+        QVERIFY2(inkMatch.hasMatch(), "Look.qml must define ink.dark");
+        const auto lookColour = [&](const QString& name) -> QColor {
+            const QRegularExpression hex(QStringLiteral(
+                "readonly property color %1:\\s*\"#([0-9a-fA-F]{6})\"").arg(name));
+            const QRegularExpressionMatch m = hex.match(look);
+            if (m.hasMatch()) {
+                return QColor(QStringLiteral("#") + m.captured(1));
+            }
+            // onPrimary and onAccent are aliases of inks.dark (Look.qml: a property starting `on`
+            // would be read as a signal handler).
+            const QRegularExpression alias(QStringLiteral(
+                "readonly property alias %1:\\s*inks\\.dark").arg(name));
+            if (alias.match(look).hasMatch()) {
+                return QColor(QStringLiteral("#") + inkMatch.captured(1));
+            }
+            return QColor();
+        };
+
+        const QColor card = lookColour(QStringLiteral("card"));
+        QVERIFY2(card.isValid(), "Look.qml must define card");
+        QVERIFY2(QRegularExpression(QStringLiteral(
+                     "readonly property color lineStrong:\\s*Qt\\.rgba\\(\\s*1\\s*,\\s*1\\s*,\\s*1\\s*,\\s*0\\.22\\s*\\)"))
+                     .match(look).hasMatch(),
+                 "Look.qml must define lineStrong as white at 0.22");
+        const auto over = [](int part, double alpha) {
+            return qRound(part * (1.0 - alpha) + 255.0 * alpha);
+        };
+        const QColor lineStrong(over(card.red(), 0.22), over(card.green(), 0.22), over(card.blue(), 0.22));
+
+        struct Expected { const char* name; QColor colour; };
+        const QVector<Expected> expected = {
+            {"card", card},
+            {"input", lookColour(QStringLiteral("input"))},
+            {"text", lookColour(QStringLiteral("text"))},
+            {"muted", lookColour(QStringLiteral("muted"))},
+            {"danger", lookColour(QStringLiteral("danger"))},
+            {"primary", lookColour(QStringLiteral("primary"))},
+            {"onPrimary", lookColour(QStringLiteral("onPrimary"))},
+            {"lineStrong", lineStrong},
+            {"accent", lookColour(QStringLiteral("accent"))},
+            {"onAccent", lookColour(QStringLiteral("onAccent"))},
+        };
+        for (const Expected& e : expected) {
+            QVERIFY2(e.colour.isValid(), qPrintable(QStringLiteral("Look.qml has no colour named %1").arg(QString::fromLatin1(e.name))));
+        }
+
+        // The window's colours: `inline constexpr COLORREF <name> = RGB(r, g, b);` inside
+        // `namespace colours { ... }` of the setup header. RGB() is 0x00BBGGRR; compare the parts.
+        const int blockStart = store.indexOf(QStringLiteral("namespace colours"));
+        QVERIFY2(blockStart >= 0, "reporting_consent_store.h must define namespace colours");
+        const int blockEnd = store.indexOf(QStringLiteral("} // namespace colours"), blockStart);
+        QVERIFY2(blockEnd > blockStart, "namespace colours must be closed");
+        const QString block = store.mid(blockStart, blockEnd - blockStart);
+        for (const Expected& e : expected) {
+            const QRegularExpression rule(QStringLiteral(
+                "COLORREF\\s+%1\\s*=\\s*RGB\\(\\s*([^,()]+?)\\s*,\\s*([^,()]+?)\\s*,\\s*([^,()]+?)\\s*\\)")
+                .arg(QString::fromLatin1(e.name)));
+            const QRegularExpressionMatch m = rule.match(block);
+            QVERIFY2(m.hasMatch(), qPrintable(QStringLiteral("reporting_consent_store.h has no colour named %1").arg(QString::fromLatin1(e.name))));
+            bool okR = false, okG = false, okB = false;
+            const int r = m.captured(1).trimmed().toInt(&okR, 0);
+            const int g = m.captured(2).trimmed().toInt(&okG, 0);
+            const int b = m.captured(3).trimmed().toInt(&okB, 0);
+            QVERIFY2(okR && okG && okB, qPrintable(QStringLiteral("colour %1 is not three numbers").arg(QString::fromLatin1(e.name))));
+            QVERIFY2(r == e.colour.red() && g == e.colour.green() && b == e.colour.blue(),
+                     qPrintable(QStringLiteral("%1: the setup window paints RGB(%2, %3, %4) but Look.qml says %5")
+                                    .arg(QString::fromLatin1(e.name)).arg(r).arg(g).arg(b)
+                                    .arg(e.colour.name())));
+        }
     }
 
     // --- the customer's own choice is the only thing that changes the switch ----------------------

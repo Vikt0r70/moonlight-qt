@@ -1154,6 +1154,75 @@ void TstUiScreens::noSeatHubScreenBuildsAWebsiteAddressItself()
     QVERIFY(checked > 10);
 }
 
+// The forced-update window's facade with every state the window draws (D-35's duck-typed
+// boundary). The shared FakeUpdates is frozen without a progress setter, so this one also
+// drives the progress, the retries-used-up flag and the retry time.
+class ForcedUpdateFake : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString state READ state NOTIFY changed)
+    Q_PROPERTY(QVariantMap availableUpdate READ availableUpdate NOTIFY changed)
+    Q_PROPERTY(int progress READ progress NOTIFY changed)
+    Q_PROPERTY(QVariantMap failure READ failure NOTIFY changed)
+    Q_PROPERTY(bool blockedBySession READ blockedBySession NOTIFY changed)
+    Q_PROPERTY(bool readyToInstall READ readyToInstall NOTIFY changed)
+    Q_PROPERTY(bool mandatory READ mandatory NOTIFY changed)
+    Q_PROPERTY(bool exhausted READ exhausted NOTIFY changed)
+    Q_PROPERTY(QString nextAttemptText READ nextAttemptText NOTIFY changed)
+
+public:
+    QString state() const { return m_state; }
+    QVariantMap availableUpdate() const { return m_availableUpdate; }
+    int progress() const { return m_progress; }
+    QVariantMap failure() const { return m_failure; }
+    bool blockedBySession() const { return false; }
+    bool readyToInstall() const { return false; }
+    bool mandatory() const { return m_mandatory; }
+    bool exhausted() const { return m_exhausted; }
+    QString nextAttemptText() const { return m_when; }
+
+    void offerUpdate()
+    {
+        m_state = QStringLiteral("available");
+        m_availableUpdate = QVariantMap{{QStringLiteral("version"), QStringLiteral("9.9.9")},
+                                        {QStringLiteral("url"), QStringLiteral("https://example.invalid/x")},
+                                        {QStringLiteral("sha256"), QString(64, QLatin1Char('a'))}};
+        emit changed();
+    }
+
+    void variant(bool required, bool exhausted, const QString& state, const QString& when = {},
+                 int progress = 0)
+    {
+        m_mandatory = required;
+        m_exhausted = exhausted;
+        m_state = state;
+        m_when = when;
+        m_progress = progress;
+        m_failure = state == "failed"
+            ? QVariantMap{{QStringLiteral("error"), QStringLiteral("The installer couldn't start, so try again.")},
+                          {QStringLiteral("reference"), QStringLiteral("SUPPORT-REF")}}
+            : QVariantMap{};
+        emit changed();
+    }
+
+    Q_INVOKABLE bool openManualDownload() { return true; }
+    Q_INVOKABLE bool tryAgain() { return true; }
+    Q_INVOKABLE bool downloadUpdate() { return true; }
+    Q_INVOKABLE bool installDownloaded() { return true; }
+
+signals:
+    void changed();
+
+private:
+    QString m_state = QStringLiteral("idle");
+    QVariantMap m_availableUpdate;
+    int m_progress = 0;
+    QVariantMap m_failure;
+    bool m_mandatory = true;
+    bool m_exhausted = false;
+    QString m_when;
+};
+
 void TstUiScreens::forcedUpdateModalKeepsUpdateTabbableAndUndismissable()
 {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -1185,8 +1254,10 @@ void TstUiScreens::forcedUpdateModalKeepsUpdateTabbableAndUndismissable()
     }
     QCOMPARE(buttons.size(), 1);
     QObject* action = buttons.first();
-    QVERIFY2(action->property("text").toString() == QStringLiteral("Update"),
-             "the one action is Update");
+    // 10-08: the one action of the available state is copy.md P-180's `Download and install`
+    // (was `Update`).
+    QVERIFY2(action->property("text").toString() == QStringLiteral("Download and install"),
+             "the one action is Download and install");
     QVERIFY2(action->property("activeFocusOnTab").toBool(),
              "Update must be reachable by Tab (audit F4)");
     QCOMPARE(tabbables.size(), 1);
@@ -1194,11 +1265,18 @@ void TstUiScreens::forcedUpdateModalKeepsUpdateTabbableAndUndismissable()
 
     // And nothing that could dismiss it: D-41 keeps every customer out of a streaming
     // session on a stale build, so no Cancel / Later / Close affordance may exist, and the
-    // card owns the whole window while it is up.
+    // card owns the whole window while it is up. Only the labels a customer can press and the
+    // title are checked: copy.md P-175's own sentence says RentaPC "will close" while the
+    // installer runs.
     const QStringList forbidden = {QStringLiteral("Cancel"), QStringLiteral("Later"),
                                    QStringLiteral("Close"), QStringLiteral("Dismiss"),
                                    QStringLiteral("Skip"), QStringLiteral("Not now")};
-    for (const QString& text : renderedTexts(modal.data())) {
+    QStringList labels;
+    labels << action->property("text").toString();
+    QObject* title = modal->findChild<QObject*>(QStringLiteral("updateTitle"));
+    QVERIFY2(title, "the window must show its title");
+    labels << title->property("text").toString();
+    for (const QString& text : labels) {
         for (const QString& word : forbidden) {
             QVERIFY2(!text.contains(word, Qt::CaseInsensitive),
                      qPrintable(QStringLiteral("the forced-update modal must not offer '%1'")
@@ -1223,39 +1301,88 @@ void TstUiScreens::forcedUpdateModalKeepsUpdateTabbableAndUndismissable()
 
 void TstUiScreens::updateWindowShowsTheFrozenVariantsInARealWindow()
 {
-    // Exact authority: docs/spec/copy.md, "Update window"; screens.md §49.
+    // Exact authority: docs/spec/copy.md, "Update window" (P-173..P-187); 10-UI-SPEC.md U1.
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine; registerTokenSingletons(&engine);
-    FakeUpdates updates; updates.offerUpdate();
+    ForcedUpdateFake updates; updates.offerUpdate();
     QString error;
     QScopedPointer<QObject> modal(instantiate(&engine, "ForcedUpdateModal.qml", &error));
     QVERIFY2(modal, qPrintable(error));
     auto* item = qobject_cast<QQuickItem*>(modal.data()); QVERIFY(item);
-    QQuickWindow window; window.resize(960, 640); item->setParentItem(window.contentItem());
+    QQuickWindow window; window.resize(1100, 720); item->setParentItem(window.contentItem());
     QVERIFY(modal->setProperty("updates", QVariant::fromValue(static_cast<QObject*>(&updates))));
     window.show(); QVERIFY(QTest::qWaitForWindowExposed(&window));
     window.requestActivate(); QVERIFY(QTest::qWaitForWindowActive(&window));
-    QVERIFY(findVisibleTextItem(modal.data(), "Version 9.9.9 is available. RentaPC has to restart to finish updating."));
-    for (const auto& when : QStringList{"the next time you open RentaPC", "in about 90 minutes", "in about 3 hours"}) {
+    window.grabWindow();
+
+    const auto shows = [&](const QString& text) { return findVisibleTextItem(modal.data(), text) != nullptr; };
+    const auto buttonTexts = [&]() {
+        QStringList texts;
+        for (QObject* node : modal->findChildren<QObject*>()) {
+            QQuickItem* button = qobject_cast<QQuickItem*>(node);
+            if (node->inherits("QQuickButton") && button != nullptr && button->isVisible()) {
+                texts.append(node->property("text").toString());
+            }
+        }
+        return texts;
+    };
+
+    // ready (available): P-173, P-174, P-175 and the one button Download and install.
+    QVERIFY(shows("Update required"));
+    QVERIFY(shows("Update RentaPC to continue"));
+    QVERIFY(shows("Version 9.9.9 is required before starting a new session. RentaPC will close while the installer runs."));
+    QCOMPARE(buttonTexts(), QStringList{"Download and install"});
+    savePicture(&window, QStringLiteral("u1-ready"));
+
+    // down: P-179 downloading, the bar, no buttons.
+    updates.variant(true, false, "downloading", {}, 40);
+    QVERIFY(shows("Downloading: 40%"));
+    QCOMPARE(buttonTexts(), QStringList{});
+    savePicture(&window, QStringLiteral("u1-down"));
+
+    // check: P-179 checking at 100, the bar, no buttons.
+    updates.variant(true, false, "verifying", {}, 100);
+    QVERIFY(shows("Checking the download: 100%"));
+    QCOMPARE(buttonTexts(), QStringList{});
+    savePicture(&window, QStringLiteral("u1-check"));
+
+    // install: P-179 starting the installer, no bar, no buttons.
+    updates.variant(true, false, "installing");
+    QVERIFY(shows(QStringLiteral("Starting the installer") + QChar(0x2026)));
+    QCOMPARE(buttonTexts(), QStringList{});
+    savePicture(&window, QStringLiteral("u1-install"));
+
+    // failed: P-176 with the retry time, the failure and its reference, Try again and Download ↗.
+    for (const auto& when : QStringList{"the next time you open it", "in about 90 minutes", "in about 3 hours"}) {
         updates.variant(true, false, "failed", when);
-        QVERIFY(findVisibleTextItem(modal.data(), QString("RentaPC could not finish updating, so playing is paused until it does. It will try again %1.").arg(when)));
-        QVERIFY(findVisibleTextItem(modal.data(), "SUPPORT-REF"));
+        QVERIFY(shows(QStringLiteral("The update didn't finish, so try again. RentaPC will also try %1.").arg(when)));
+        QVERIFY(shows("The installer couldn't start, so try again."));
+        QVERIFY(shows("SUPPORT-REF"));
         QTest::keyClick(&window, Qt::Key_Escape); QVERIFY(item->isVisible());
     }
+    QCOMPARE(buttonTexts(), (QStringList{QStringLiteral("Try again"), QStringLiteral("Download \u2197")}));
+    savePicture(&window, QStringLiteral("u1-failed"));
+
+    // exhausted: P-177, primary Download ↗ and ghost Try again; the failure stays under its words
+    // while the state is failed.
     updates.variant(true, true, "failed");
-    QVERIFY(findVisibleTextItem(modal.data(), "RentaPC could not update itself. Download the new version and install it to keep playing."));
+    QVERIFY(shows("RentaPC couldn't update itself, so download the new version and install it."));
     QTRY_VERIFY(modal->findChild<QObject*>("downloadAction"));
     QVERIFY(modal->findChild<QObject*>("updateAction"));
+    QCOMPARE(buttonTexts(), (QStringList{QStringLiteral("Download \u2197"), QStringLiteral("Try again")}));
+    savePicture(&window, QStringLiteral("u1-exhausted"));
+
     // ADR-0077: every offer is required, so a variant that reports it as not mandatory still
-    // shows the single Update action, never a Not now action, and cannot be dismissed.
+    // shows the window, never a Not now action, and cannot be dismissed.
     updates.variant(false, false, "available");
-    QVERIFY(findVisibleTextItem(modal.data(), "Version 9.9.9 is available. RentaPC has to restart to finish updating."));
+    QVERIFY(shows("Version 9.9.9 is required before starting a new session. RentaPC will close while the installer runs."));
     QTRY_VERIFY(modal->findChild<QQuickItem*>("updateAction"));
     QVERIFY(!modal->findChild<QObject*>("notNowAction"));
     QTest::keyClick(&window, Qt::Key_Escape); QVERIFY(item->isVisible());
     updates.variant(false, false, "failed"); QVERIFY(item->isVisible());
     QVERIFY(!modal->findChild<QObject*>("notNowAction"));
-    updates.variant(true, false, "downloading"); QVERIFY(item->isVisible());
-    QVERIFY(findVisibleTextItem(modal.data(), "Downloading: 0%"));
+    updates.variant(true, false, "downloading", {}, 40); QVERIFY(item->isVisible());
+    QVERIFY(shows("Downloading: 40%"));
 }
 
 void TstUiScreens::disabledActionLabelStaysLegible()

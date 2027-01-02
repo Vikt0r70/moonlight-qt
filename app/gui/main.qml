@@ -211,6 +211,7 @@ ApplicationWindow {
     ForcedUpdateModal {
         id: forcedUpdate
         updates: seatHub.updates
+        client: seatHub
     }
 
     Connections {
