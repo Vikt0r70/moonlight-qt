@@ -15724,6 +15724,66 @@ private slots:
         }
     }
 
+    /// A refused start on a return to a free hold: until the server says how the rental ended,
+    /// nothing on the screen claims that nothing was charged. An ordinary Play still says it.
+    void aFailedReturnNeverSaysNotChargedBeforeTheServerAnswers()
+    {
+        const QByteArray refusal = QJsonDocument(QJsonObject{
+            {QStringLiteral("status_code"), 412},
+            {QStringLiteral("status"), false},
+            {QStringLiteral("error"), QStringLiteral("We could not verify a path.")},
+            {QStringLiteral("reference"), QStringLiteral("SH-2K2XQ1")},
+            {QStringLiteral("kind"), QStringLiteral("session.no_verified_path")},
+            {QStringLiteral("refusal_reason"), QStringLiteral("no_lease")},
+        }).toJson(QJsonDocument::Compact);
+        const QString notStarted = QStringLiteral(
+            "Your session has no connection permission yet, so we did not start it.");
+        const QString notCharged = notStarted + QStringLiteral(" You were not charged.");
+        // A failed return to a free hold.
+        {
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            ReturnHoldInfo hold;
+            hold.holdId = QStringLiteral("h-1111");
+            hold.kind = QStringLiteral("free");
+            client.setReturnHoldForTests(hold);
+            m_fake->answerPairing(412, refusal);
+            m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+            m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                        QStringLiteral("h-1111")));
+            client.resumeHold();
+            QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+            QTRY_COMPARE_WITH_TIMEOUT(m_fake->heldEndCount(), 1, 15000);
+            // The server has not answered yet.
+            QCOMPARE(client.endReasonText(), QString());
+            QCOMPARE(client.stalledReasonText(), notStarted);
+            QCOMPARE(client.failure().value(QStringLiteral("error")).toString(), notStarted);
+
+            // Its answer then says how the rental ended, as before.
+            m_fake->answerSession(QStringLiteral("s-resumed"), QStringLiteral("CANCELLED"),
+                                  QStringLiteral("CONNECT_FAILED"), 0, QStringLiteral("rig"),
+                                  QStringLiteral("SH-4F7KQ2"));
+            m_fake->releaseHeldEndAt(0);
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.endReasonText(),
+                QStringLiteral("The stream didn't start. You were not charged."), 15000);
+        }
+        // A failed ordinary Play.
+        {
+            freshCaseStorage();
+            SeatHubClient client;
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            reachHome(client, 90);
+            m_fake->answerPairing(412, refusal);
+            m_fake->answerPlay(201, QByteArrayLiteral("{\"id\":\"s-play\"}"));
+            client.start();
+            QTRY_VERIFY_WITH_TIMEOUT(client.connectFailed(), 15000);
+            QCOMPARE(client.stalledReasonText(), notCharged);
+            QCOMPARE(client.failure().value(QStringLiteral("error")).toString(), notCharged);
+        }
+    }
+
     /// ADR-0223 review: the reset must really be observed. Presses `retry()` directly (no
     /// `start()` in between, since `start()` would reset the step itself) and requires that press
     /// to be a Play for `sessionId`, never a Resume; then makes that Play fail and requires its
@@ -21968,6 +22028,38 @@ private slots:
         QCOMPARE(built, 1);
     }
 
+    /// Home must not offer Play while the End that nobody's answer sent is still on its way.
+    void homeWaitsForTheEndOfAnUnansweredQuestion()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setEndQuestionAnswerMs(200);
+        seathub::g_endChoiceNumber = 1;
+        reachTheGap(client, rig, false);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        answerTerminalOnceTheEndIsAccepted(client);
+        m_fake->answerEnd(200);
+        m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+        const bool onHome = waitWithEvents([&]() {
+            return client.appState() == QStringLiteral("home") && m_fake->heldEndCount() == 1;
+        }, 5000);
+        const QString whileUnanswered = client.homeStatus();
+        if (onHome) {
+            m_fake->releaseHeldEndAt(0);
+        }
+        waitWithEvents([&]() { return client.homeStatus() == QStringLiteral("ready"); }, 5000);
+        const QString afterwards = client.homeStatus();
+        const int ends = endRequests();
+        client.session()->attachSession(nullptr);
+        QVERIFY(onHome);
+        QCOMPARE(whileUnanswered, QStringLiteral("ending"));
+        QCOMPARE(afterwards, QStringLiteral("ready"));
+        QCOMPARE(ends, 1);
+    }
+
     void keepPlayingInTheGapLetsTheSecondStartGoOn()
     {
         ReconnectRig rig;
@@ -22381,7 +22473,7 @@ private slots:
     void aHoldThatLastsLongerIsNeverEnded()
     {
         auto row = [&](const char* rowName, const QString& expiresAt, const QString& at,
-                       int expected) {
+                       int expected, bool listedBefore = false) {
             freshCaseStorage();
             ReconnectRig rig;
             SeatHubClient client;
@@ -22391,6 +22483,12 @@ private slots:
                                                               QStringLiteral("charged"),
                                                               expiresAt, at));
             m_fake->answerEndHold(204);
+            if (listedBefore) {
+                ReturnHoldInfo hold;
+                hold.holdId = QStringLiteral("h-9");
+                hold.kind = QStringLiteral("charged");
+                client.setReturnHoldForTests(hold);
+            }
             const bool over = waitForTheEndWithoutAnAnswer(client);
             waitWithEvents([&]() { return holdEnds(QStringLiteral("h-9")) >= 1; },
                            expected > 0 ? 5000 : 0);
@@ -22405,6 +22503,9 @@ private slots:
         const QString inFive = QStringLiteral("2027-01-02T00:05:00Z");
         row("5 minutes", inFive, at, 1);
         QVERIFY2(!QTest::currentTestFailed(), "5 minutes");
+        // A hold the app already listed before the End is not the one that End made.
+        row("listed before", inFive, at, 0, true);
+        QVERIFY2(!QTest::currentTestFailed(), "listed before");
         row("30 minutes", QStringLiteral("2027-01-02T00:30:00Z"), at, 0);
         QVERIFY2(!QTest::currentTestFailed(), "30 minutes");
         row("no expires_at", QString(), at, 0);
