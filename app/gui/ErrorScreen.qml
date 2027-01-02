@@ -74,6 +74,7 @@ Item {
         }
 
         SeatHubButton {
+            animate: root.client ? root.client.animationEffects !== false : true
             id: retryButton
             width: parent.width
             text: qsTr("Try again")
@@ -82,6 +83,7 @@ Item {
         }
 
         SeatHubButton {
+            animate: root.client ? root.client.animationEffects !== false : true
             id: backButton
             width: parent.width
             variant: "ghost"

@@ -397,6 +397,7 @@ Item {
                                                 ? Math.floor((width - 2 * spacing) / 3) : width
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: tryAgainButton
                 objectName: "tryAgainButton"
                 width: failedActions.buttonWidth
@@ -411,6 +412,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: backButton
                 objectName: "backButton"
                 width: failedActions.buttonWidth
@@ -425,6 +427,7 @@ Item {
             // offers this, beside the two ways on, and so does a return that got no time back
             // (06-07). The facade's openSupport() picks the compiled address (T-03-16).
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: contactSupportButton
                 objectName: "contactSupportButton"
                 width: failedActions.buttonWidth
@@ -454,6 +457,7 @@ Item {
         // H12: a seat this device only recovered was already kept elsewhere, so it offers no second
         // Hold and no Cancel - neither control has an attempt of its own to act on.
         SeatHubButton {
+            animate: root.client ? root.client.animationEffects !== false : true
             id: holdSeatButton
             objectName: "holdSeatButton"
             width: parent.width
@@ -468,6 +472,7 @@ Item {
         }
 
         SeatHubButton {
+            animate: root.client ? root.client.animationEffects !== false : true
             id: cancelButton
             objectName: "cancelButton"
             width: parent.width
@@ -500,6 +505,7 @@ Item {
         // let a hold accrue with no customer stop. The confirmation keeps the copy deck's pre-READY
         // body for the start path (copy.md:721-727); closing the app still sends nothing.
         SeatHubButton {
+            animate: root.client ? root.client.animationEffects !== false : true
             id: releaseHeldWaitButton
             objectName: "releaseHeldWaitButton"
             width: parent.width
@@ -707,6 +713,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: bootCancelConfirmButton
                 objectName: "bootCancelConfirmButton"
                 width: parent.width
@@ -752,6 +759,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: bootCancelKeepButton
                 objectName: "bootCancelKeepButton"
                 width: parent.width
@@ -899,6 +907,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: endHeldWaitConfirmButton
                 objectName: "endHeldWaitConfirmButton"
                 width: parent.width
@@ -948,6 +957,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: endHeldWaitKeepButton
                 objectName: "endHeldWaitKeepButton"
                 width: parent.width
@@ -1078,6 +1088,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: seatHold10Button
                 objectName: "seatHold10Button"
                 width: parent.width
@@ -1123,6 +1134,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: seatHold30Button
                 objectName: "seatHold30Button"
                 width: parent.width
@@ -1168,6 +1180,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: seatHold60Button
                 objectName: "seatHold60Button"
                 width: parent.width
@@ -1213,6 +1226,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: seatHoldNoLimitButton
                 objectName: "seatHoldNoLimitButton"
                 width: parent.width
@@ -1258,6 +1272,7 @@ Item {
             }
 
             SeatHubButton {
+                animate: root.client ? root.client.animationEffects !== false : true
                 id: seatHoldKeepButton
                 objectName: "seatHoldKeepButton"
                 width: parent.width

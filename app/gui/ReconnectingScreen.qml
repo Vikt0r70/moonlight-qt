@@ -147,6 +147,7 @@ Item {
         }
 
         SeatHubButton {
+            animate: root.client ? root.client.animationEffects !== false : true
             id: stopTryingButton
             objectName: "stopTryingButton"
             width: parent.width

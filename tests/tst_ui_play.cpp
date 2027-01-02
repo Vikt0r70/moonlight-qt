@@ -5,7 +5,107 @@
 
 #include "ui_fixture.h"
 
+#include <functional>
+
 using namespace UiFixture;
+
+// The members plan 10-05 adds to SeatHubClient, on top of the fixture's stand-in.
+class PlayClient : public UiFixture::FakeShellClient
+{
+    Q_OBJECT
+    Q_PROPERTY(QVariantMap errorCard READ errorCard NOTIFY playChanged)
+    Q_PROPERTY(bool holdEndedByFault READ holdEndedByFault NOTIFY playChanged)
+    Q_PROPERTY(bool holdEndedByFaultPaid READ holdEndedByFaultPaid NOTIFY playChanged)
+    Q_PROPERTY(QVariantMap endHoldState READ endHoldState NOTIFY playChanged)
+    Q_PROPERTY(bool cancelBusy READ cancelBusy NOTIFY playChanged)
+    Q_PROPERTY(QString streamSummary READ streamSummary NOTIFY playChanged)
+    Q_PROPERTY(QString returnHoldKind READ returnHoldKind NOTIFY playChanged)
+    // The fixture's refusal has no status code. This one shadows it and adds the code.
+    Q_PROPERTY(QVariantMap failure READ playFailure NOTIFY playFailureChanged)
+
+public:
+    PlayClient()
+    {
+        connect(this, &UiFixture::FakeShellClient::failureChanged, this,
+                &PlayClient::playFailureChanged);
+    }
+
+    QVariantMap errorCard() const { return m_errorCard; }
+    bool holdEndedByFault() const { return m_faultHold; }
+    bool holdEndedByFaultPaid() const { return m_faultHoldPaid; }
+    QVariantMap endHoldState() const { return m_endHoldState; }
+    bool cancelBusy() const { return m_cancelBusy; }
+    QString streamSummary() const { return m_streamSummary; }
+    QString returnHoldKind() const { return m_returnHoldKind; }
+    QStringList cardActions() const { return m_cardActions; }
+
+    QVariantMap playFailure() const
+    {
+        QVariantMap map = failure();
+        if (m_statusCode > 0) {
+            map.insert(QStringLiteral("statusCode"), m_statusCode);
+        }
+        return map;
+    }
+    void setRefusal(const QString& message, const QString& reference, int statusCode)
+    {
+        m_statusCode = statusCode;
+        setFailure(message, reference);
+    }
+    void setErrorCard(const QVariantMap& card)
+    {
+        m_errorCard = card;
+        emit playChanged();
+    }
+    void setHoldEndedByFault(bool ended, bool paid)
+    {
+        m_faultHold = ended;
+        m_faultHoldPaid = paid;
+        emit playChanged();
+    }
+    void setEndHoldState(bool busy, const QString& error = QString(),
+                         const QString& reference = QString())
+    {
+        m_endHoldState = {{QStringLiteral("busy"), busy},
+                          {QStringLiteral("error"), error},
+                          {QStringLiteral("reference"), reference}};
+        emit playChanged();
+    }
+    void setCancelBusy(bool busy)
+    {
+        m_cancelBusy = busy;
+        emit playChanged();
+    }
+    void setStreamSummary(const QString& summary)
+    {
+        m_streamSummary = summary;
+        emit playChanged();
+    }
+    void setReturnHoldKind(const QString& kind)
+    {
+        m_returnHoldKind = kind;
+        emit playChanged();
+    }
+
+    Q_INVOKABLE void errorCardAction(const QString& key) { m_cardActions.append(key); }
+
+signals:
+    void playChanged();
+    void playFailureChanged();
+
+private:
+    QVariantMap m_errorCard;
+    QVariantMap m_endHoldState{{QStringLiteral("busy"), false},
+                               {QStringLiteral("error"), QString()},
+                               {QStringLiteral("reference"), QString()}};
+    QStringList m_cardActions;
+    QString m_streamSummary;
+    QString m_returnHoldKind = QStringLiteral("charged");
+    int m_statusCode = 0;
+    bool m_faultHold = false;
+    bool m_faultHoldPaid = false;
+    bool m_cancelBusy = false;
+};
 
 class TstUiPlay : public QObject
 {
@@ -20,7 +120,16 @@ private slots:
     void homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed();
     void homeResumeIsBusyAndEndHoldStaysPressableWhileAResumeWaits();
     void homePlayStartsANewSessionWithoutAHold();
-    void homePlayWaitsForTheHoldReadBeforeStarting();
+    // 10-04: Home in the new look (10-UI-SPEC S6 and D3).
+    void homeShowsTheDrawnPartForEachState();
+    void onlyALowBalanceOffersTopUp();
+    void aPlayPauseLocksPlay();
+    void aFaultEndingShowsItsCardInsteadOfHome();
+    void anEarlyPressOnPlayWaitsForTheAccount();
+    void endHoldStaysOpenUntilTheServerAnswers();
+    void theBottomLineShowsTheSettingsAndOpensThem();
+    void homeShowsTheEnglishNewsOnly();
+    void homePictures();
     void homePlayIsBusyWhileThePreviousSessionEnds();
     void homeResumeFitsTheSmallestWindow();
     void homeShowsTheServersRefusalVerbatimWithAQuietTopUpBeneathPlay();
@@ -53,7 +162,6 @@ private slots:
     void connectingSeatHoldBusyDisablesCancelAndHold();
     void connectingSeatHeldReadsTheChosenLengthInBothLanguages();
     void connectingSeatHoldRefusalShowsTheServersSentenceAndStaysPut();
-    void homeKeepsTheSupportLineWhenReturningFromConnecting();
     void homePlayUnlocksWhenTheAccountReadFails();
     void homeShowsTheHoldEndedSentence();
     void homeShowsTheLivePublicContentAsPlainText();
@@ -63,18 +171,14 @@ private slots:
     void homeKeyboardScrollsOverflowCopyAndKeepsPlayReachable();
     void homeTabChainEntersOverflowCopyWithoutForcingIt();
     void homeFocusLeavesVanishingCopyForPlay();
-    void homeShowsMoonlightsEndMessageVerbatim();
-    void homeHidesTheEngineEndMessageLineWhenEmpty();
     void connectFailureShowsMoonlightsTextVerbatim();
     // v2.0 03-06 (REQ-CUST01): the bilingual outcome and Contact support.
     void aFailedWaitShowsTheArabicLineUnmirroredWithContactSupport();
     void anOutageWaitOffersTryAgainAndNoContactSupport();
-    void homeShowsBothLinesOfAStartupOutcome();
     void anEmptyArabicLineLeavesNoGap();
     void waitingShowsNoQueuePositionOrCount();
     void waitingShowsTheCustomersPlaceInBothLanguages();
     void homeNoLongerCarriesTheBalanceElement();
-    void homeTellsAWaitingAccountWhatToDo();
     void aRecoveredWaitingSeatOffersTheOneEndHold();
     void theStepperDrawsThreeStagesFromTheFacadesStageAndNothingElse();
     void theStepperMarksTheStageThatWasActiveFailedWithAMarkOfItsOwn();
@@ -296,6 +400,16 @@ int stackIndexIn(QObject* object, QObject* column)
     return -1;
 }
 
+// Opens the End hold dialog from its button and presses its confirm, as a customer would.
+bool pressEndHoldThroughTheDialog(QObject* screen, QObject* end)
+{
+    QObject* dialog = screen->findChild<QObject*>(QStringLiteral("endHoldDialog"));
+    QObject* confirm = screen->findChild<QObject*>(QStringLiteral("endHoldConfirmButton"));
+    return dialog && confirm && QMetaObject::invokeMethod(end, "clicked")
+           && dialog->property("open").toBool()
+           && QMetaObject::invokeMethod(confirm, "clicked");
+}
+
 } // namespace
 
 void TstUiPlay::homeScreenRendersEachHomeState()
@@ -390,6 +504,7 @@ void TstUiPlay::homePlayNeverReadsResumeSessionWhateverTheFacadeClaims()
 
     // Pressing it is the facade's `start()`, which always asks for a NEW session (the facade's own
     // tests assert that half).
+    client.setAccountState(QStringLiteral("ready"));
     QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
     QCOMPARE(client.starts(), 1);
 
@@ -400,11 +515,11 @@ void TstUiPlay::homePlayNeverReadsResumeSessionWhateverTheFacadeClaims()
     client.setLiveSession(false);
     QCOMPARE(play->property("text").toString(), QStringLiteral("Play"));
 
-    // Play is the largest control on the screen: 64px, taller than every other button.
-    QCOMPARE(play->property("implicitHeight").toInt(), 64);
+    // Play is the large button: 50 high, taller than every other button.
+    QCOMPARE(play->property("implicitHeight").toInt(), 50);
     for (QObject* button : visibleButtons(screen.data())) {
         if (button != play) {
-            QVERIFY(button->property("implicitHeight").toInt() < 64);
+            QVERIFY(button->property("implicitHeight").toInt() < 50);
         }
     }
 }
@@ -458,7 +573,7 @@ void TstUiPlay::homeShowsTheServersRefusalVerbatimWithAQuietTopUpBeneathPlay()
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    FakeShellClient client;
+    PlayClient client;
     QString error;
     QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
     QVERIFY2(screen, qPrintable(error));
@@ -477,22 +592,24 @@ void TstUiPlay::homeShowsTheServersRefusalVerbatimWithAQuietTopUpBeneathPlay()
     client.setHomeStatus(QStringLiteral("ready"));
     QVERIFY(!effectivelyVisible(topUp));
 
-    // The server's own sentence and its reference. Whatever they say is shown exactly as they came:
-    // the client neither rewrites the sentence nor applies a balance rule of its own.
+    // The server's own sentence and its reference, shown exactly as they came: the client neither
+    // rewrites the sentence nor applies a balance rule of its own. 402 is the balance refusal.
     const QString sentence =
         QStringLiteral("You need at least 15 minutes of credit to start a session.");
-    client.setFailure(sentence, QStringLiteral("SH-4F7KQ2"));
+    client.setRefusal(sentence, QStringLiteral("SH-4F7KQ2"), 402);
     client.setHomeStatus(QStringLiteral("refused"));
 
     QObject* sentenceItem = findVisibleTextItem(screen.data(), sentence);
     QVERIFY2(sentenceItem, "the refusal must be shown in the server's own words");
-    QCOMPARE(sentenceItem->property("color").value<QColor>(), QColor(QStringLiteral("#ef4444")));
+    QCOMPARE(sentenceItem->property("color").value<QColor>(), QColor(QStringLiteral("#ea4f4f")));
     QVERIFY2(findVisibleTextItem(screen.data(), QStringLiteral("◆")),
              "colour is never the only signal: the refusal carries a glyph");
     QObject* referenceItem = findVisibleTextItem(screen.data(), QStringLiteral("SH-4F7KQ2"));
     QVERIFY2(referenceItem, "the ADR-0008 reference must be rendered");
+    QObject* look = engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look");
+    QVERIFY(look);
     QCOMPARE(referenceItem->property("font").value<QFont>().family(),
-             QString::fromLatin1(kMonoFamily));
+             look->property("monoFamily").toString());
 
     // A refusal is not the error view: Home still shows Play, pressable.
     QVERIFY(effectivelyVisible(play));
@@ -515,7 +632,7 @@ void TstUiPlay::homeShowsTheServersRefusalVerbatimWithAQuietTopUpBeneathPlay()
 
     // A different sentence from the server is shown as it is, not looked up in a table of the client's.
     const QString other = QStringLiteral("You already have a session running.");
-    client.setFailure(other, QStringLiteral("SH-9K2XQ1"));
+    client.setRefusal(other, QStringLiteral("SH-9K2XQ1"), 409);
     QVERIFY(findVisibleTextItem(screen.data(), other));
     QVERIFY(!findVisibleTextItem(screen.data(), sentence));
 
@@ -558,8 +675,9 @@ void TstUiPlay::noHomeStateRendersACountAQueuePositionOrANotifyControl()
 
             // Nothing that names a number of machines, a place in a line or a notification: no digit
             // anywhere, and none of the words that would say so.
+            // The region line is a fixed part of the drawing, not a count.
             for (QObject* item : textItems(screen.data())) {
-                if (!effectivelyVisible(item)) {
+                if (item->objectName() == QStringLiteral("regionLine") || !effectivelyVisible(item)) {
                     continue;
                 }
                 const QString text = item->property("text").toString();
@@ -578,7 +696,8 @@ void TstUiPlay::noHomeStateRendersACountAQueuePositionOrANotifyControl()
                          qPrintable(label));
                 if (button->property("variant").toString() == QStringLiteral("primary")) {
                     ++bright;
-                    QCOMPARE(label, QStringLiteral("Play"));
+                    QCOMPARE(label, state == QStringLiteral("checking") ? QStringLiteral("Checking…")
+                                                                        : QStringLiteral("Play"));
                 }
             }
             QCOMPARE(bright, 1);
@@ -610,21 +729,21 @@ void TstUiPlay::homeWrapsLongSentencesAndNeverBreaksAReference()
     client.setFailure(longSentence, QStringLiteral("SH-4F7KQ2"));
     client.setHomeStatus(QStringLiteral("refused"));
 
-    QObject* sentence = screen->findChild<QObject*>(QStringLiteral("refusalText"));
+    QObject* sentence = findVisibleTextItem(screen.data(), longSentence);
     QVERIFY(sentence);
     QVERIFY2(sentence->property("wrapMode").toInt() != 0, "a long sentence must wrap");
     QVERIFY2(sentence->property("lineCount").toInt() > 1, "the long sentence must have wrapped");
     QVERIFY2(sentence->property("width").toDouble() <= 420, "and stay inside the 420px column");
 
     // The reference is one line, always: a broken code cannot be read aloud or searched for.
-    QObject* reference = screen->findChild<QObject*>(QStringLiteral("refusalReference"));
+    QObject* reference = screen->findChild<QObject*>(QStringLiteral("referenceCode"));
     QVERIFY(reference);
     QCOMPARE(reference->property("wrapMode").toInt(), 0); // Text.NoWrap
     QCOMPARE(reference->property("lineCount").toInt(), 1);
 
     // The one line of the other states wraps too.
     client.setHomeStatus(QStringLiteral("offline"));
-    QObject* line = screen->findChild<QObject*>(QStringLiteral("stateLine"));
+    QObject* line = screen->findChild<QObject*>(QStringLiteral("offlineLine"));
     QVERIFY(line);
     QVERIFY(line->property("wrapMode").toInt() != 0);
 }
@@ -687,6 +806,8 @@ void TstUiPlay::homeScreenShowsTheHeldPcWithResumeOnPlayAndEndHold()
     QCOMPARE(card->property("visible").toBool(), true);
     QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Your PC is on hold.")));
     QVERIFY(!findVisibleTextItem(screen.data(), QStringLiteral("Holding this PC uses your minutes.")));
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("This hold does not use your minutes.")));
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Held")));
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
     QVERIFY(play);
     QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
@@ -694,10 +815,10 @@ void TstUiPlay::homeScreenShowsTheHeldPcWithResumeOnPlayAndEndHold()
     QCOMPARE(play->property("text").toString(), QStringLiteral("Resume"));
     QCOMPARE(end->property("visible").toBool(), true);
     QCOMPARE(end->property("text").toString(), QStringLiteral("End hold"));
-    QCOMPARE(play->property("implicitHeight").toInt(), 64);
+    QCOMPARE(play->property("implicitHeight").toInt(), 50);
     for (QObject* button : visibleButtons(screen.data())) {
         if (button != play) {
-            QVERIFY(button->property("implicitHeight").toInt() < 64);
+            QVERIFY(button->property("implicitHeight").toInt() < 50);
         }
     }
 
@@ -720,61 +841,54 @@ void TstUiPlay::homeEndHoldAsksFirstAndNeverSpeaksAboutPlay()
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    FakeShellClient client;
+    PlayClient client;
     QString error;
     QQuickWindow window;
     QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
     QVERIFY2(screen, qPrintable(error));
 
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
-    QVERIFY(play);
     QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
-    QVERIFY(end);
-    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHoldPopup"));
-    QVERIFY(popup);
+    QObject* dialog = screen->findChild<QObject*>(QStringLiteral("endHoldDialog"));
+    QVERIFY(play && end && dialog);
     client.setAccountState(QStringLiteral("ready"));
     client.setReturnHold(true, false);
+    client.setReturnHoldKind(QStringLiteral("free"));
 
-    // The press asks first: nothing goes to the server until the popup's own action is pressed.
+    // The press asks first: nothing goes to the server until the dialog's own action is pressed.
     QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY(dialog->property("open").toBool());
     QCOMPARE(client.endHolds(), 0);
     QCOMPARE(play->property("enabled").toBool(), true);
 
-    // The popup's own words, and never a sentence about Play closing (D-08).
-    QQuickItem* content = popupContent(screen.data(), QStringLiteral("endHoldPopup"));
-    QVERIFY(content);
-    QObject* title = itemNamed(content, QStringLiteral("endHoldTitle"));
-    QVERIFY(title);
-    QCOMPARE(title->property("text").toString(), QStringLiteral("End this hold?"));
-    QObject* body = itemNamed(content, QStringLiteral("endHoldBody"));
-    QVERIFY(body);
+    // The dialog's own words, and never a sentence about Play closing (D-08).
+    QObject* title = dialog->findChild<QObject*>(QStringLiteral("dialogTitle"));
+    QObject* body = dialog->findChild<QObject*>(QStringLiteral("dialogText"));
+    QVERIFY(title && body);
+    QCOMPARE(title->property("text").toString(), QStringLiteral("End your hold?"));
     QCOMPARE(body->property("text").toString(),
-             QStringLiteral("The hold ends now and the PC goes to the next customer."));
-    QStringList lines;
-    for (QObject* child : content->findChildren<QObject*>()) {
-        const QString text = child->property("text").toString();
-        if (!text.isEmpty()) {
-            lines.append(text);
-        }
-    }
-    for (const QString& line : qAsConst(lines)) {
+             QStringLiteral("Your PC will be released, and you can't get back files you left on it."));
+    for (QObject* child : dialog->findChildren<QObject*>()) {
+        const QString line = child->property("text").toString();
         QVERIFY2(!line.contains(QStringLiteral("Play")),
-                 qPrintable(QStringLiteral("the End hold popup must never speak about Play: ") + line));
+                 qPrintable(QStringLiteral("the End hold dialog must never speak about Play: ") + line));
     }
 
-    // `Keep it` dismisses with nothing sent and Play exactly as it was.
-    QObject* keep = itemNamed(content, QStringLiteral("endHoldKeepButton"));
+    // `Keep hold` closes with nothing sent and Play exactly as it was.
+    QObject* keep = screen->findChild<QObject*>(QStringLiteral("endHoldKeepButton"));
     QVERIFY(keep);
+    QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep hold"));
     QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(!dialog->property("open").toBool());
     QCOMPARE(client.endHolds(), 0);
     QCOMPARE(play->property("enabled").toBool(), true);
 
-    // The popup's own confirm ends the hold, and Play is untouched.
-    QVERIFY(pressEndHoldThroughThePopup(screen.data(), end));
+    // The dialog's own confirm ends the hold, and Play is untouched.
+    QVERIFY(pressEndHoldThroughTheDialog(screen.data(), end));
     QCOMPARE(client.endHolds(), 1);
     QCOMPARE(play->property("enabled").toBool(), true);
+    client.setReturnHold(false, false);
+    QVERIFY(!dialog->property("open").toBool());
 }
 
 void TstUiPlay::homeEndHoldMinimumPopupShowsMinimumAndSendsConsentForTheShownHold()
@@ -783,106 +897,63 @@ void TstUiPlay::homeEndHoldMinimumPopupShowsMinimumAndSendsConsentForTheShownHol
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    // copy.md:807 (ADR-0211 item 4b): when cancel_minimum_applies is true the popup states the
-    // 5-minute minimum in EN and AR and its action is the destructive `End hold (5 minutes)`; its
-    // confirm sends consent for the hold id it captured at open.
-    FakeShellClient client;
+    // ADR-0211 item 4b: when cancel_minimum_applies is true the dialog states the 5-minute minimum
+    // and its action is `End hold (5 minutes)`; its confirm sends consent for the hold id it
+    // captured at open.
+    PlayClient client;
     QString error;
     QQuickWindow window;
     QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
     QVERIFY2(screen, qPrintable(error));
 
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
-    QVERIFY(play);
     QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
-    QVERIFY(end);
-    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHoldPopup"));
-    QVERIFY(popup);
+    QObject* dialog = screen->findChild<QObject*>(QStringLiteral("endHoldDialog"));
+    QVERIFY(play && end && dialog);
     client.setAccountState(QStringLiteral("ready"));
     client.setReturnHold(true, true);
     client.setReturnHoldId(QStringLiteral("h-min"));
     client.setReturnHoldCancelMinimum(true);
 
     QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY(dialog->property("open").toBool());
 
-    QQuickItem* content = popupContent(screen.data(), QStringLiteral("endHoldPopup"));
-    QVERIFY(content);
-    QObject* title = itemNamed(content, QStringLiteral("endHoldTitle"));
-    QVERIFY(title);
-    QCOMPARE(title->property("text").toString(), QStringLiteral("End this hold?"));
-    QObject* body = itemNamed(content, QStringLiteral("endHoldBody"));
-    QVERIFY(body);
-    const QString minBody = QStringLiteral(
-        "Ending it gives up the PC now. This rental is charged at least 5 wallet minutes in total, "
-        "limited to your balance, and Play is locked for 60 seconds; a second Cancel within 10 "
-        "minutes locks it for 10 minutes. If we detect the PC could not start your stream, the "
-        "minimum is not charged.");
-    QCOMPARE(body->property("text").toString(), minBody);
-    QObject* bodyArabic = itemNamed(content, QStringLiteral("endHoldBodyArabic"));
-    QVERIFY2(bodyArabic, "the minimum body is shown in Arabic too");
-    QVERIFY(effectivelyVisible(bodyArabic));
-    QCOMPARE(bodyArabic->property("text").toString(), QString::fromUtf8(
-        "إنهاء الحجز يعني التخلي عن الجهاز الآن. سيُحتسب لهذا الاستئجار 5 دقائق على الأقل من "
-        "رصيدك إجمالًا، في حدود رصيدك المتاح، وسيُغلق زرّ اللعب لمدة 60 ثانية؛ والإلغاء الثاني "
-        "خلال 10 دقائق يغلقه لمدة 10 دقائق. إذا رصدنا تعذّر بدء البث على الجهاز، فلن يُخصم الحد "
-        "الأدنى."));
-    const QString arabicFamily =
-        qvariant_cast<QFont>(bodyArabic->property("font")).family();
-    QVERIFY2(!arabicFamily.isEmpty(), "the Arabic body uses the Arabic face");
+    QObject* title = dialog->findChild<QObject*>(QStringLiteral("dialogTitle"));
+    QObject* body = dialog->findChild<QObject*>(QStringLiteral("dialogText"));
+    QVERIFY(title && body);
+    QCOMPARE(title->property("text").toString(), QStringLiteral("End your hold?"));
+    QCOMPARE(body->property("text").toString(), QStringLiteral(
+        "Your PC will be released, and you can't get back files you left on it. "
+        "This rental is charged at least 5 wallet minutes in total, limited to your balance, and "
+        "Play is locked for 60 seconds; a second Cancel within 10 minutes locks it for 10 minutes. "
+        "If we detect the PC could not start your stream, the minimum is not charged."));
 
-    QObject* confirm = buttonNamed(content, QStringLiteral("endHoldConfirmButton"));
-    QVERIFY(confirm);
+    auto* confirm = screen->findChild<QQuickItem*>(QStringLiteral("endHoldConfirmButton"));
+    auto* keep = screen->findChild<QQuickItem*>(QStringLiteral("endHoldKeepButton"));
+    QVERIFY(confirm && keep);
     QCOMPARE(confirm->property("variant").toString(), QStringLiteral("destructive"));
-    auto* confirmItem = qobject_cast<QQuickItem*>(confirm);
-    QVERIFY(confirmItem);
-    QTRY_VERIFY_WITH_TIMEOUT(confirmItem->height() > 0, 2000);
-    // The two lines map to the same y until the popup's layout has polished: wait for it.
-    QString problem;
-    QTRY_VERIFY2_WITH_TIMEOUT(
-        (problem = bilingualActionProblem(confirm, QStringLiteral("End hold (5 minutes)"),
-                                          QString::fromUtf8("إنهاء الحجز (5 دقائق)"), arabicFamily))
-            .isEmpty(),
-        qPrintable(problem), 3000);
-    QObject* keep = buttonNamed(content, QStringLiteral("endHoldKeepButton"));
-    QVERIFY(keep);
-    QVERIFY(effectivelyVisible(keep));
-    // 08-35 (screens.md:1398, WR-01): the safe dismiss action reads English above Arabic too
-    // (copy.md:807), with both lines in its accessible name.
-    auto* keepItem = qobject_cast<QQuickItem*>(keep);
-    QVERIFY(keepItem);
-    QTRY_VERIFY_WITH_TIMEOUT(keepItem->height() > 0, 2000);
-    QString keepProblem;
-    QTRY_VERIFY2_WITH_TIMEOUT(
-        (keepProblem = bilingualActionProblem(keep, QStringLiteral("Keep it"),
-                                              QString::fromUtf8("الإبقاء عليه"), arabicFamily))
-            .isEmpty(),
-        qPrintable(keepProblem), 3000);
+    QCOMPARE(confirm->property("text").toString(), QStringLiteral("End hold (5 minutes)"));
+    QCOMPARE(keep->property("text").toString(), QStringLiteral("Keep hold"));
 
-    // With the longest End hold copy the confirm action stays inside the 960x640 window.
-    window.grabWindow();
-    const QRectF scene =
-        confirmItem->mapRectToScene(QRectF(0, 0, confirmItem->width(), confirmItem->height()));
-    QVERIFY2(scene.top() >= 0.0 && scene.bottom() <= 640.0 && scene.left() >= 0.0
-                 && scene.right() <= 960.0,
-             "the End hold confirm action must stay inside the 960x640 window");
-    const QRectF keepScene =
-        keepItem->mapRectToScene(QRectF(0, 0, keepItem->width(), keepItem->height()));
-    QVERIFY2(keepScene.top() >= 0.0 && keepScene.bottom() <= 640.0 && keepScene.left() >= 0.0
-                 && keepScene.right() <= 960.0,
-             "the End hold keep action must stay inside the 960x640 window");
+    // With the longest End hold copy both actions stay inside the 960x640 window.
+    for (QQuickItem* action : {confirm, keep}) {
+        const auto inside = [&]() {
+            window.grabWindow();
+            const QRectF where = action->mapRectToScene(QRectF(0, 0, action->width(), action->height()));
+            return action->height() > 0 && where.top() >= 0.0 && where.bottom() <= 640.0
+                   && where.left() >= 0.0 && where.right() <= 960.0;
+        };
+        QTRY_VERIFY2(inside(), "the End hold actions must stay inside the 960x640 window");
+    }
 
-    // Keep it dismisses with nothing sent.
+    // Keep hold closes with nothing sent.
     QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(!dialog->property("open").toBool());
     QCOMPARE(client.endHoldDisclosedCalls(), 0);
     QCOMPARE(client.endHolds(), 0);
 
-    // Confirm sends consent for the id the popup captured at open.
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
-    QVERIFY2(QMetaObject::invokeMethod(confirm, "clicked"), "the confirm click did not run");
-    QVERIFY(waitForBool(popup, "visible", false));
+    // Confirm sends consent for the id the dialog captured at open.
+    QVERIFY(pressEndHoldThroughTheDialog(screen.data(), end));
     QCOMPARE(client.endHoldDisclosedCalls(), 1);
     QCOMPARE(client.lastEndHoldDisclosedHoldId(), QStringLiteral("h-min"));
     QCOMPARE(client.endHolds(), 0);
@@ -895,9 +966,9 @@ void TstUiPlay::homeEndHoldPlainPopupIsBoundToItsShownHoldAndRejectsStaleValues(
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    // ADR-0211 item 4b / B5: a plain popup is bound to the hold id and flag it showed too. When a
-    // frame replaces the hold or flips the flag while the popup is open, confirm sends nothing, the
-    // popup closes, and the next press reopens it with the current values.
+    // ADR-0211 item 4b / B5: a plain dialog is bound to the hold id and flag it showed too. When a
+    // frame replaces the hold or flips the flag while the dialog is open, confirm sends nothing, the
+    // dialog closes, and the next press reopens it with the current values.
     FakeShellClient client;
     QString error;
     QQuickWindow window;
@@ -905,73 +976,61 @@ void TstUiPlay::homeEndHoldPlainPopupIsBoundToItsShownHoldAndRejectsStaleValues(
     QVERIFY2(screen, qPrintable(error));
 
     QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
-    QVERIFY(end);
-    QObject* popup = screen->findChild<QObject*>(QStringLiteral("endHoldPopup"));
-    QVERIFY(popup);
+    QObject* dialog = screen->findChild<QObject*>(QStringLiteral("endHoldDialog"));
+    QVERIFY(end && dialog);
     client.setAccountState(QStringLiteral("ready"));
-    client.setReturnHold(true, false);
+    client.setReturnHold(true, true);
     client.setReturnHoldId(QStringLiteral("h-A"));
     client.setReturnHoldCancelMinimum(false);
 
-    QQuickItem* content = popupContent(screen.data(), QStringLiteral("endHoldPopup"));
-    QVERIFY(content);
-    QObject* body = itemNamed(content, QStringLiteral("endHoldBody"));
-    QVERIFY(body);
-    QObject* confirm = buttonNamed(content, QStringLiteral("endHoldConfirmButton"));
-    QVERIFY(confirm);
+    QObject* body = dialog->findChild<QObject*>(QStringLiteral("dialogText"));
+    QObject* confirm = screen->findChild<QObject*>(QStringLiteral("endHoldConfirmButton"));
+    QVERIFY(body && confirm);
+    const auto opens = [&]() {
+        return QMetaObject::invokeMethod(end, "clicked") && dialog->property("open").toBool();
+    };
+    const auto confirms = [&]() {
+        return QMetaObject::invokeMethod(confirm, "clicked") && !dialog->property("open").toBool();
+    };
 
     // Opened for hold A with the flag false; the frame replaces it with B: confirm sends nothing.
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
-    QCOMPARE(body->property("text").toString(),
-             QStringLiteral("The hold ends now and the PC goes to the next customer."));
+    QVERIFY(opens());
+    QCOMPARE(body->property("text").toString(), QStringLiteral(
+        "Your PC will be released, and you can't get back files you left on it. "
+        "Billing for the hold stops immediately."));
     QCOMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
-    QVERIFY2(!effectivelyVisible(itemNamed(content, QStringLiteral("endHoldBodyArabic"))),
-             "the plain popup keeps its existing single body");
-    QObject* plainKeepArabic = itemNamed(content, QStringLiteral("endHoldKeepButtonArabic"));
-    QVERIFY2(plainKeepArabic, "Keep it has an Arabic line that the plain popup hides");
-    QVERIFY2(!effectivelyVisible(plainKeepArabic), "the plain popup's Keep it stays English only");
     client.setReturnHoldId(QStringLiteral("h-B"));
-    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(confirms());
     QCOMPARE(client.endHolds(), 0);
     QCOMPARE(client.endHoldDisclosedCalls(), 0);
 
     // Opened for A with the flag false, then the flag flips true: confirm sends nothing.
     client.setReturnHoldId(QStringLiteral("h-A"));
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY(opens());
     client.setReturnHoldCancelMinimum(true);
-    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(confirms());
     QCOMPARE(client.endHolds(), 0);
     QCOMPARE(client.endHoldDisclosedCalls(), 0);
 
     // The next press reopens with the current values (A, true) and confirm sends the consent.
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY(opens());
     QCOMPARE(confirm->property("text").toString(), QStringLiteral("End hold (5 minutes)"));
-    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(confirms());
     QCOMPARE(client.endHoldDisclosedCalls(), 1);
     QCOMPARE(client.lastEndHoldDisclosedHoldId(), QStringLiteral("h-A"));
     QCOMPARE(client.endHolds(), 0);
 
     // Opened for A with the flag true, then the flag goes false: confirm sends nothing; the next
     // press reopens plain and confirms endHold().
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY(opens());
     client.setReturnHoldCancelMinimum(false);
-    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(confirms());
     QCOMPARE(client.endHoldDisclosedCalls(), 1);
     QCOMPARE(client.endHolds(), 0);
 
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY(opens());
     QCOMPARE(confirm->property("text").toString(), QStringLiteral("End hold"));
-    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(confirms());
     QCOMPARE(client.endHolds(), 1);
     QCOMPARE(client.endHoldDisclosedCalls(), 1);
 
@@ -979,16 +1038,12 @@ void TstUiPlay::homeEndHoldPlainPopupIsBoundToItsShownHoldAndRejectsStaleValues(
     // press reopens for B and confirms endHold().
     client.setReturnHoldId(QStringLiteral("h-A"));
     client.setReturnHoldCancelMinimum(false);
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
+    QVERIFY(opens());
     client.setReturnHoldId(QStringLiteral("h-B"));
-    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(confirms());
     QCOMPARE(client.endHolds(), 1);
-    QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", true));
-    QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
-    QVERIFY(waitForBool(popup, "visible", false));
+    QVERIFY(opens());
+    QVERIFY(confirms());
     QCOMPARE(client.endHolds(), 2);
     QCOMPARE(client.endHoldDisclosedCalls(), 1);
 }
@@ -1021,7 +1076,7 @@ void TstUiPlay::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
     QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
     QCOMPARE(client.resumeHolds(), 1);
     QCOMPARE(client.starts(), 0);
-    QVERIFY(pressEndHoldThroughThePopup(screen.data(), end));
+    QVERIFY(pressEndHoldThroughTheDialog(screen.data(), end));
     QCOMPARE(client.endHolds(), 1);
 
     // Ready: the same.
@@ -1032,7 +1087,7 @@ void TstUiPlay::homeHoldActionsWorkWhileTheAccountLoadsIsReadyOrFailed()
     QCOMPARE(end->property("enabled").toBool(), true);
     QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
     QCOMPARE(client.resumeHolds(), 2);
-    QVERIFY(pressEndHoldThroughThePopup(screen.data(), end));
+    QVERIFY(pressEndHoldThroughTheDialog(screen.data(), end));
     QCOMPARE(client.endHolds(), 2);
 
     // Failed: End hold is hidden and the reach-error line explains the stale card.
@@ -1081,7 +1136,7 @@ void TstUiPlay::homeResumeIsBusyAndEndHoldStaysPressableWhileAResumeWaits()
     // End hold, the way out of the wait, stays visible and pressable.
     QCOMPARE(end->property("visible").toBool(), true);
     QCOMPARE(end->property("enabled").toBool(), true);
-    QVERIFY(pressEndHoldThroughThePopup(screen.data(), end));
+    QVERIFY(pressEndHoldThroughTheDialog(screen.data(), end));
     QCOMPARE(client.endHolds(), 1);
 
     // When the wait ends, the same button presses Resume again.
@@ -1091,46 +1146,6 @@ void TstUiPlay::homeResumeIsBusyAndEndHoldStaysPressableWhileAResumeWaits()
     QCOMPARE(play->property("busy").toBool(), false);
     QVERIFY(QMetaObject::invokeMethod(play, "accessiblePressAction"));
     QCOMPARE(client.resumeHolds(), 1);
-}
-
-void TstUiPlay::homePlayWaitsForTheHoldReadBeforeStarting()
-{
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
-    QQmlEngine engine;
-    registerTokenSingletons(&engine);
-
-    FakeShellClient client;
-    QString error;
-    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
-    QVERIFY2(screen, qPrintable(error));
-    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
-
-    QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
-    QVERIFY(play);
-
-    // No known hold, first account answer still in flight: Play waits with its own spinner.
-    client.setReturnHold(false, false);
-    client.setAccountState(QStringLiteral("loading"));
-    QCOMPARE(play->property("enabled").toBool(), false);
-    QCOMPARE(play->property("busy").toBool(), true);
-
-    client.setAccountState(QStringLiteral("ready"));
-    QCOMPARE(play->property("enabled").toBool(), true);
-    QCOMPARE(play->property("busy").toBool(), false);
-
-    // A known hold keeps Resume pressable while the read is pending.
-    client.setReturnHold(true, false);
-    client.setAccountState(QStringLiteral("loading"));
-    QCOMPARE(play->property("enabled").toBool(), true);
-    QCOMPARE(play->property("busy").toBool(), false);
-    QCOMPARE(play->property("text").toString(), QStringLiteral("Resume"));
-
-    // A failed read must not lock Play: the server still refuses a wrong route.
-    client.setReturnHold(false, false);
-    client.setAccountState(QStringLiteral("error"), QStringLiteral("offline"),
-                           QStringLiteral("SH-9K2XQ1"));
-    QCOMPARE(play->property("enabled").toBool(), true);
-    QCOMPARE(play->property("busy").toBool(), false);
 }
 
 void TstUiPlay::homePlayStartsANewSessionWithoutAHold()
@@ -1174,7 +1189,7 @@ void TstUiPlay::homePlayIsBusyWhileThePreviousSessionEnds()
 
     client.setHomeStatus(QStringLiteral("ending"));
     QCOMPARE(play->property("enabled").toBool(), false);
-    QCOMPARE(play->property("busy").toBool(), true);
+    QCOMPARE(play->property("busy").toBool(), false);
     QObject* endingLine = screen->findChild<QObject*>(QStringLiteral("endingLine"));
     QVERIFY(endingLine);
     QCOMPARE(endingLine->property("visible").toBool(), true);
@@ -2333,72 +2348,6 @@ void TstUiPlay::connectingSeatHoldRefusalShowsTheServersSentenceAndStaysPut()
     QTRY_COMPARE(cancel->property("enabled").toBool(), true);
 }
 
-void TstUiPlay::homeKeepsTheSupportLineWhenReturningFromConnecting()
-{
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
-    QQmlEngine engine;
-    registerTokenSingletons(&engine);
-
-    // D3 (owner's live report): returning from Connecting built Home again and the first frame had
-    // no support line while the entry read was in flight. Support hours are account information,
-    // not optional published copy, so they must survive that refresh.
-    FakeShellClient client;
-    client.setPublicGreeting(QStringLiteral("Welcome back."), QString::fromUtf8("مرحبا بعودتك."), true);
-    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."),
-                           QStringLiteral("Support copy."), QString());
-    client.setPublicContentStatus(QStringLiteral("ready"));
-
-    auto makeHome = [&]() -> QQuickItem* {
-        QString error;
-        QScopedPointer<QObject> owned(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
-        if (!owned) {
-            qWarning("%s", qPrintable(error));
-            return nullptr;
-        }
-        QObject* raw = owned.take();
-        auto* home = qobject_cast<QQuickItem*>(raw);
-        if (!home) {
-            delete raw;
-            return nullptr;
-        }
-        if (!home->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client)))) {
-            delete home;
-            return nullptr;
-        }
-        return home;
-    };
-
-    // First entry, before any Play: the line is there once the read has answered.
-    QScopedPointer<QQuickItem> first(makeHome());
-    QVERIFY(first);
-    QQuickWindow window;
-    window.resize(960, 640);
-    first->setParentItem(window.contentItem());
-    first->setPosition(QPointF(0, 64));
-    first->setSize(QSizeF(960, 576));
-    window.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&window));
-    window.grabWindow();
-    QObject* support = first->findChild<QObject*>(QStringLiteral("supportHours"));
-    QVERIFY2(support, "Home carries the support line");
-    QTRY_VERIFY(effectivelyVisible(support));
-
-    first.reset();
-    // The return: Home asks for a fresh read, so on the first frame the read is in flight and the
-    // facade reports `loading` while it still holds the answered text.
-    client.setPublicContentStatus(QStringLiteral("loading"));
-    QScopedPointer<QQuickItem> returned(makeHome());
-    QVERIFY(returned);
-    returned->setParentItem(window.contentItem());
-    returned->setPosition(QPointF(0, 64));
-    returned->setSize(QSizeF(960, 576));
-    window.grabWindow();
-    QObject* returnedSupport = returned->findChild<QObject*>(QStringLiteral("supportHours"));
-    QVERIFY(returnedSupport);
-    QVERIFY2(returnedSupport->property("visible").toBool(),
-             "the support line must not blink out while Home refreshes on return from Connecting");
-}
-
 void TstUiPlay::homePlayUnlocksWhenTheAccountReadFails()
 {
     // 04-29 T2 (D8, 04-28 live): a failed account read must end in `error`, never stay `loading`.
@@ -2426,8 +2375,11 @@ void TstUiPlay::homePlayUnlocksWhenTheAccountReadFails()
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
     QVERIFY(play);
 
-    // The read is in flight: Play holds the customer back while the identity is unknown.
+    // The read is in flight: a press waits for it, and starts nothing yet.
     client.setAccountState(QStringLiteral("loading"));
+    QVERIFY(play->property("enabled").toBool());
+    QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
+    QVERIFY(play->property("busy").toBool());
     QVERIFY(!play->property("enabled").toBool());
 
     // The read failed: the identity is unknown for good, and the control is usable (its own
@@ -2435,6 +2387,10 @@ void TstUiPlay::homePlayUnlocksWhenTheAccountReadFails()
     client.setAccountState(QStringLiteral("error"));
     QTRY_VERIFY2(play->property("enabled").toBool(),
                  "a failed account read must unlock Play as an error, not leave it loading");
+    QVERIFY(!play->property("busy").toBool());
+    QCOMPARE(client.starts(), 0);
+    QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
+    QCOMPARE(client.starts(), 1);
 }
 
 void TstUiPlay::homeShowsTheHoldEndedSentence()
@@ -2720,10 +2676,6 @@ void TstUiPlay::homeShowsTheLivePublicContentAsPlainText()
     QCOMPARE(greeting->property("textFormat").toInt(), 0); // Text.PlainText: the <b> is literal
     QVERIFY(!screen->findChild<QObject*>(QStringLiteral("publicNoticeLine"))
                  ->property("visible").toBool());
-    QVERIFY(effectivelyVisible(screen->findChild<QObject*>(QStringLiteral("supportStatusLine"))));
-    QVERIFY(effectivelyVisible(screen->findChild<QObject*>(QStringLiteral("supportCopyLine"))));
-    QVERIFY(!screen->findChild<QObject*>(QStringLiteral("supportHolidayLine"))
-                 ->property("visible").toBool());
 
     // A failed read empties the region, leaves no stale line, and never touches Play.
     client.setPublicGreeting(QString(), QString(), false);
@@ -2731,8 +2683,7 @@ void TstUiPlay::homeShowsTheLivePublicContentAsPlainText()
     client.setPublicContentStatus(QStringLiteral("error"));
     QVERIFY(!screen->findChild<QObject*>(QStringLiteral("publicGreetingLine"))
                  ->property("visible").toBool());
-    QVERIFY(!screen->findChild<QObject*>(QStringLiteral("supportHours"))
-                 ->property("visible").toBool());
+    QVERIFY(effectivelyVisible(screen->findChild<QObject*>(QStringLiteral("publicContentErrorLine"))));
     QObject* play = screen->findChild<QObject*>(QStringLiteral("playButton"));
     client.setAccountState(QStringLiteral("ready"));
     QVERIFY(play->property("enabled").toBool());
@@ -2770,8 +2721,8 @@ void TstUiPlay::homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure()
     QVERIFY(scroll);
     auto* greeting = screen->findChild<QQuickItem*>(QStringLiteral("publicGreetingLine"));
     auto* notice = screen->findChild<QQuickItem*>(QStringLiteral("publicNoticeLine"));
-    auto* support = screen->findChild<QQuickItem*>(QStringLiteral("supportHours"));
-    QVERIFY(greeting && notice && support);
+    auto* failed = screen->findChild<QQuickItem*>(QStringLiteral("publicContentErrorLine"));
+    QVERIFY(greeting && notice && failed);
 
     // Nothing published yet: the region holds no copy and takes no space.
     window.grabWindow();
@@ -2782,8 +2733,6 @@ void TstUiPlay::homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure()
                              QString::fromUtf8("مرحبا بعودتك."), true);
     client.setPublicNotice(QStringLiteral("Today's notice."),
                            QString::fromUtf8("إشعار اليوم."), true);
-    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."),
-                           QStringLiteral("Support copy."), QString());
     client.setPublicContentStatus(QStringLiteral("ready"));
 
     window.grabWindow();
@@ -2795,25 +2744,16 @@ void TstUiPlay::homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure()
                                 .arg(screen->property("fixedControlsReady").toBool())));
     QVERIFY(effectivelyVisible(greeting));
     QVERIFY(effectivelyVisible(notice));
-    QVERIFY(effectivelyVisible(support));
-    const qreal readyHeight = scroll->height();
 
     // A fresh read is in flight. The fake still holds the previous answer, exactly as the facade
     // holds its last parsed content while loading - but no published copy may look current.
     client.setPublicContentStatus(QStringLiteral("loading"));
     window.grabWindow();
     QCOMPARE(client.publicGreetingText(), QStringLiteral("Welcome back."));
-    // D3 (0.1.47): the region keeps exactly the support line's height through a refresh; the
-    // published greeting and notice are gone and only the account's support hours remain.
-    QTRY_VERIFY2(scroll->height() > 0.5 && scroll->height() < readyHeight,
-                 "a refresh keeps the support line and nothing else");
+    QTRY_COMPARE(scroll->height(), 0.0);
     QVERIFY2(!effectivelyVisible(greeting),
              "a greeting from the previous read must be hidden while the next one loads");
     QVERIFY(!effectivelyVisible(notice));
-    // D3 (0.1.47): support hours are account information, not published copy, and stay on screen
-    // through a refresh so the line never blinks out on the way back from Connecting.
-    QCOMPARE(client.publicContentStatus(), QStringLiteral("loading"));
-    QVERIFY(effectivelyVisible(support));
 
     // Ready with replacement text shows the new copy and only the new copy.
     client.setPublicGreeting(QStringLiteral("Good evening."),
@@ -2828,13 +2768,12 @@ void TstUiPlay::homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure()
     QVERIFY(effectivelyVisible(notice));
     QCOMPARE(notice->property("text").toString(), QStringLiteral("A new notice."));
 
-    // And a failed read hides it again, including the prior ready text, taking no space.
+    // And a failed read hides it again, including the prior ready text, and says so.
     client.setPublicContentStatus(QStringLiteral("error"));
     window.grabWindow();
-    QTRY_COMPARE(scroll->height(), 0.0);
+    QTRY_VERIFY(effectivelyVisible(failed));
     QVERIFY(!effectivelyVisible(greeting));
     QVERIFY(!effectivelyVisible(notice));
-    QVERIFY(!effectivelyVisible(support));
 }
 
 void TstUiPlay::homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy()
@@ -2855,8 +2794,6 @@ void TstUiPlay::homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy()
     const QString longArabic = QString::fromUtf8("هذه رسالة منشورة طويلة عمدا. ").repeated(40);
     client.setPublicGreeting(longEnglish, longArabic, true);
     client.setPublicNotice(longEnglish, longArabic, true);
-    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."),
-                           longEnglish, longArabic);
     client.setPublicContentStatus(QStringLiteral("ready"));
 
     // The real minimum window: 960x640, with the existing 64px shell header inset above Home.
@@ -2914,7 +2851,6 @@ void TstUiPlay::homeScrollBarDoesNotCoverWrappedCopy()
         QStringLiteral("This published message is deliberately long, because the customer's own "
                        "window must stay usable whatever the operator writes. ").repeated(12);
     client.setPublicGreeting(longEnglish, QString(), true);
-    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."), longEnglish);
     client.setPublicContentStatus(QStringLiteral("ready"));
 
     auto* item = qobject_cast<QQuickItem*>(screen.data());
@@ -2963,7 +2899,7 @@ void TstUiPlay::homeKeyboardScrollsOverflowCopyAndKeepsPlayReachable()
         QStringLiteral("This published message is deliberately long, because the customer's own "
                        "window must stay usable whatever the operator writes. ").repeated(12);
     client.setPublicGreeting(longEnglish, QString(), true);
-    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."));
+    client.setPublicNotice(QStringLiteral("Today's notice."), QString(), true);
     client.setPublicContentStatus(QStringLiteral("ready"));
 
     auto* item = qobject_cast<QQuickItem*>(screen.data());
@@ -2979,17 +2915,17 @@ void TstUiPlay::homeKeyboardScrollsOverflowCopyAndKeepsPlayReachable()
     QVERIFY(QTest::qWaitForWindowActive(&window));
 
     auto* scroll = screen->findChild<QQuickItem*>(QStringLiteral("publicContentScroll"));
-    auto* supportLine = screen->findChild<QQuickItem*>(QStringLiteral("supportStatusLine"));
+    auto* noticeLine = screen->findChild<QQuickItem*>(QStringLiteral("publicNoticeLine"));
     auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
-    QVERIFY(scroll && supportLine && play);
+    QVERIFY(scroll && noticeLine && play);
     QVERIFY2(scroll->property("contentHeight").toReal() > scroll->height(),
              "the copy must overflow for keyboard scrolling to matter");
 
     const QRectF scrollScene = scroll->mapRectToScene(QRectF(0, 0, scroll->width(), scroll->height()));
-    const QRectF supportBefore = supportLine->mapRectToScene(
-        QRectF(0, 0, supportLine->width(), supportLine->height()));
-    QVERIFY2(supportBefore.top() > scrollScene.bottom(),
-             "the support line starts below the first screenful");
+    const QRectF noticeBefore = noticeLine->mapRectToScene(
+        QRectF(0, 0, noticeLine->width(), noticeLine->height()));
+    QVERIFY2(noticeBefore.top() > scrollScene.bottom(),
+             "the notice line starts below the first screenful");
 
     scroll->forceActiveFocus();
     QTRY_VERIFY(scroll->hasActiveFocus());
@@ -3002,10 +2938,10 @@ void TstUiPlay::homeKeyboardScrollsOverflowCopyAndKeepsPlayReachable()
     QVERIFY2(ring && ring->property("visible").toBool(),
              "the focused scroll region must show its focus ring");
 
-    const QRectF supportAfter = supportLine->mapRectToScene(
-        QRectF(0, 0, supportLine->width(), supportLine->height()));
-    QVERIFY2(supportAfter.bottom() > scrollScene.top() && supportAfter.top() < scrollScene.bottom(),
-             "Page Down brings the support line into the viewport");
+    const QRectF noticeAfter = noticeLine->mapRectToScene(
+        QRectF(0, 0, noticeLine->width(), noticeLine->height()));
+    QVERIFY2(noticeAfter.bottom() > scrollScene.top() && noticeAfter.top() < scrollScene.bottom(),
+             "Page Down brings the notice line into the viewport");
 
     QTest::keyClick(&window, Qt::Key_Home);
     QCOMPARE(scroll->property("contentY").toReal(), 0.0);
@@ -3037,7 +2973,6 @@ void TstUiPlay::homeTabChainEntersOverflowCopyWithoutForcingIt()
         QStringLiteral("This published message is deliberately long, because the customer's own "
                        "window must stay usable whatever the operator writes. ").repeated(12);
     client.setPublicGreeting(longEnglish, QString(), true);
-    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."));
     client.setPublicContentStatus(QStringLiteral("ready"));
 
     auto* item = qobject_cast<QQuickItem*>(screen.data());
@@ -3107,9 +3042,8 @@ void TstUiPlay::homeFocusLeavesVanishingCopyForPlay()
 
     const QString mediumEnglish =
         QStringLiteral("This published message is deliberately long, because the customer's own "
-                       "window must stay usable whatever the operator writes. ").repeated(10);
+                       "window must stay usable whatever the operator writes. ").repeated(12);
     client.setPublicGreeting(mediumEnglish, QString(), true);
-    client.setSupportHours(true, QStringLiteral("Support is open until 01:00."));
     client.setPublicContentStatus(QStringLiteral("ready"));
 
     auto* item = qobject_cast<QQuickItem*>(screen.data());
@@ -3164,8 +3098,7 @@ void TstUiPlay::homeFocusLeavesVanishingCopyForPlay()
     enterFromPlay();
     client.setPublicContentStatus(QStringLiteral("loading"));
     window.grabWindow();
-    // D3 (0.1.47): the region keeps the account's support line through a refresh, so it is still
-    // on screen; what must vanish is every published line, the tab stop and the ring.
+    // What must vanish is every published line, the tab stop and the ring.
     QTRY_VERIFY2(!screen->findChild<QObject*>(QStringLiteral("publicGreetingLine"))
                       ->property("visible").toBool(),
                  "loading must hide stale copy");
@@ -3174,7 +3107,7 @@ void TstUiPlay::homeFocusLeavesVanishingCopyForPlay()
     QVERIFY(effectivelyVisible(play));
     QVERIFY(!ring->property("visible").toBool());
 
-    // Error: same vanished region, same handoff, no stale outline.
+    // Error: one short line says so, which fits: same handoff, no stale outline.
     client.setPublicContentStatus(QStringLiteral("ready"));
     window.grabWindow();
     QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
@@ -3182,8 +3115,8 @@ void TstUiPlay::homeFocusLeavesVanishingCopyForPlay()
     enterFromPlay();
     client.setPublicContentStatus(QStringLiteral("error"));
     window.grabWindow();
-    QTRY_VERIFY2(!scroll->property("visible").toBool(), "error must hide stale copy");
-    QCOMPARE(scroll->height(), 0.0);
+    QTRY_VERIFY2(scroll->property("contentHeight").toReal() <= scroll->height(),
+                 "error must hide stale copy");
     QTRY_VERIFY2(play->hasActiveFocus(), "error must hand focus to Play");
     QVERIFY(effectivelyVisible(play));
     QVERIFY(!ring->property("visible").toBool());
@@ -3210,7 +3143,7 @@ void TstUiPlay::homeFocusLeavesVanishingCopyForPlay()
     window.resize(960, 640);
     item->setSize(QSizeF(960, 576));
     client.setPublicGreeting(mediumEnglish, QString(), true);
-    client.setOutcomeExtras(QString(), true);
+    client.setEndReasonText(QStringLiteral("You ended the session. Unused minutes stay in your account."));
     client.setHomeStatus(QStringLiteral("checking"));
     window.grabWindow();
     QTRY_VERIFY(scroll->property("contentHeight").toReal() > scroll->height());
@@ -3236,52 +3169,6 @@ void TstUiPlay::homeFocusLeavesVanishingCopyForPlay()
     QVERIFY(contactSupport->property("enabled").toBool());
     QVERIFY(!ring->property("visible").toBool());
     QVERIFY(!scroll->property("activeFocusOnTab").toBool());
-}
-
-void TstUiPlay::homeShowsMoonlightsEndMessageVerbatim()
-{
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
-    QQmlEngine engine;
-    registerTokenSingletons(&engine);
-
-    FakeShellClient client;
-    QString error;
-    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
-    QVERIFY2(screen, qPrintable(error));
-    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
-
-    // Engine wording is drawn exactly as given, as plain text: markup in it stays literal.
-    const QString text = QStringLiteral("Your network connection isn't performing well. "
-                                        "Reduce your video bitrate setting <b>or</b> try a faster connection.");
-    client.setEngineEndMessage(text);
-    QObject* line = itemNamed(screen.data(), QStringLiteral("engineEndMessageLine"));
-    QVERIFY(line);
-    QVERIFY(effectivelyVisible(line));
-    QCOMPARE(line->property("text").toString(), text);
-    QCOMPARE(line->property("textFormat").toInt(), 0); // Text.PlainText
-    QVERIFY(line->property("wrapMode").toInt() != 0);
-}
-
-void TstUiPlay::homeHidesTheEngineEndMessageLineWhenEmpty()
-{
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
-    QQmlEngine engine;
-    registerTokenSingletons(&engine);
-
-    FakeShellClient client;
-    QString error;
-    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
-    QVERIFY2(screen, qPrintable(error));
-    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
-
-    QObject* line = itemNamed(screen.data(), QStringLiteral("engineEndMessageLine"));
-    QVERIFY(line);
-    QVERIFY(!effectivelyVisible(line));
-
-    client.setEngineEndMessage(QStringLiteral("No video received from host."));
-    QVERIFY(effectivelyVisible(line));
-    client.setEngineEndMessage(QString());
-    QVERIFY(!effectivelyVisible(line));
 }
 
 void TstUiPlay::connectFailureShowsMoonlightsTextVerbatim()
@@ -3385,117 +3272,6 @@ void TstUiPlay::anOutageWaitOffersTryAgainAndNoContactSupport()
     QVERIFY(!effectivelyVisible(buttonNamed(screen.data(), QStringLiteral("contactSupportButton"))));
     QVERIFY(effectivelyVisible(buttonNamed(screen.data(), QStringLiteral("tryAgainButton"))));
     QVERIFY(effectivelyVisible(buttonNamed(screen.data(), QStringLiteral("backButton"))));
-}
-
-// Home carries the same two lines for a session that ended with one of these reasons.
-void TstUiPlay::homeShowsBothLinesOfAStartupOutcome()
-{
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
-    QQmlEngine engine;
-    registerTokenSingletons(&engine);
-
-    FakeShellClient client;
-    QString error;
-    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
-    QVERIFY2(screen, qPrintable(error));
-    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
-
-    const QString english = QStringLiteral(
-        "Your PC had a problem, and no other free PC is available right now. You were not charged. "
-        "Contact support.");
-    const QString arabic = QStringLiteral(
-        "حدثت مشكلة في جهاز الكمبيوتر، ولا يوجد جهاز آخر متاح حاليًا. لم يتم خصم أي مبلغ منك. يرجى التواصل مع الدعم.");
-    client.setEndReasonText(english);
-    client.setOutcomeExtras(arabic, true);
-
-    QVERIFY2(findVisibleTextItem(screen.data(), english), "Home must render the English line");
-    QObject* arabicLine = screen->findChild<QObject*>(QStringLiteral("endReasonLineArabic"));
-    QVERIFY(arabicLine);
-    QVERIFY(effectivelyVisible(arabicLine));
-    QCOMPARE(arabicLine->property("text").toString(), arabic);
-    QCOMPARE(arabicLine->property("font").value<QFont>().family(), QString::fromLatin1(kArabicFamily));
-
-    QObject* support = buttonNamed(screen.data(), QStringLiteral("contactSupportButton"));
-    QVERIFY(support);
-    QVERIFY(effectivelyVisible(support));
-    QMetaObject::invokeMethod(support, "clicked");
-    QCOMPARE(client.supportOpens(), 1);
-}
-
-// Phase 6 Task 10: a waiting account reads what to do in both languages, reaches RentaPC from the
-// support button and can still press Play.
-void TstUiPlay::homeTellsAWaitingAccountWhatToDo()
-{
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
-    QQmlEngine engine;
-    registerTokenSingletons(&engine);
-
-    FakeShellClient client;
-    QString error;
-    QScopedPointer<QObject> screen(instantiate(&engine, QStringLiteral("HomeScreen.qml"), &error));
-    QVERIFY2(screen, qPrintable(error));
-    QVERIFY(screen->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
-    // Home disables Play while the account is still loading, which is how the fake starts.
-    client.setAccountState(QStringLiteral("ready"));
-
-    auto* item = qobject_cast<QQuickItem*>(screen.data());
-    QVERIFY(item);
-    QQuickWindow window;
-    window.resize(960, 640);
-    item->setParentItem(window.contentItem());
-    item->setPosition(QPointF(0, 64));
-    item->setSize(QSizeF(960, 576));
-    window.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&window));
-    window.requestActivate();
-    QVERIFY(QTest::qWaitForWindowActive(&window));
-
-    auto* english = screen->findChild<QQuickItem*>(QStringLiteral("accountWaitingLine"));
-    auto* arabic = screen->findChild<QQuickItem*>(QStringLiteral("accountWaitingLineArabic"));
-    auto* support = screen->findChild<QQuickItem*>(QStringLiteral("contactSupportButton"));
-    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
-    QVERIFY(english && arabic && support && play);
-
-    QVERIFY(!effectivelyVisible(english));
-    QVERIFY(!effectivelyVisible(arabic));
-    QVERIFY(!effectivelyVisible(support));
-
-    client.setAccountWaiting(true);
-    window.grabWindow();
-    QVERIFY(effectivelyVisible(english));
-    QVERIFY(effectivelyVisible(arabic));
-    QVERIFY(effectivelyVisible(support));
-    QCOMPARE(english->property("text").toString(),
-             QStringLiteral("Your account is waiting for activation. Contact RentaPC and we'll "
-                            "activate it."));
-    QCOMPARE(arabic->property("text").toString(),
-             QStringLiteral("حسابك بانتظار التفعيل. تواصل مع RentaPC وسنقوم بتفعيله."));
-    QCOMPARE(arabic->property("font").value<QFont>().family(), QString::fromLatin1(kArabicFamily));
-    QCOMPARE(arabic->property("horizontalAlignment").toInt(), int(Qt::AlignLeft));
-    for (QQuickItem* line : { english, arabic }) {
-        QCOMPARE(line->property("textFormat").toInt(), 0); // Text.PlainText
-        QVERIFY(line->property("wrapMode").toInt() != 0);
-        QTRY_VERIFY(line->property("paintedWidth").toReal() <= line->width());
-        const QRectF scene = line->mapRectToScene(QRectF(0, 0, line->width(), line->height()));
-        QVERIFY(scene.left() >= 0.0 && scene.right() <= 960.0 && scene.bottom() <= 640.0);
-    }
-
-    // The keyboard reaches the button from Play.
-    QVERIFY(play->property("enabled").toBool());
-    play->forceActiveFocus();
-    QTRY_VERIFY(play->hasActiveFocus());
-    QTest::keyClick(&window, Qt::Key_Tab, Qt::ShiftModifier);
-    QTRY_VERIFY(support->hasActiveFocus());
-
-    QVERIFY(support->property("enabled").toBool());
-    QVERIFY(QMetaObject::invokeMethod(support, "clicked"));
-    QCOMPARE(client.activationOpens(), 1);
-    QCOMPARE(client.supportOpens(), 0);
-
-    client.setAccountWaiting(false);
-    QVERIFY(!effectivelyVisible(english));
-    QVERIFY(!effectivelyVisible(arabic));
-    QVERIFY(!effectivelyVisible(support));
 }
 
 // No Arabic text means no Arabic element: an empty Text would still take its gap in the column.
@@ -4064,7 +3840,7 @@ void TstUiPlay::checkHomeAt(const QSize& size)
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    FakeShellClient client;
+    PlayClient client;
     client.setAccountState(QStringLiteral("ready"));
     Hosted host;
     QString error;
@@ -4080,21 +3856,19 @@ void TstUiPlay::checkHomeAt(const QSize& size)
     // Populated: Play alone, and the last session's end reason above it when there is one.
     client.setHomeStatus(QStringLiteral("ready"));
     COMPARE_TABS( QStringList{ QStringLiteral("Play") });
-    client.setEndReasonText(QStringLiteral("You ended the session. Unused minutes stay in your account."));
-    QVERIFY2(seesText(screen.data(),
-                      QStringLiteral("You ended the session. Unused minutes stay in your account.")),
-             qPrintable(where));
-    QMetaObject::invokeMethod(screen->findChild<QObject*>(QStringLiteral("endReasonLine"))->parent(), "forceLayout");
+    const QString ended = QStringLiteral("You ended the session. Unused minutes stay in your account.");
+    client.setEndReasonText(ended);
+    QVERIFY2(seesText(screen.data(), ended), qPrintable(where));
     QTRY_VERIFY2(sceneTop(screen->findChild<QObject*>(QStringLiteral("endReasonLine"))) < sceneTop(play),
              qPrintable(where + QStringLiteral(": the end reason sits above Play")));
+    COMPARE_TABS( (QStringList{ QStringLiteral("Contact support"), QStringLiteral("Play") }) );
     client.setEndReasonText(QString());
 
-    // Loading: the named line above Play, and Play busy with its name unchanged.
+    // Loading: the named line above Play, and Play busy under its own loading word.
     client.setHomeStatus(QStringLiteral("checking"));
     QVERIFY2(seesText(screen.data(), QStringLiteral("Checking availability…")), qPrintable(where));
     QVERIFY(play->property("busy").toBool());
-    QCOMPARE(spokenName(play), QStringLiteral("Play"));
-    QMetaObject::invokeMethod(screen->findChild<QObject*>(QStringLiteral("stateLine"))->parent(), "forceLayout");
+    QCOMPARE(spokenName(play), QStringLiteral("Checking…"));
     QTRY_VERIFY2(sceneTop(screen->findChild<QObject*>(QStringLiteral("stateLine"))) < sceneTop(play),
              qPrintable(where));
 
@@ -4111,20 +3885,19 @@ void TstUiPlay::checkHomeAt(const QSize& size)
     // C-RECONNECT: the offline state carries `Try now` beside Play.
     COMPARE_TABS( (QStringList{ QStringLiteral("Try now"), QStringLiteral("Play") }) );
 
-    // Refused: the server's sentence, the reference in mono, and a ghost Top up under Play. The mark
-    // beside the sentence is decoration and is not read out.
+    // Refused: the server's sentence, the reference in mono with its copy button, and a ghost Top up
+    // under Play.
     const QString sentence = QStringLiteral("You need at least 15 minutes of credit to start a session.");
-    client.setFailure(sentence, QStringLiteral("SH-4F7KQ2"));
+    client.setRefusal(sentence, QStringLiteral("SH-4F7KQ2"), 402);
     client.setHomeStatus(QStringLiteral("refused"));
     QVERIFY2(seesText(screen.data(), sentence), qPrintable(where));
     QObject* reference = findVisibleTextItem(screen.data(), QStringLiteral("SH-4F7KQ2"));
     QVERIFY2(reference, qPrintable(where));
-    QCOMPARE(reference->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
-    QObject* mark = screen->findChild<QObject*>(QStringLiteral("refusalGlyph"));
-    QVERIFY(mark);
-    QVERIFY2(accessibleIgnored(mark), "the refusal mark is not read out");
-    // WINDOWS #28: the refusal mark and the top-up arrow at the ui.md §8 inline size.
-    expectInlineGlyph(mark, where + QStringLiteral(", refusal mark"));
+    QObject* look = engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look");
+    QVERIFY(look);
+    QCOMPARE(reference->property("font").value<QFont>().family(),
+             look->property("monoFamily").toString());
+    // WINDOWS #28: the top-up arrow at the ui.md §8 inline size.
     {
         QObject* topUp = screen->findChild<QObject*>(QStringLiteral("topUpButton"));
         QVERIFY2(topUp, qPrintable(where));
@@ -4134,7 +3907,8 @@ void TstUiPlay::checkHomeAt(const QSize& size)
                           qobject_cast<QQuickItem*>(topUp)->height());
     }
     QVERIFY2(!QTest::currentTestFailed(), qPrintable(where));
-    COMPARE_TABS( (QStringList{ QStringLiteral("Play"), QStringLiteral("Top up") }));
+    COMPARE_TABS( (QStringList{ QStringLiteral("Copy reference"), QStringLiteral("Play"),
+                                QStringLiteral("Top up") }));
 
     QVERIFY2(unnamedControls(screen.data(), true).isEmpty(), qPrintable(where));
     QVERIFY2(host.textsOutsideWindow(screen.data(), true).isEmpty(),
@@ -4265,6 +4039,488 @@ void TstUiPlay::playScreensHaveSpecStates()
         QVERIFY2(!QTest::currentTestFailed(), "§23 Error");
         checkStartingAt(size);
         QVERIFY2(!QTest::currentTestFailed(), "§24 Starting");
+    }
+}
+
+void TstUiPlay::homeShowsTheDrawnPartForEachState()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    PlayClient client;
+    client.setAccountState(QStringLiteral("ready"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+    window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    auto* topUp = screen->findChild<QQuickItem*>(QStringLiteral("topUpButton"));
+    auto* tryNow = screen->findChild<QQuickItem*>(QStringLiteral("offlineTryNow"));
+    auto* end = screen->findChild<QQuickItem*>(QStringLiteral("endHoldButton"));
+    auto* support = screen->findChild<QQuickItem*>(QStringLiteral("contactSupportButton"));
+    QVERIFY(play && topUp && tryNow && end && support);
+    const auto sees = [&](const QString& text) {
+        return findVisibleTextItem(screen.data(), text) != nullptr;
+    };
+    const auto button = [&](const QString& label, bool enabled, bool busy) {
+        return play->property("text").toString() == label && play->isEnabled() == enabled
+               && play->property("busy").toBool() == busy;
+    };
+
+    // Ready.
+    QVERIFY(button(QStringLiteral("Play"), true, false));
+    QVERIFY(!topUp->isVisible() && !tryNow->isVisible() && !end->isVisible() && !support->isVisible());
+    QVERIFY(QMetaObject::invokeMethod(screen.data(), "focusPrimaryAction"));
+    QTRY_VERIFY(play->hasActiveFocus());
+
+    client.setHomeStatus(QStringLiteral("checking"));
+    QVERIFY(sees(QStringLiteral("Checking availability…")));
+    QVERIFY(button(QStringLiteral("Checking…"), false, true));
+
+    client.setHomeStatus(QStringLiteral("busy"));
+    QVERIFY(sees(QStringLiteral("None available right now.")));
+    QVERIFY(button(QStringLiteral("Play"), true, false));
+    QTRY_VERIFY(play->hasActiveFocus());
+
+    const QString refusal = QStringLiteral("You need at least 15 minutes of credit to start a session.");
+    client.setRefusal(refusal, QStringLiteral("SH-4F7KQ2"), 402);
+    client.setHomeStatus(QStringLiteral("refused"));
+    QVERIFY(sees(refusal) && sees(QStringLiteral("SH-4F7KQ2")) && sees(QStringLiteral("Reference")));
+    QVERIFY(button(QStringLiteral("Play"), true, false));
+    QVERIFY(topUp->isVisible());
+    QTRY_VERIFY(topUp->hasActiveFocus());
+
+    const QString running = QStringLiteral("You already have a session running.");
+    client.setRefusal(running, QStringLiteral("SH-9K2XQ1"), 409);
+    QVERIFY(sees(running) && sees(QStringLiteral("SH-9K2XQ1")));
+    QVERIFY(!topUp->isVisible());
+    QTRY_VERIFY(play->hasActiveFocus());
+
+    client.setRefusal(QStringLiteral("Play reopens in 30 seconds."), QString(), 429);
+    client.setHomeStatus(QStringLiteral("paused"));
+    QVERIFY(sees(QStringLiteral("Play reopens in 30 seconds.")));
+    QVERIFY(button(QStringLiteral("Play"), false, false));
+    QVERIFY(!sees(QStringLiteral("◆")));
+
+    // The held PC, paid and then free.
+    client.setHomeStatus(QStringLiteral("ready"));
+    client.setReturnHold(true, true);
+    QVERIFY(sees(QStringLiteral("Your PC is on hold.")) && sees(QStringLiteral("Held")));
+    QVERIFY(sees(QStringLiteral("Holding this PC uses your minutes.")));
+    QVERIFY(!sees(QStringLiteral("This hold does not use your minutes.")));
+    QVERIFY(end->isVisible());
+    QVERIFY(button(QStringLiteral("Resume"), true, false));
+    QTRY_VERIFY(play->hasActiveFocus());
+    client.setReturnHold(true, false);
+    QVERIFY(sees(QStringLiteral("This hold does not use your minutes.")));
+    QVERIFY(!sees(QStringLiteral("Holding this PC uses your minutes.")));
+
+    // A Resume that waits keeps the card.
+    client.setHomeStatus(QStringLiteral("previous_ending"));
+    QVERIFY(sees(QStringLiteral("Your PC is on hold.")));
+    QVERIFY(sees(QStringLiteral("Ending your previous session…")));
+    QVERIFY(button(QStringLiteral("Resume"), false, true));
+    client.setReturnHold(false, false);
+    QVERIFY(button(QStringLiteral("Play"), false, true));
+
+    client.setHomeStatus(QStringLiteral("ending"));
+    QVERIFY(sees(QStringLiteral("Ending your session. It keeps running until RentaPC confirms the end.")));
+    QVERIFY(button(QStringLiteral("Play"), false, false));
+
+    // A hold we ended for our own fault.
+    client.setHomeStatus(QStringLiteral("ready"));
+    client.setHoldEndedByFault(true, false);
+    const QString fault = QStringLiteral("We had to end your hold because of a fault on our side.");
+    const QString notCharged = QStringLiteral("You were not charged after the fault showed.");
+    QVERIFY(sees(fault));
+    QVERIFY(!sees(notCharged));
+    client.setHoldEndedByFault(true, true);
+    QVERIFY(sees(fault) && sees(notCharged));
+    QVERIFY(button(QStringLiteral("Play"), true, false));
+    client.setHoldEndedByFault(false, false);
+
+    client.setLiveRetrySeconds(12);
+    client.setHomeStatus(QStringLiteral("offline"));
+    QVERIFY(sees(QStringLiteral("Can't reach RentaPC right now. Showing the last known balance.")));
+    QVERIFY(sees(QStringLiteral("Trying again in 12 s")));
+    QVERIFY(tryNow->isVisible());
+    QVERIFY(button(QStringLiteral("Play"), true, false));
+    QTRY_VERIFY(tryNow->hasActiveFocus());
+    client.setLiveRetrySeconds(0);
+    QVERIFY(sees(QStringLiteral("Trying again soon")));
+
+    // The last session, with the only support link on the page.
+    client.setHomeStatus(QStringLiteral("ready"));
+    const QString ended = QStringLiteral("You ended the session. Unused minutes stay in your account.");
+    client.setEndReasonText(ended);
+    QVERIFY(sees(ended));
+    QVERIFY(support->isVisible());
+    QVERIFY(QMetaObject::invokeMethod(support, "clicked"));
+    QCOMPARE(client.supportOpens(), 1);
+    client.setEndReasonText(QString());
+    QVERIFY(!support->isVisible());
+
+    // The first account read: Play as drawn, nothing else.
+    client.setAccountState(QStringLiteral("loading"));
+    QVERIFY(button(QStringLiteral("Play"), true, false));
+}
+
+void TstUiPlay::onlyALowBalanceOffersTopUp()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    PlayClient client;
+    client.setAccountState(QStringLiteral("ready"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+    window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    auto* topUp = screen->findChild<QQuickItem*>(QStringLiteral("topUpButton"));
+    QVERIFY(play && topUp);
+
+    client.setRefusal(QStringLiteral("You need more credit to start a session."),
+                      QStringLiteral("SH-4F7KQ2"), 402);
+    client.setHomeStatus(QStringLiteral("refused"));
+    QVERIFY(topUp->isVisible());
+    QCOMPARE(topUp->property("text").toString(), QStringLiteral("Top up"));
+    QTRY_VERIFY(topUp->hasActiveFocus());
+    QVERIFY(QMetaObject::invokeMethod(topUp, "clicked"));
+    QCOMPARE(client.topUps(), 1);
+
+    client.setRefusal(QStringLiteral("You already have a session running."),
+                      QStringLiteral("SH-9K2XQ1"), 409);
+    QVERIFY(!topUp->isVisible());
+    QTRY_VERIFY(play->hasActiveFocus());
+}
+
+void TstUiPlay::aPlayPauseLocksPlay()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    PlayClient client;
+    client.setAccountState(QStringLiteral("ready"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    auto* refusal = screen->findChild<QQuickItem*>(QStringLiteral("refusal"));
+    QVERIFY(play && refusal);
+
+    const QString pause = QStringLiteral("Play reopens in 30 seconds.");
+    client.setRefusal(pause, QString(), 429);
+    client.setHomeStatus(QStringLiteral("paused"));
+    QObject* line = screen->findChild<QObject*>(QStringLiteral("stateLine"));
+    QVERIFY(line);
+    QCOMPARE(line->property("text").toString(), pause);
+    QVERIFY2(!refusal->isVisible(), "a pause is not a red refusal");
+    QVERIFY(!play->isEnabled());
+    QVERIFY(QMetaObject::invokeMethod(play, "accessiblePressAction"));
+    QCOMPARE(client.starts(), 0);
+
+    client.setHomeStatus(QStringLiteral("ready"));
+    QVERIFY(play->isEnabled());
+}
+
+void TstUiPlay::aFaultEndingShowsItsCardInsteadOfHome()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    PlayClient client;
+    client.setAccountState(QStringLiteral("ready"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+    window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    QObject* holder = screen->findChild<QObject*>(QStringLiteral("homeErrorCard"));
+    QVERIFY(play && holder);
+    QVERIFY(play->isVisible());
+
+    client.setErrorCard({{QStringLiteral("title"), QStringLiteral("We had to end your session.")},
+                         {QStringLiteral("primary"), QStringLiteral("home")}});
+    QVERIFY(holder->property("active").toBool());
+    QVERIFY(!play->isVisible());
+
+    client.setErrorCard(QVariantMap());
+    QVERIFY(!holder->property("active").toBool());
+    QVERIFY(play->isVisible());
+    QTRY_VERIFY(play->hasActiveFocus());
+}
+
+void TstUiPlay::anEarlyPressOnPlayWaitsForTheAccount()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    PlayClient client;
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+    auto* play = screen->findChild<QQuickItem*>(QStringLiteral("playButton"));
+    QVERIFY(play);
+
+    const auto pressWhileLoading = [&]() {
+        client.setAccountState(QStringLiteral("loading"));
+        QVERIFY(QMetaObject::invokeMethod(play, "clicked"));
+        QVERIFY(play->property("busy").toBool());
+    };
+    // The answer is acted on a turn later, so give it one before counting.
+    const auto answer = [&]() {
+        client.setAccountState(QStringLiteral("ready"));
+        QTest::qWait(20);
+    };
+
+    pressWhileLoading();
+    QCOMPARE(client.starts(), 0);
+    answer();
+    QCOMPARE(client.starts(), 1);
+    QVERIFY(!play->property("busy").toBool());
+
+    // The answer brings a held PC, a waiting account or a block: nothing starts.
+    pressWhileLoading();
+    client.setReturnHold(true, false);
+    answer();
+    QCOMPARE(client.starts(), 1);
+    QCOMPARE(client.resumeHolds(), 0);
+    client.setReturnHold(false, false);
+
+    pressWhileLoading();
+    client.setAccountWaiting(true);
+    answer();
+    QCOMPARE(client.starts(), 1);
+    client.setAccountWaiting(false);
+
+    // A card drops the press, and so does leaving Home or signing out.
+    pressWhileLoading();
+    client.setErrorCard({{QStringLiteral("title"), QStringLiteral("We had to end your session.")}});
+    client.setErrorCard(QVariantMap());
+    answer();
+    QCOMPARE(client.starts(), 1);
+
+    for (const QString& away : {QStringLiteral("settings"), QStringLiteral("signin")}) {
+        pressWhileLoading();
+        client.setAppState(away);
+        client.setAppState(QStringLiteral("home"));
+        answer();
+        QCOMPARE(client.starts(), 1);
+    }
+}
+
+void TstUiPlay::endHoldStaysOpenUntilTheServerAnswers()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    PlayClient client;
+    client.setAccountState(QStringLiteral("ready"));
+    client.setReturnHold(true, true);
+    client.setReturnHoldId(QStringLiteral("h-1"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
+    QObject* dialog = screen->findChild<QObject*>(QStringLiteral("endHoldDialog"));
+    auto* confirm = screen->findChild<QQuickItem*>(QStringLiteral("endHoldConfirmButton"));
+    QVERIFY(end && dialog && confirm);
+
+    QVERIFY(pressEndHoldThroughTheDialog(screen.data(), end));
+    QCOMPARE(client.endHolds(), 1);
+    QVERIFY2(dialog->property("open").toBool(), "the dialog waits for the server");
+
+    client.setEndHoldState(true);
+    QVERIFY(confirm->property("busy").toBool());
+    QVERIFY(!confirm->isEnabled());
+
+    client.setEndHoldState(false, QStringLiteral("rig_unreachable"), QStringLiteral("SH-4F7KQ2"));
+    QVERIFY(dialog->property("open").toBool());
+    QVERIFY(confirm->isEnabled());
+    QVERIFY(findVisibleTextItem(dialog, QStringLiteral("We couldn't end this hold, so try again in a moment.")));
+    QVERIFY(findVisibleTextItem(dialog, QStringLiteral("SH-4F7KQ2")));
+
+    client.setReturnHold(false, false);
+    QVERIFY(!dialog->property("open").toBool());
+}
+
+void TstUiPlay::theBottomLineShowsTheSettingsAndOpensThem()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    PlayClient client;
+    client.setAccountState(QStringLiteral("ready"));
+    client.setStreamSummary(QStringLiteral("1440p · 144 Hz · 45 Mbps"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    auto* pill = screen->findChild<QQuickItem*>(QStringLiteral("streamPill"));
+    QVERIFY(pill && pill->isVisible());
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("1440p · 144 Hz · 45 Mbps")));
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Jordan · <20ms")));
+    QVERIFY(QMetaObject::invokeMethod(pill, "clicked"));
+    QCOMPARE(client.settingsOpens(), 1);
+
+    client.setStreamSummary(QString());
+    QVERIFY(!pill->isVisible());
+}
+
+void TstUiPlay::homeShowsTheEnglishNewsOnly()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    PlayClient client;
+    client.setAccountState(QStringLiteral("ready"));
+    const QString arabic = QString::fromUtf8("مرحبا");
+    client.setPublicGreeting(QStringLiteral("<b>Welcome back.</b>"), arabic, true);
+    client.setPublicNotice(QStringLiteral("Two new PCs this week."), arabic, true);
+    client.setPublicContentStatus(QStringLiteral("ready"));
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openHome(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+
+    QObject* greeting = findVisibleTextItem(screen.data(), QStringLiteral("<b>Welcome back.</b>"));
+    QVERIFY(greeting);
+    QCOMPARE(greeting->property("textFormat").toInt(), 0); // Text.PlainText
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("Two new PCs this week.")));
+    QVERIFY(!findVisibleTextItem(screen.data(), arabic));
+
+    client.setPublicContentStatus(QStringLiteral("error"));
+    QVERIFY(findVisibleTextItem(screen.data(), QStringLiteral("We couldn't load the news.")));
+    QVERIFY(!findVisibleTextItem(screen.data(), QStringLiteral("Two new PCs this week.")));
+}
+
+// Every drawn state of S6 and D3 at both sizes, saved for the owner to look at.
+void TstUiPlay::homePictures()
+{
+    const auto ended = [](const QString& sentence) {
+        return [sentence](PlayClient& client) { client.setEndReasonText(sentence); };
+    };
+    const auto refused = [](const QString& sentence, int code, const QString& status) {
+        return [sentence, code, status](PlayClient& client) {
+            client.setRefusal(sentence, status == QStringLiteral("paused") ? QString()
+                                                                          : QStringLiteral("SH-4F7KQ2"),
+                              code);
+            client.setHomeStatus(status);
+        };
+    };
+    const auto held = [](bool paid, const QString& status) {
+        return [paid, status](PlayClient& client) {
+            client.setReturnHold(true, paid);
+            client.setReturnHoldKind(paid ? QStringLiteral("charged") : QStringLiteral("free"));
+            client.setHomeStatus(status);
+        };
+    };
+    const auto status = [](const QString& value) {
+        return [value](PlayClient& client) { client.setHomeStatus(value); };
+    };
+    const auto news = [](const QString& state) {
+        return [state](PlayClient& client) {
+            client.setPublicGreeting(QStringLiteral("Good evening."), QString(), true);
+            client.setPublicNotice(QStringLiteral("Two new PCs are ready to play."), QString(), true);
+            client.setPublicContentStatus(state);
+        };
+    };
+
+    struct Picture
+    {
+        const char* name;
+        std::function<void(PlayClient&)> set;
+        const char* dialog;
+    };
+    const QList<Picture> pictures = {
+        {"s6-ready", status(QStringLiteral("ready")), ""},
+        {"s6-news", news(QStringLiteral("ready")), ""},
+        {"s6-news-failed", news(QStringLiteral("error")), ""},
+        {"s6-checking", status(QStringLiteral("checking")), ""},
+        {"s6-none", status(QStringLiteral("busy")), ""},
+        {"s6-low", refused(QStringLiteral("You need at least 15 minutes of credit to start a session."),
+                           402, QStringLiteral("refused")), ""},
+        {"s6-refused", refused(QStringLiteral("You already have a session running."),
+                               409, QStringLiteral("refused")), ""},
+        {"s6-pause-s", refused(QStringLiteral("Play reopens in 30 seconds."), 429,
+                               QStringLiteral("paused")), ""},
+        {"s6-pause-m", refused(QStringLiteral("Play reopens in 9 minutes."), 429,
+                               QStringLiteral("paused")), ""},
+        {"s6-pause-many", refused(QStringLiteral("Too many cancels. Play reopens in 10 minutes."), 429,
+                                  QStringLiteral("paused")), ""},
+        {"s6-held-free", held(false, QStringLiteral("ready")), ""},
+        {"s6-held-paid", held(true, QStringLiteral("ready")), ""},
+        {"s6-resume-wait", held(true, QStringLiteral("previous_ending")), ""},
+        {"s6-ending", status(QStringLiteral("ending")), ""},
+        {"s6-prev-wait", status(QStringLiteral("previous_ending")), ""},
+        {"s6-offline", [](PlayClient& client) {
+             client.setLiveRetrySeconds(12);
+             client.setHomeStatus(QStringLiteral("offline"));
+         }, ""},
+        {"s6-loading", [](PlayClient& client) {
+             client.setAccountState(QStringLiteral("loading"));
+         }, ""},
+        {"s6-end-ended", ended(QStringLiteral("The session ended. Your unused minutes are still yours.")), ""},
+        {"s6-end-cancelfree", ended(QStringLiteral("Cancelled. You were not charged.")), ""},
+        {"s6-end-cancelcost", ended(QStringLiteral("Cancelled. Any charge is in your credit history.")), ""},
+        {"s6-end-balance", ended(QStringLiteral("Your balance ran out, so top up to play again.")), ""},
+        {"s6-end-forced", ended(QStringLiteral("Support ended this session. You were charged for 12 minutes.")), ""},
+        {"s6-end-replaced", ended(QStringLiteral("Your new Play ended this session. You were charged for 12 minutes.")), ""},
+        {"s6-end-removed", ended(QStringLiteral("Our team cancelled your request for a PC. You were not charged.")), ""},
+        {"d3-heldcost", [](PlayClient& client) {
+             client.setReturnHold(true, true);
+             client.setReturnHoldCancelMinimum(true);
+         }, "open"},
+        {"d3-heldpaid", held(true, QStringLiteral("ready")), "open"},
+        {"d3-heldfree", held(false, QStringLiteral("ready")), "open"},
+        {"d3-sending", held(true, QStringLiteral("ready")), "sending"},
+        {"d3-refused", held(true, QStringLiteral("ready")), "refused"},
+    };
+
+    for (const QSize& size : customerDesktopSizes()) {
+        for (const Picture& picture : pictures) {
+            QQmlEngine engine;
+            registerTokenSingletons(&engine);
+            PlayClient client;
+            client.setAccountState(QStringLiteral("ready"));
+            client.setStreamSummary(QStringLiteral("1440p · 144 Hz · 45 Mbps"));
+            LookWindow look;
+            QVERIFY2(look.show(engine, &client, "HomeScreen { anchors.fill: parent; client: fake }", true, size),
+                     qPrintable(look.error));
+            picture.set(client);
+
+            const QString dialog = QString::fromLatin1(picture.dialog);
+            if (!dialog.isEmpty()) {
+                QObject* end = look.window->findChild<QObject*>(QStringLiteral("endHoldButton"));
+                QVERIFY2(end, picture.name);
+                QVERIFY(QMetaObject::invokeMethod(end, "clicked"));
+                if (dialog == QStringLiteral("sending")) {
+                    client.setEndHoldState(true);
+                } else if (dialog == QStringLiteral("refused")) {
+                    client.setEndHoldState(false, QStringLiteral("rig_unreachable"),
+                                           QStringLiteral("SH-4F7KQ2"));
+                }
+            }
+            look.window->grabWindow();
+            QTest::qWait(20);
+            savePicture(look.window, QString::fromLatin1(picture.name));
+        }
     }
 }
 
