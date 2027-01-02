@@ -94,6 +94,7 @@ private slots:
     void errorScreen_rendersReasonAndMonoReference();
     void mapEndBlame();
     void chargedHoldWording_swapsOnlyTheNoChargeSentence();
+    void overLimitWordingDropsTheFreeSentence();
     void searchableReference_isTheFormTheConsoleSearchResolves();
     void everyFailureKindCarriesOnlyASearchableReference();
     void errorScreen_neverDrawsAReferenceThatIsNotOne();
@@ -348,6 +349,21 @@ void TstErrorMap::mapEndBlame()
     const SeatHubFailure neither = ::mapEndBlame(QString(), QString());
     QCOMPARE(neither.error, QStringLiteral("The stream didn't start. You were not charged."));
     QVERIFY(neither.reference.isEmpty());
+}
+
+void TstErrorMap::overLimitWordingDropsTheFreeSentence()
+{
+    QCOMPARE(overLimitWording(QStringLiteral("The stream didn't start. You were not charged.")),
+             QStringLiteral("The stream didn't start."));
+    // In the middle of a line one space goes with it.
+    QCOMPARE(overLimitWording(QStringLiteral(
+                 "No other free PC is available right now. You were not charged. Contact support.")),
+             QStringLiteral("No other free PC is available right now. Contact support."));
+    const QString held = QStringLiteral("The stream didn't start. Holding this PC uses your minutes.");
+    QCOMPARE(overLimitWording(held), held);
+    const QString cancelled = QStringLiteral("Cancelled.");
+    QCOMPARE(overLimitWording(cancelled), cancelled);
+    QCOMPARE(overLimitWording(QString()), QString());
 }
 
 void TstErrorMap::chargedHoldWording_swapsOnlyTheNoChargeSentence()

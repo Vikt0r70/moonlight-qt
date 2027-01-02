@@ -268,6 +268,9 @@ class SeatHubClient : public QObject
     // under the English one, non-mirrored, ADR-0043) and whether `Contact support` is offered.
     Q_PROPERTY(QString endReasonTextArabic READ endReasonTextArabic NOTIFY outcomeExtrasChanged)
     Q_PROPERTY(bool contactSupportVisible READ contactSupportVisible NOTIFY outcomeExtrasChanged)
+    /// 06-07: what the failed screen says when this return gave no time back (`return_over_limit`).
+    /// Empty unless the server said so and connecting has stopped.
+    Q_PROPERTY(QString returnOverLimitText READ returnOverLimitText NOTIFY returnOverLimitChanged)
     // The account's number is saved and no operator has activated it yet (`access_status`
     // `pending`, or a Play refused with `account_waiting`). Never judged by `signup_stage`.
     Q_PROPERTY(bool accountWaiting READ accountWaiting NOTIFY accountWaitingChanged)
@@ -486,6 +489,7 @@ public:
     QString endReasonText() const { return m_endReasonText; }
     QString endReasonTextArabic() const { return m_endReasonTextArabic; }
     bool contactSupportVisible() const { return m_contactSupportVisible; }
+    QString returnOverLimitText() const { return QString(); }
     /// `Contact support` opens the website home page through the same opener as every other link.
     Q_INVOKABLE void openSupport();
     bool accountWaiting() const { return m_accountWaiting; }
@@ -855,6 +859,7 @@ signals:
     void connectingFromHoldChanged();
     void endReasonTextChanged();
     void outcomeExtrasChanged();
+    void returnOverLimitChanged();
     void accountWaitingChanged();
     void publicContentChanged();
     void publicContentStatusChanged();

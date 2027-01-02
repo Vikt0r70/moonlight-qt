@@ -380,6 +380,7 @@ class FakeShellClient : public QObject
     // v2.0 03-06 (REQ-CUST01, ADR-0147): the Arabic run of the same outcome, and Contact support.
     Q_PROPERTY(QString endReasonTextArabic READ endReasonTextArabic NOTIFY outcomeExtrasChanged)
     Q_PROPERTY(bool contactSupportVisible READ contactSupportVisible NOTIFY outcomeExtrasChanged)
+    Q_PROPERTY(QString returnOverLimitText READ returnOverLimitText NOTIFY returnOverLimitChanged)
     // CUST-26/CONT-02: the public content Home shows, mirroring the real facade's names.
     Q_PROPERTY(QString publicGreetingText READ publicGreetingText NOTIFY publicContentChanged)
     Q_PROPERTY(QString publicGreetingTextArabic READ publicGreetingTextArabic NOTIFY publicContentChanged)
@@ -837,6 +838,13 @@ public:
         emit outcomeExtrasChanged();
     }
     Q_INVOKABLE void openSupport() { ++m_supportOpens; }
+    // 06-07: a return that got no time back.
+    QString returnOverLimitText() const { return m_returnOverLimitText; }
+    void setReturnOverLimitText(const QString& text)
+    {
+        m_returnOverLimitText = text;
+        emit returnOverLimitChanged();
+    }
     int supportOpens() const { return m_supportOpens; }
     // Phase 6 Task 10: the waiting account, set the way the facade sets it.
     bool accountWaiting() const { return m_accountWaiting; }
@@ -850,6 +858,7 @@ public:
 signals:
     void accountWaitingChanged();
     void outcomeExtrasChanged();
+    void returnOverLimitChanged();
     void queuePlaceTextChanged();
     void startPathChanged();
     void renterPairedChanged();
@@ -1092,6 +1101,7 @@ private:
     QString m_supportHolidayText;
     QString m_supportHolidayTextArabic;
     int m_supportOpens = 0;
+    QString m_returnOverLimitText;
     bool m_accountWaiting = false;
     int m_activationOpens = 0;
     QString m_identity = QStringLiteral("+962 7 0001 0002");
@@ -1427,6 +1437,7 @@ private slots:
     void theStepperDrawsThreeStagesFromTheFacadesStageAndNothingElse();
     void theStepperMarksTheStageThatWasActiveFailedWithAMarkOfItsOwn();
     void connectingShowsCancelWhileItGoesAndTheNamedStallWhenItStops();
+    void aReturnOverTheLimitOffersContactSupport();
     void aStalledConnectOffersTryAgainAndBackToHomeAndNoOtherRig();
     void aStalledConnectWrapsTheLongestSentenceAndNeverBreaksAReference();
     void theErrorViewShowsThreeKindsOfSentenceAsTheyAreAndDrawsNoBareReferenceLabel();
@@ -8235,6 +8246,86 @@ void TstUiScreens::waitingShowsTheCustomersPlaceInBothLanguages()
     QVERIFY(!findVisibleTextItem(screen.data(), englishOne));
     QVERIFY(!effectivelyVisible(arabic));
     QVERIFY(!row->property("visible").toBool());
+}
+
+void TstUiScreens::aReturnOverTheLimitOffersContactSupport()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    client.setConnectStage(1);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    // The app's smallest window (main.qml, 960x640) less its header: nothing here scrolls.
+    item->setSize(QSizeF(960, 640 - 64));
+
+    const QString sentence = QStringLiteral(
+        "Your time on this PC kept running during this try, and we did not give it back "
+        "automatically. If the fault was ours, we will give back the time or minutes it cost you. "
+        "Contact support and send us the reference SH-4F7KQ2.");
+    client.setStalled(QStringLiteral("Stopped at: Getting your rig ready"),
+                      QStringLiteral("The rig had a problem, so the stream didn't start."),
+                      QStringLiteral("SH-4F7KQ2"));
+    client.setReturnOverLimitText(sentence);
+
+    QObject* line = itemNamed(screen.data(), QStringLiteral("returnOverLimitLine"));
+    QVERIFY2(line, "no returnOverLimitLine on the Connecting screen");
+    QObject* support = buttonNamed(screen.data(), QStringLiteral("contactSupportButton"));
+    QObject* tryAgain = buttonNamed(screen.data(), QStringLiteral("tryAgainButton"));
+    QObject* back = buttonNamed(screen.data(), QStringLiteral("backButton"));
+    QVERIFY(support && tryAgain && back);
+    QTRY_VERIFY(effectivelyVisible(line));
+    QTRY_VERIFY(effectivelyVisible(support));
+    QVERIFY(effectivelyVisible(tryAgain));
+    QVERIFY(effectivelyVisible(back));
+    QCOMPARE(line->property("text").toString(), sentence);
+    QCOMPARE(line->property("textFormat").toInt(), static_cast<int>(Qt::PlainText));
+
+    // All of it is inside the window, and Tab reaches each of the three ways on.
+    auto* supportItem = qobject_cast<QQuickItem*>(support);
+    auto* tryAgainItem = qobject_cast<QQuickItem*>(tryAgain);
+    auto* backItem = qobject_cast<QQuickItem*>(back);
+    auto* stepperItem = qobject_cast<QQuickItem*>(itemNamed(screen.data(), QStringLiteral("stepper")));
+    QVERIFY(stepperItem);
+    const auto inside = [&]() {
+        return stepperItem->mapToItem(item, QPointF(0, 0)).y() >= 0
+               && supportItem->mapToItem(item, QPointF(0, supportItem->height())).y()
+                      <= item->height();
+    };
+    QTest::qWait(50);
+    QVERIFY2(inside(), "the failed screen does not fit the smallest window");
+
+    tryAgainItem->forceActiveFocus(Qt::TabFocusReason);
+    QTRY_COMPARE(window.activeFocusItem(), tryAgainItem);
+    QSet<QQuickItem*> reached;
+    for (int i = 0; i < 8; ++i) {
+        QTest::keyClick(&window, Qt::Key_Tab);
+        QTest::qWait(10);
+        reached.insert(window.activeFocusItem());
+    }
+    QVERIFY(reached.contains(tryAgainItem));
+    QVERIFY(reached.contains(backItem));
+    QVERIFY(reached.contains(supportItem));
+
+    // It still fits under the longest stage text Moonlight writes (ADR-0091).
+    client.setStalledPlain(
+        QStringLiteral("Stopped at: Getting your rig ready"),
+        QStringLiteral("Starting control stream establishment failed: Error 10060\n\n"
+                       "Check your firewall and port forwarding rules for port(s): "
+                       "UDP 47998, UDP 47999, UDP 48000\n\n"
+                       "Your PC's network connection is blocking Moonlight. Streaming over the "
+                       "Internet may not work while connected to this network."));
+    QTest::qWait(50);
+    QVERIFY2(inside(), "the failed screen does not fit with Moonlight's own text");
+    // Without the sentence neither it nor the button is there.
+    client.setReturnOverLimitText(QString());
+    QTRY_VERIFY(!effectivelyVisible(line));
+    QTRY_VERIFY(!effectivelyVisible(support));
 }
 
 void TstUiScreens::connectingShowsCancelWhileItGoesAndTheNamedStallWhenItStops()

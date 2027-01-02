@@ -15489,6 +15489,171 @@ private slots:
         QVERIFY(!client.endReasonText().contains(notCharged));
     }
 
+    /// 06-07 Task 3: a failed return to a free hold, up to the failure on the screen and the final
+    /// read of the session, whose body carries `return_over_limit` as `field` (Undefined: absent).
+    void failAReturnRead(SeatHubClient& client, const QJsonValue& field, const QString& endReason)
+    {
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+        m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                   QStringLiteral("SH-2K2XQ1")));
+        QJsonObject body{
+            {QStringLiteral("id"), QStringLiteral("s-resumed")},
+            {QStringLiteral("state"), QStringLiteral("CANCELLED")},
+            {QStringLiteral("quality_profile"), QStringLiteral("1080p60")},
+            {QStringLiteral("minutes_billed"), 0},
+            {QStringLiteral("reconnect_count"), 0},
+            {QStringLiteral("requested_at"), QStringLiteral("2026-12-31T20:00:00Z")},
+            {QStringLiteral("end_reason"), endReason},
+            {QStringLiteral("end_blame"), QStringLiteral("rig")},
+            {QStringLiteral("end_reference"), QStringLiteral("SH-4F7KQ2")},
+        };
+        if (!field.isUndefined()) {
+            body.insert(QStringLiteral("return_over_limit"), field);
+        }
+        m_fake->answerSessionBody(QJsonDocument(body).toJson(QJsonDocument::Compact));
+        m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-resumed"),
+                                                    QStringLiteral("h-1111")));
+        client.resumeHold();
+        QTRY_COMPARE_WITH_TIMEOUT(client.attachedSessionId(), QStringLiteral("s-resumed"), 15000);
+        emit client.pairing()->pairingFailed(SeatHubFailure::local(
+            QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QTRY_VERIFY_WITH_TIMEOUT(!client.endReasonText().isEmpty(), 15000);
+        QVERIFY(client.connectFailed());
+    }
+
+    static QString overLimitSentence()
+    {
+        return QStringLiteral(
+            "Your time on this PC kept running during this try, and we did not give it back "
+            "automatically. If the fault was ours, we will give back the time or minutes it cost "
+            "you. Contact support and send us the reference SH-4F7KQ2.");
+    }
+
+    /// 06-07 Task 3: the app ended the session itself, so the field arrives only on the read the
+    /// teardown ends on, after the failure is already on the screen.
+    void theReadAfterTheAppsOwnEndSaysTheTimeWasNotGivenBack()
+    {
+        SeatHubClient client;
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        client.teardown()->setVerifyIntervalMs(1);
+
+        emit client.pairing()->pairingFailed(
+            SeatHubFailure::local(QStringLiteral("The rig didn't finish connecting. Try again.")));
+        QVERIFY(client.connectFailed());
+        QCOMPARE(client.returnOverLimitText(), QString());
+
+        const QJsonObject body{
+            {QStringLiteral("id"), QStringLiteral("s-stages")},
+            {QStringLiteral("state"), QStringLiteral("CANCELLED")},
+            {QStringLiteral("quality_profile"), QStringLiteral("1080p60")},
+            {QStringLiteral("minutes_billed"), 0},
+            {QStringLiteral("reconnect_count"), 0},
+            {QStringLiteral("requested_at"), QStringLiteral("2026-12-31T20:00:00Z")},
+            {QStringLiteral("end_reason"), QStringLiteral("CONNECT_FAILED")},
+            {QStringLiteral("end_blame"), QStringLiteral("connection")},
+            {QStringLiteral("end_reference"), QStringLiteral("SH-4F7KQ2")},
+            {QStringLiteral("return_over_limit"), true},
+        };
+        m_fake->answerSessionBody(QJsonDocument(body).toJson(QJsonDocument::Compact));
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.reference(), QStringLiteral("SH-4F7KQ2"), 15000);
+        QCOMPARE(client.returnOverLimitText(), overLimitSentence());
+        const QString blamed = QStringLiteral(
+            "Your connection couldn't reach the rig, so the stream didn't start.");
+        QCOMPARE(client.failure().value(QStringLiteral("error")).toString(), blamed);
+        QCOMPARE(client.stalledReasonText(), blamed);
+        QVERIFY(!client.endReasonText().contains(QStringLiteral("You were not charged.")));
+    }
+
+    /// 06-07 Task 3: the screen says what happened, never that nothing was charged, and Contact
+    /// support writes to the support chat with the reference.
+    void aReturnOverTheLimitSaysTheTimeWasNotGivenBack()
+    {
+        SeatHubClient client;
+        QUrl opened;
+        client.setUrlOpener([&](const QUrl& url) {
+            opened = url;
+            return true;
+        });
+        int changes = 0;
+        QString seenByTheScreen;
+        connect(&client, &SeatHubClient::returnOverLimitChanged, this, [&]() {
+            ++changes;
+            seenByTheScreen = client.returnOverLimitText();
+        });
+        failAReturnRead(client, QJsonValue(true), QStringLiteral("CONNECT_FAILED"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+
+        QCOMPARE(client.returnOverLimitText(), overLimitSentence());
+        QCOMPARE(seenByTheScreen, overLimitSentence());
+        const QString noCharge = QStringLiteral("You were not charged.");
+        QVERIFY(!client.failure().value(QStringLiteral("error")).toString().contains(noCharge));
+        QVERIFY(!client.stalledReasonText().contains(noCharge));
+        QVERIFY(!client.endReasonText().contains(noCharge));
+
+        client.openSupport();
+        QCOMPARE(opened.toString(QUrl::RemoveQuery), QStringLiteral("https://wa.me/962789688634"));
+        QCOMPARE(QUrlQuery(opened).queryItemValue(QStringLiteral("text"), QUrl::FullyDecoded),
+                 QStringLiteral("Hi RentaPC, my return to a PC failed. Reference: SH-4F7KQ2"));
+
+        const int before = changes;
+        client.dismissError();
+        QVERIFY(changes > before);
+        QCOMPARE(client.returnOverLimitText(), QString());
+        QCOMPARE(seenByTheScreen, QString());
+        client.openSupport();
+        QCOMPARE(opened, QUrl(QStringLiteral("https://rentapc.online")));
+    }
+
+    /// 06-07 Task 3, the pin: without the field, or with anything but a JSON `true`, as before.
+    void aFailedReturnWithoutTheFieldLooksAsBefore()
+    {
+        const QJsonValue fields[] = {QJsonValue(QJsonValue::Undefined), QJsonValue(false),
+                                     QJsonValue(QStringLiteral("true"))};
+        for (const QJsonValue& field : fields) {
+            SeatHubClient client;
+            QUrl opened;
+            client.setUrlOpener([&](const QUrl& url) {
+                opened = url;
+                return true;
+            });
+            failAReturnRead(client, field, QStringLiteral("CONNECT_FAILED"));
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            QCOMPARE(client.returnOverLimitText(), QString());
+            QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
+                     QStringLiteral("The stream didn't start. You were not charged."));
+            QCOMPARE(client.endReasonText(),
+                     QStringLiteral("The stream didn't start. You were not charged."));
+            client.openSupport();
+            QCOMPARE(opened, QUrl(QStringLiteral("https://rentapc.online")));
+        }
+    }
+
+    /// 06-07 Task 3: the Arabic line of some endings also says nothing was taken, so it goes too.
+    void aReturnOverTheLimitShowsNoArabicNoChargeLine()
+    {
+        SeatHubClient client;
+        failAReturnRead(client, QJsonValue(true), QStringLiteral("RIG_RESET_FAILED"));
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        // The failure on the screen has no reference of its own here; the session's is used.
+        QCOMPARE(client.returnOverLimitText(), overLimitSentence());
+        QCOMPARE(client.endReasonTextArabic(), QString());
+        QVERIFY(client.contactSupportVisible());
+        QVERIFY(!client.endReasonText().contains(QStringLiteral("You were not charged.")));
+    }
+
     /// The pin: a failed return to a free hold, and a failed ordinary Play, still say
     /// `You were not charged.`
     void aFailedFreeReturnAndAnOrdinaryPlayKeepYouWereNotCharged()

@@ -242,6 +242,11 @@ SeatHubFailure mapEndBlame(const QString& blame, const QString& reference)
     return f;
 }
 
+QString overLimitWording(const QString& text)
+{
+    return text;
+}
+
 QString chargedHoldWording(const QString& text, bool chargedHold)
 {
     if (!chargedHold) {

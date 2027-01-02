@@ -120,6 +120,10 @@ SeatHubFailure mapEndBlame(const QString& blame, const QString& reference);
 /// no refund promise.
 QString chargedHoldWording(const QString& text, bool chargedHold);
 
+/// 06-07: for a return that got no time back, `You were not charged.` would be untrue; this takes
+/// that sentence out. Any other text is returned unchanged.
+QString overLimitWording(const QString& text);
+
 /// Maps `Session::displayLaunchError(text)` to a SeatHub failure for a failure after the stream
 /// started. The raw `text` is retained in `diagnostic` only (T-03-05). Before the stream starts
 /// the engine's text is shown instead, through `engineTextFailure()` (ADR-0091).
