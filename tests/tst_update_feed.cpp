@@ -17,8 +17,10 @@
 
 #include <QtTest>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFont>
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
@@ -32,6 +34,8 @@
 #include <QSettings>
 #include <QSignalSpy>
 #include <QStandardPaths>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QUrl>
 
@@ -167,7 +171,11 @@ public:
     // fixture rows are signed with; a test changes it to prove a package that is not the row's is
     // never applied.
     QString packageSha256 = QString::fromLatin1(kAbcSha256);
+    QString downloadError = QStringLiteral("the update folder could not be read");
     QSemaphore* hold = nullptr;
+    // Released after the last progress report (100) and before download() returns: the applier
+    // hashes the bytes in that gap, as the real one does.
+    QSemaphore* holdAfterFull = nullptr;
     std::function<void()> onApply;
     std::atomic<int> downloads{0};
     std::atomic<int> applies{0};
@@ -187,10 +195,12 @@ public:
             hold->acquire();
         progress(40);
         if (!downloadOk) {
-            *error = QStringLiteral("the update folder could not be read");
+            *error = downloadError;
             return false;
         }
         progress(100);
+        if (holdAfterFull != nullptr)
+            holdAfterFull->acquire();
         *version = carries;
         if (resolvedPackageSha256 != nullptr)
             *resolvedPackageSha256 = packageSha256;
@@ -299,7 +309,7 @@ public:
     bool mandatory() const { return true; }
     bool optionalOffer() const { return false; }
     bool exhausted() const { return false; }
-    QString nextAttemptText() const { return "the next time you open RentaPC"; }
+    QString nextAttemptText() const { return "the next time you open it"; }
     Q_INVOKABLE bool tryAgain() { return m_readyToInstall ? installDownloaded() : downloadUpdate(); }
 
 signals:
@@ -376,6 +386,11 @@ private slots:
     void aCachedOfferNeverLaunchesAnInstaller();
     void aCachedOfferIsReReadBeforeUpdateDownloads();
     void theLastKnownOfferWorksOfflineAndFormatsTheRetryTime();
+    // 10-08 Task 1: the update client's own sentences, the check state and the silent server.
+    void checkingTheDownloadIsAStateOfItsOwn();
+    void noUpdaterTextReachesTheCustomer();
+    void theNextTryReadsAsPartOfTheSentence();
+    void aSilentServerEndsInFailed();
     void anAvailableReleaseIsAppliedThroughVelopack();
     void aFailedApplyKeepsTheOldVersionAndTheRetryBudget();
     void aFolderThatCarriesAnotherVersionIsNotApplied();
@@ -1302,7 +1317,8 @@ void TstUpdateFeed::forcedUpdateModalOnlySaysStartingWhileTheInstallerIsLaunched
     QObject* action = buttons.first();
 
     const QString starting = QStringLiteral("Starting the installer") + QChar(0x2026);
-    const QString launchFailed = QStringLiteral("The installer couldn't be started.");
+    // 10-08: the installer failure sentence is copy.md P-186.
+    const QString launchFailed = QStringLiteral("The installer couldn't start, so try again.");
 
     // Verified, not yet launched: the copy may not claim a launch that has not been attempted.
     updates.setProgress(100);
@@ -1455,7 +1471,9 @@ void TstUpdateFeed::persistentFailureReReadsTheFeedForReinstall()
     QVERIFY(client.openManualDownload());
     QTRY_COMPARE(client.state(), QString("failed"));
     QCOMPARE(opened.size(), 1);
-    QCOMPARE(client.failure().value("error").toString(), QString("We couldn't reach RentaPC. Try again in a moment."));
+    // 10-08: copy.md P-182 sentence for an unreachable feed.
+    QCOMPARE(client.failure().value("error").toString(),
+             QString("We couldn't reach RentaPC. Check your internet, then try again."));
     QCOMPARE(client.retryState().attemptsFailed, 4);
     QVERIFY(client.mandatory()); // the window stays: a failed update never unblocks Play
 }
@@ -1521,7 +1539,9 @@ void TstUpdateFeed::aCachedOfferIsReReadBeforeUpdateDownloads()
     QTRY_COMPARE(client.state(), QString("failed"));
     QTest::qWait(100);
     QCOMPARE(applier->downloads.load(), 0); QVERIFY(!client.readyToInstall());
-    QCOMPARE(client.failure().value("error").toString(), QString("We couldn't reach RentaPC. Try again in a moment."));
+    // 10-08: copy.md P-182 sentence for an unreachable feed.
+    QCOMPARE(client.failure().value("error").toString(),
+             QString("We couldn't reach RentaPC. Check your internet, then try again."));
     QCOMPARE(client.retryState().attemptsFailed, 0);
     // Online: the same press downloads what the feed says now, whatever the cache said.
     client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
@@ -1551,6 +1571,114 @@ void TstUpdateFeed::theLastKnownOfferWorksOfflineAndFormatsTheRetryTime()
     older.setRetryStatePath(path); older.setInstalledVersion("0.1.5");
     QVERIFY(older.mandatory()); QCOMPARE(older.state(), QString("failed")); // the cached floor is ignored (ADR-0077)
     older.setInstalledVersion("0.2.0"); QVERIFY(!older.retryState().exhausted()); // equal to the target: done
+}
+
+void TstUpdateFeed::checkingTheDownloadIsAStateOfItsOwn()
+{
+    // copy.md P-179 / 10-08: the applier hashes the bytes after its last progress report, and the
+    // hash reports no steps. At 100 percent the wait is the check, so it is a state of its own with
+    // the bar standing at 100. RED: the state stays "downloading".
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(dir.filePath("retry-state.json")); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
+    QSemaphore full;
+    applier->holdAfterFull = &full;
+    client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
+    QVERIFY(client.checkForUpdates());
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate());
+    QTRY_COMPARE(client.state(), QStringLiteral("verifying"));
+    QCOMPARE(client.progress(), 100);
+    QVERIFY2(client.state() != QStringLiteral("downloading"), "a full bar must not stay in downloading");
+    QCOMPARE(applier->applies.load(), 0);
+    QCOMPARE(exits, 0);
+    full.release();
+    QTRY_COMPARE(client.state(), QStringLiteral("installing"));
+    QCOMPARE(applier->applies.load(), 1);
+    QTRY_COMPARE(exits, 1);
+}
+
+void TstUpdateFeed::noUpdaterTextReachesTheCustomer()
+{
+    // copy.md P-187 / 10-08: the downloader's own error text goes to the log only; the customer
+    // reads the one approved sentence. RED: the updater's own text.
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(dir.filePath("retry-state.json")); client.setInstalledVersion("0.1.0");
+    int exits = 0;
+    const auto applier = useFake(client, &exits);
+    applier->downloadOk = false;
+    applier->downloadError = QStringLiteral("The update folder names an unusable package.");
+    client.setBaseUrl(writeLocalFeed(dir.path(), QString::fromLatin1(kSetupUrl), "0.1.0"));
+    QVERIFY(client.checkForUpdates());
+    QTRY_COMPARE(client.state(), QStringLiteral("available"));
+    QVERIFY(client.downloadUpdate());
+    QTRY_COMPARE(client.state(), QStringLiteral("failed"));
+    const QString error = client.failure().value(QStringLiteral("error")).toString();
+    QCOMPARE(error,
+             QStringLiteral("The update couldn't be installed, so download the new version from the RentaPC website."));
+    QVERIFY2(!error.contains(QStringLiteral("folder")), "the downloader's own text must not reach the customer");
+    QVERIFY2(!error.contains(QStringLiteral("package")), "the downloader's own text must not reach the customer");
+    QCOMPARE(applier->applies.load(), 0);
+    QCOMPARE(exits, 0);
+}
+
+void TstUpdateFeed::theNextTryReadsAsPartOfTheSentence()
+{
+    // copy.md P-176 / P-178: the retry text is the tail of "RentaPC will also try {when}." - lower
+    // case, no product name of its own. RED: "the next time you open RentaPC".
+    QTemporaryDir dir; QVERIFY(dir.isValid());
+    const auto at = QDateTime::fromString("2026-09-30T12:00:00Z", Qt::ISODate);
+    const auto path = dir.filePath("retry-state.json");
+    UpdateRetryState state; state.target = "0.2.0"; state.attemptsFailed = 1;
+    state.lastClass = "installer.locked_file"; state.nextAllowedAt = at.addSecs(600);
+    state.lastOffer = parseRow(feedRow("0.2.0"), "0.1.0");
+    QVERIFY(state.save(path));
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setRetryStatePath(path); client.setInstalledVersion("0.1.0");
+    client.setRetryClock([at] { return at; });
+
+    const QString prefix = QStringLiteral("The update didn't finish, so try again. RentaPC will also try ");
+    QCOMPARE(client.nextAttemptText(), QStringLiteral("the next time you open it"));
+    QCOMPARE(prefix + client.nextAttemptText() + QStringLiteral("."),
+             QStringLiteral("The update didn't finish, so try again. RentaPC will also try the next time you open it."));
+
+    state.attemptsFailed = 2; state.nextAllowedAt = at.addSecs(5400); QVERIFY(state.save(path));
+    client.setRetryStatePath(path); client.setRetryClock([at] { return at; });
+    QCOMPARE(client.nextAttemptText(), QStringLiteral("in about 90 minutes"));
+
+    state.nextAllowedAt = at.addSecs(10800); QVERIFY(state.save(path));
+    client.setRetryStatePath(path); client.setRetryClock([at] { return at; });
+    QCOMPARE(client.nextAttemptText(), QStringLiteral("in about 3 hours"));
+}
+
+void TstUpdateFeed::aSilentServerEndsInFailed()
+{
+    // copy.md P-182 / 10-08: a local server takes the request and never answers. Try again must end
+    // in "failed" with kUnreachable within the 8 s transfer timeout (the test allows 12 s), not stay
+    // in "checking" forever. RED: the state stays "checking".
+    QTcpServer silent;
+    QVERIFY(silent.listen(QHostAddress::LocalHost, 0));
+    QList<QTcpSocket*> accepted;
+    QObject::connect(&silent, &QTcpServer::newConnection, [&] {
+        while (QTcpSocket* socket = silent.nextPendingConnection()) {
+            accepted.append(socket); // read nothing, answer nothing
+        }
+    });
+    UpdateFeedClient client; client.setReleasePublicKeyForTesting(testReleasePublicKey());
+    client.setBaseUrl(QStringLiteral("http://127.0.0.1:%1").arg(silent.serverPort()));
+    client.setInstalledVersion("0.1.0");
+    QElapsedTimer clock; clock.start();
+    QVERIFY(client.tryAgain());
+    QCOMPARE(client.state(), QStringLiteral("checking"));
+    QTRY_COMPARE_WITH_TIMEOUT(client.state(), QStringLiteral("failed"), 12000);
+    QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
+             QStringLiteral("We couldn't reach RentaPC. Check your internet, then try again."));
+    QVERIFY2(clock.elapsed() >= 7000, "the request must wait for the transfer timeout, not fail at once");
+    QVERIFY2(client.state() != QStringLiteral("checking"), "Try again is enabled once the check has ended");
+    qDeleteAll(accepted);
 }
 
 void TstUpdateFeed::anAvailableReleaseIsAppliedThroughVelopack()
@@ -1641,7 +1769,8 @@ void TstUpdateFeed::aFailedApplyKeepsTheOldVersionAndTheRetryBudget()
         QCOMPARE(exits, 0);                                              // the app did not quit
         QCOMPARE(client.installedVersion(), QStringLiteral("0.1.0"));    // the old version keeps running
         QCOMPARE(client.failure().value("kind").toString(), QStringLiteral("local"));
-        QCOMPARE(client.failure().value("error").toString(), QStringLiteral("The installer couldn't be started."));
+        // 10-08: copy.md P-186 sentence.
+        QCOMPARE(client.failure().value("error").toString(), QStringLiteral("The installer couldn't start, so try again."));
         QVERIFY2(client.failure().value("reference").toString().isEmpty(), "the client invents no reference");
         QVERIFY(client.mandatory());                                     // a failed update never unblocks Play
         QVERIFY(client.readyToInstall());
@@ -1771,8 +1900,9 @@ void TstUpdateFeed::aPackageWhoseDigestDiffersIsNotApplied()
     QCOMPARE(applier->applies.load(), 0);
     QCOMPARE(exits, 0);
     QVERIFY(!client.readyToInstall());
+    // 10-08: copy.md P-185 sentence.
     QCOMPARE(client.failure().value("error").toString(),
-             QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."));
+             QStringLiteral("The update on the server isn't the release it listed, so try again in a moment."));
     QCOMPARE(client.retryState().attemptsFailed, 1);
     QCOMPARE(client.retryState().lastClass, QStringLiteral("installer.unknown"));
 }
@@ -1796,8 +1926,9 @@ void TstUpdateFeed::aPackageWithoutADigestIsNotApplied()
     QCOMPARE(applier->applies.load(), 0);
     QCOMPARE(exits, 0);
     QVERIFY(!client.readyToInstall());
+    // 10-08: copy.md P-185 sentence.
     QCOMPARE(client.failure().value("error").toString(),
-             QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."));
+             QStringLiteral("The update on the server isn't the release it listed, so try again in a moment."));
     QCOMPARE(client.retryState().attemptsFailed, 1);
     QCOMPARE(client.retryState().lastClass, QStringLiteral("installer.unknown"));
 }

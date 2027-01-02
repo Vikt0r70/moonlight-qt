@@ -425,7 +425,17 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot 'app\seathub\fonts\OFL.txt') -Destin
 #     them; Velopack's Setup has no licence page, so they travel inside the app folder instead (Pitfall 9: a
 #     licence file on its own does not discharge the source obligation, so the offer ships with it).
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'GPL-3.0.txt') -Destination (Join-Path $licensesDir 'GPL-3.0.txt') -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot 'installer\WRITTEN-OFFER.txt') -Destination (Join-Path $licensesDir 'WRITTEN-OFFER.txt') -Force
+# 10-08 Task 3: the shipped offer names the exact commit this build came from. The repository copy
+# holds @COMMIT@; the copy beside the binary gets `git rev-parse HEAD` and never ships the placeholder.
+$offerSource = Join-Path $RepoRoot 'installer\WRITTEN-OFFER.txt'
+$offerText = [IO.File]::ReadAllText($offerSource)
+$builtCommit = ''
+try { $builtCommit = ((& git -C $RepoRoot rev-parse HEAD 2>$null) -join "`n").Trim() } catch { $builtCommit = '' }
+if ($LASTEXITCODE -ne 0 -or -not $builtCommit) { throw 'WRITTEN-OFFER.txt: git rev-parse HEAD failed, so the built commit is unknown' }
+if ($builtCommit -notmatch '^[0-9a-f]{40}$') { throw "WRITTEN-OFFER.txt: git rev-parse HEAD gave '$builtCommit', not a 40-digit commit" }
+$offerText = $offerText.Replace('@COMMIT@', $builtCommit)
+if ($offerText.Contains('@COMMIT@')) { throw 'WRITTEN-OFFER.txt still holds @COMMIT@ after naming the built commit' }
+[IO.File]::WriteAllText((Join-Path $licensesDir 'WRITTEN-OFFER.txt'), $offerText, (New-Object Text.UTF8Encoding($false)))
 
 # 11. The licences of the look's fonts, which are compiled into SeatHub.exe and are not under the GPL.
 Copy-Item -LiteralPath (Join-Path $LookFontsDir 'FFL.txt') -Destination (Join-Path $licensesDir 'Fontshare-FFL.txt') -Force

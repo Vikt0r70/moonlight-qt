@@ -59,7 +59,7 @@ bool ReportingConsent::askAtStartup(const wchar_t* const* changes, int changeCou
     spec.noticeText = notice.c_str();
     spec.changes = changes;
     spec.changeCount = changeCount;
-    spec.primary = { L"OK", L"حسنًا" };
+    spec.primary = L"Continue";
     spec.hasCancel = false;
 
     const window::Result result = window::show(spec);

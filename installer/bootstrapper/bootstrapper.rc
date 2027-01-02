@@ -1,10 +1,13 @@
 // Resources of the RentaPC setup window (ADR-0107).
+//   1    the program icon shown on RentaPC-Setup.exe and on its window (10-08)
 //   101  the privacy notice the window shows (installer/PRIVACY-NOTICE.txt, UTF-8)
 //   102  the unchanged Velopack Setup that `vpk pack` wrote, embedded byte for byte
 // bootstrapper-version.rci and inner-setup.bin come from the staging folder scripts/pack-seathub.ps1
 // passes as RC_INCLUDEPATH (see bootstrapper.pro); they are build outputs, never checked in.
 #include <winver.h>
 #include "bootstrapper-version.rci"
+
+1 ICON "../../app/seathub.ico"
 
 101 RCDATA "../PRIVACY-NOTICE.txt"
 102 RCDATA "inner-setup.bin"

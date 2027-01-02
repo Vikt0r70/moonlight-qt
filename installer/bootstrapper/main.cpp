@@ -170,8 +170,9 @@ DWORD runInnerSetup(const std::wstring& arguments)
     std::wstring folder;
     std::wstring file;
     if (!extractSetup(&folder, &file)) {
-        MessageBoxW(nullptr, L"RentaPC setup could not unpack its installer.", L"RentaPC setup",
-                    MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr,
+                    L"Setup couldn't unpack its files, so free some disk space and run it again.",
+                    L"RentaPC setup", MB_OK | MB_ICONERROR);
         return kExitInternal;
     }
     std::wstring commandLine = L"\"" + file + L"\"";
@@ -192,7 +193,7 @@ DWORD runInnerSetup(const std::wstring& arguments)
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
     } else {
-        MessageBoxW(nullptr, L"RentaPC setup could not start its installer.", L"RentaPC setup",
+        MessageBoxW(nullptr, L"Setup couldn't start its installer, so run it again.", L"RentaPC setup",
                     MB_OK | MB_ICONERROR);
     }
     removeExtracted(folder, file);
@@ -248,15 +249,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         std::wstring notice = noticeText();
         reporting_consent_window::Spec spec = reporting_consent_window::strings::baseSpec(true);
         spec.noticeText = notice.c_str();
-        spec.primary = { L"Install", L"تثبيت" };
+        spec.primary = L"Install";
         spec.hasCancel = true;
-        spec.cancel = { L"Cancel", L"إلغاء" };
+        spec.cancel = L"Cancel";
         const reporting_consent_window::Result answer = reporting_consent_window::show(spec);
         if (!answer.answered) {
             return static_cast<int>(kExitCancelled); // installs nothing, records nothing
         }
         if (!reporting_consent_store::write(answer.send, reporting_consent_store::kCurrentNoticeVersion)) {
-            MessageBoxW(nullptr, L"RentaPC setup could not save your choice, so it did not install.",
+            MessageBoxW(nullptr,
+                        L"Setup couldn't save your choice and installed nothing, so run it again.",
                         L"RentaPC setup", MB_OK | MB_ICONERROR);
             return static_cast<int>(kExitInternal);
         }

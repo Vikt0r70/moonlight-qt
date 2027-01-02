@@ -39,6 +39,10 @@ DEFINES += SEATHUB_TEST_ALLOW_LOOPBACK_DSN
 
 win32: LIBS += -lcrypt32 -ladvapi32 -luser32 -lgdi32 -lcomctl32 -lshell32
 
+# 10-08: the test program carries the app icon, like RentaPC-Setup.exe and the app, so the setup
+# window finds an icon to set (the window tries resource 1 first, then qmake's IDI_ICON1).
+win32: RC_ICONS = ../app/seathub.ico
+
 SOURCES += \
     tst_reporting_consent.cpp \
     ../app/seathub/reporting_consent.cpp \

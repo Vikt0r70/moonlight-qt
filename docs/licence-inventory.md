@@ -35,7 +35,7 @@ not RentaPC files, they are not modified, and they stay unsigned.
 
 | Files | Component | Version | Licence | Licence text ships as | Corresponding source |
 |-------|-----------|---------|---------|-----------------------|----------------------|
-| `SeatHub.exe` | RentaPC client: the SeatHub additions in `app/seathub/` and `app/gui/` plus the Moonlight engine | 0.1.x (release version) | GPL-3.0 | `licenses\GPL-3.0.txt` | https://github.com/Vikt0r70/moonlight-qt, branch `seathub/main`; `licenses\WRITTEN-OFFER.txt` |
+| `SeatHub.exe` | RentaPC client: the SeatHub additions in `app/seathub/` and `app/gui/` plus the Moonlight engine | 0.1.x (release version) | GPL-3.0 | `licenses\GPL-3.0.txt` | https://github.com/Vikt0r70/moonlight-qt, released commit, tag `seathub-v<version>`; `licenses\WRITTEN-OFFER.txt` |
 | `AntiHooking.dll` | Moonlight's AntiHooking helper, built from this repository | not versioned | GPL-3.0-or-later (per SBOM) | `licenses\GPL-3.0.txt` | the `AntiHooking/` subproject of the same repository |
 | `gamecontrollerdb.txt` | SDL_GameControllerDB data file | commit e5a5fa2 | Zlib | not shipped as a separate file | https://github.com/gabomdq/SDL_GameControllerDB |
 | compiled into `SeatHub.exe` | moonlight-common-c | commit 8599b60 | GPL-3.0 | `licenses\GPL-3.0.txt` | https://github.com/moonlight-stream/moonlight-common-c |
@@ -111,7 +111,7 @@ suffice? This is the owner's call, with SignPath's guidance if it asks.
   licence of the client is offered to anyone (SignPath research, section 5).
 - The SeatHub additions in `app/seathub/` and `app/gui/` are part of the same GPL-3.0 work as the
   Moonlight engine. Their corresponding source is the public fork repository at
-  https://github.com/Vikt0r70/moonlight-qt (branch `seathub/main`), and
+  https://github.com/Vikt0r70/moonlight-qt (released commit, tag `seathub-v<version>`), and
   [installer/WRITTEN-OFFER.txt](../installer/WRITTEN-OFFER.txt) (shipped as
   `licenses\WRITTEN-OFFER.txt`) is the written offer that points there. `FORK-CHANGES.md` lists
   every file that differs from upstream.

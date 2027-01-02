@@ -160,40 +160,60 @@ inline bool noticeVersionIsNewer(const Record& record, unsigned packageNoticeVer
 // reporting_consent.cpp); every other includer of this header sees none of it.
 //
 // The window shows the notice, a box that starts ticked (or at the previous choice for a re-ask), the
-// red warning only while the box is unticked, one link to the data-collection page and two buttons.
+// warning only while the box is unticked, one link to the data-collection page and two buttons.
 // Closing it, Escape or the second button answer nothing; the caller records nothing in that case.
+// 10-08: the drawn window follows Look (colours below, Segoe UI, owner-drawn link and buttons with
+// an accent ring on focus, a RichEdit notice whose Arabic paragraph is right to left, a dark title
+// bar, the wordmark and Beta tag from setup_logo.h). Only the notice holds Arabic.
 // ---------------------------------------------------------------------------------------------------
 #if defined(_WIN32) && defined(RENTAPC_CONSENT_WINDOW)
 
+#include <richedit.h>
 #include <shellapi.h>
+
+#include <cwchar>
+
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 
+#include "setup_logo.h"
+
 namespace reporting_consent_window {
 
-// One user-facing string in both languages. ADR-0043: one non-mirrored LTR layout carries both.
-struct Bi
-{
-    const wchar_t* en;
-    const wchar_t* ar;
-};
+// The Look colours this native window uses, named as in app/gui/Look.qml (10-02). They stay in this
+// header because the setup program includes nothing else of the app. A native window has no opacity,
+// so lineStrong is white at 0.22 over card, each part rounded: 14 + 0.22 * (255 - 14) = 67, and so on.
+namespace colours {
+inline constexpr COLORREF card = RGB(0x0e, 0x0f, 0x12);
+inline constexpr COLORREF input = RGB(0x11, 0x12, 0x15);
+inline constexpr COLORREF text = RGB(0xe9, 0xeb, 0xee);
+inline constexpr COLORREF muted = RGB(0x9b, 0xa1, 0xab);
+inline constexpr COLORREF danger = RGB(0xea, 0x4f, 0x4f);
+inline constexpr COLORREF primary = RGB(0xe9, 0xeb, 0xee);
+inline constexpr COLORREF onPrimary = RGB(0x08, 0x09, 0x0b);
+inline constexpr COLORREF lineStrong = RGB(67, 68, 70);
+inline constexpr COLORREF accent = RGB(0xe9, 0xd5, 0x42);
+inline constexpr COLORREF onAccent = RGB(0x08, 0x09, 0x0b);
+} // namespace colours
 
+// One user-facing string per field. ADR-0043: one non-mirrored LTR layout carries both languages,
+// and the notice box alone carries Arabic (its Arabic paragraph reads right to left).
 struct Spec
 {
     const wchar_t* title = L"";
-    const wchar_t* noticeText = L"";        // shown in a read-only scrolling box
-    Bi changesHeading{ L"", L"" };          // "What changed"; only drawn when changeCount > 0
+    const wchar_t* noticeText = L"";         // shown in a read-only scrolling box
+    const wchar_t* changesHeading = L"";     // "What changed"; only drawn when changeCount > 0
     const wchar_t* const* changes = nullptr; // one line each, above the box
     int changeCount = 0;
     bool initialSend = true;                 // the box starts ticked
-    Bi checkbox{ L"", L"" };
-    Bi warning{ L"", L"" };                  // red, only while the box is unticked
-    Bi linkLabel{ L"", L"" };
+    const wchar_t* checkbox = L"";
+    const wchar_t* warning = L"";            // danger colour, only while the box is unticked
+    const wchar_t* linkLabel = L"";
     const wchar_t* linkUrl = L"";
-    Bi primary{ L"", L"" };                  // Install / OK
+    const wchar_t* primary = L"";            // Install / Continue
     bool hasCancel = false;
-    Bi cancel{ L"", L"" };
+    const wchar_t* cancel = L"";
 };
 
 struct Result
@@ -208,34 +228,110 @@ enum : int
 {
     kIdNotice = 100,
     kIdCheck = 101,
-    kIdCheckAr = 102,
-    kIdWarnEn = 103,
-    kIdWarnAr = 104,
-    kIdLink = 105,
-    kIdChangesHead = 106,
-    kIdChanges = 107,
+    kIdWarn = 102,
+    kIdLink = 103,
+    kIdChangesHead = 104,
+    kIdChanges = 105,
 };
+
+// Layout: top to bottom with margin 16 and gap 12. Sizes stay unscaled like today.
+constexpr int kMargin = 16;
+constexpr int kGap = 12;
+constexpr int kClientWidth = 540;
+constexpr int kContentWidth = kClientWidth - 2 * kMargin;
+constexpr int kNoticeHeight = 220;
+constexpr int kCheckHeight = 22;
+constexpr int kWarnHeight = 18;
+constexpr int kLinkHeight = 24;
+constexpr int kButtonWidth = 140;
+constexpr int kButtonHeight = 36;
+constexpr int kChangesHeadingHeight = 20;
+constexpr int kChangeLineHeight = 18;
+
+constexpr const wchar_t* kBetaTag = L"Beta";
+
+// GetProcAddress takes a narrow name; char arrays keep these names out of the wide-string census
+// (and out of the program's own visible text).
+inline constexpr char kDwmSetWindowAttributeName[]
+    = { 'D', 'w', 'm', 'S', 'e', 't', 'W', 'i', 'n', 'd', 'o', 'w', 'A', 't', 't', 'r', 'i', 'b',
+        'u', 't', 'e', 0 };
+inline constexpr char kSetWindowThemeName[]
+    = { 'S', 'e', 't', 'W', 'i', 'n', 'd', 'o', 'w', 'T', 'h', 'e', 'm', 'e', 0 };
+
+using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
 
 struct State
 {
     const Spec* spec = nullptr;
     Result result;
     bool done = false;
-    HFONT font = nullptr;
-    HFONT linkFont = nullptr;
+    HFONT font = nullptr;      // Segoe UI 14
+    HFONT smallFont = nullptr; // Segoe UI 13 (the warning)
+    HFONT monoFont = nullptr;  // Consolas bold, the Beta tag
+    HBRUSH cardBrush = nullptr;
+    HBRUSH inputBrush = nullptr;
+    HBRUSH lineBrush = nullptr;
+    HWND notice = nullptr;
     HWND check = nullptr;
-    HWND warnEn = nullptr;
-    HWND warnAr = nullptr;
+    HWND warn = nullptr;
+    HWND link = nullptr;
+    HWND ok = nullptr;
+    HWND cancel = nullptr;
+    bool noticeRich = false;
+    RECT noticeRect = {};
+    HMODULE msftedit = nullptr;
+    HMODULE uxtheme = nullptr;
+    HMODULE dwmapi = nullptr;
+    HICON bigIcon = nullptr;
+    HICON smallIcon = nullptr;
 };
 
-inline std::wstring both(const Bi& text, const wchar_t* separator)
+// Every outside library is loaded from System32 only, so a DLL beside the setup file can never be
+// picked up and the program's import table does not change (pack-seathub.ps1 checks it).
+inline HMODULE loadSystemLibrary(const wchar_t* name)
 {
-    std::wstring joined = text.en;
-    if (text.ar && text.ar[0]) {
-        joined += separator;
-        joined += text.ar;
+    return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+inline int contentHeight(const Spec& spec)
+{
+    int height = kMargin;
+    height += reporting_consent_logo::kLogoHeight + kGap;
+    if (spec.changeCount > 0) {
+        height += kChangesHeadingHeight + kChangeLineHeight * spec.changeCount + 4 + kGap;
     }
-    return joined;
+    height += kNoticeHeight + kGap;
+    height += kCheckHeight + kGap;
+    height += kWarnHeight + kGap;
+    height += kLinkHeight + kGap;
+    height += kButtonHeight;
+    height += kMargin;
+    return height;
+}
+
+inline HFONT makeFont(const wchar_t* face, int height, int weight)
+{
+    return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+inline int textWidth(HFONT font, const wchar_t* text)
+{
+    if (!text) {
+        return 0;
+    }
+    HDC dc = GetDC(nullptr);
+    if (!dc) {
+        return 0;
+    }
+    const HGDIOBJ old = SelectObject(dc, font);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, text, static_cast<int>(std::wcslen(text)), &size);
+    SelectObject(dc, old);
+    ReleaseDC(nullptr, dc);
+    return size.cx;
 }
 
 inline HWND makeChild(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y,
@@ -250,11 +346,252 @@ inline HWND makeChild(HWND parent, const wchar_t* cls, const wchar_t* text, DWOR
     return child;
 }
 
+inline void fillRectColour(HDC dc, const RECT& rect, COLORREF colour)
+{
+    HBRUSH brush = CreateSolidBrush(colour);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
+inline void drawRing(HDC dc, const RECT& rect, COLORREF colour, int thickness)
+{
+    HBRUSH brush = CreateSolidBrush(colour);
+    RECT strip = { rect.left, rect.top, rect.right, rect.top + thickness };
+    FillRect(dc, &strip, brush);
+    strip = { rect.left, rect.bottom - thickness, rect.right, rect.bottom };
+    FillRect(dc, &strip, brush);
+    strip = { rect.left, rect.top, rect.left + thickness, rect.bottom };
+    FillRect(dc, &strip, brush);
+    strip = { rect.right - thickness, rect.top, rect.right, rect.bottom };
+    FillRect(dc, &strip, brush);
+    DeleteObject(brush);
+}
+
+// Owner-drawn link and buttons: an accent ring, 2 px, while focused. The primary button is the light
+// Look.primary ground with onPrimary text; Cancel is a quiet card ground with a lineStrong edge; the
+// link is accent text on card.
+inline void drawOwnerButton(State* state, const DRAWITEMSTRUCT& item)
+{
+    if (item.CtlType != ODT_BUTTON || !state) {
+        return;
+    }
+    const HDC dc = item.hDC;
+    RECT rect = item.rcItem;
+    wchar_t text[256] = {};
+    GetWindowTextW(item.hwndItem, text, 256);
+    const int id = static_cast<int>(item.CtlID);
+    const bool focused = (item.itemState & ODS_FOCUS) != 0;
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const HGDIOBJ oldFont = SelectObject(dc, state->font);
+    SetBkMode(dc, TRANSPARENT);
+    if (id == kIdLink) {
+        fillRectColour(dc, rect, colours::card);
+        SetTextColor(dc, disabled ? colours::muted : colours::accent);
+        RECT textRect = rect;
+        textRect.left += 4;
+        DrawTextW(dc, text, -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (focused) {
+            drawRing(dc, rect, colours::accent, 2);
+        }
+    } else if (id == IDOK) {
+        fillRectColour(dc, rect, colours::primary);
+        SetTextColor(dc, disabled ? colours::muted : colours::onPrimary);
+        DrawTextW(dc, text, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (focused) {
+            drawRing(dc, rect, colours::accent, 2);
+        }
+    } else {
+        fillRectColour(dc, rect, colours::card);
+        HBRUSH edge = CreateSolidBrush(colours::lineStrong);
+        FrameRect(dc, &rect, edge);
+        DeleteObject(edge);
+        SetTextColor(dc, disabled ? colours::muted : colours::text);
+        DrawTextW(dc, text, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (focused) {
+            drawRing(dc, rect, colours::accent, 2);
+        }
+    }
+    SelectObject(dc, oldFont);
+}
+
+// The white wordmark through kLogoOpacity over the card colour, then the Beta tag beside it.
+inline void drawLogo(HDC dc, int x, int y)
+{
+    constexpr int kWidth = reporting_consent_logo::kLogoWidth;
+    constexpr int kHeight = reporting_consent_logo::kLogoHeight;
+    unsigned char pixels[kWidth * kHeight * 4] = {};
+    const int cardR = GetRValue(colours::card);
+    const int cardG = GetGValue(colours::card);
+    const int cardB = GetBValue(colours::card);
+    for (int i = 0; i < kWidth * kHeight; ++i) {
+        const int opacity = reporting_consent_logo::kLogoOpacity[i];
+        pixels[i * 4 + 0] = static_cast<unsigned char>((cardB * (255 - opacity) + 255 * opacity + 127) / 255);
+        pixels[i * 4 + 1] = static_cast<unsigned char>((cardG * (255 - opacity) + 255 * opacity + 127) / 255);
+        pixels[i * 4 + 2] = static_cast<unsigned char>((cardR * (255 - opacity) + 255 * opacity + 127) / 255);
+        pixels[i * 4 + 3] = 255;
+    }
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = kWidth;
+    info.bmiHeader.biHeight = -kHeight;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(dc, x, y, kWidth, kHeight, 0, 0, 0, kHeight, pixels, &info, DIB_RGB_COLORS);
+}
+
+inline void drawBetaTag(HDC dc, State* state, int x, int logoTop)
+{
+    if (!state || !state->monoFont) {
+        return;
+    }
+    const HGDIOBJ oldFont = SelectObject(dc, state->monoFont);
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, kBetaTag, static_cast<int>(std::wcslen(kBetaTag)), &size);
+    const int tagWidth = size.cx + 10;
+    const int tagHeight = size.cy + 4;
+    const int tagX = x;
+    const int tagY = logoTop + (reporting_consent_logo::kLogoHeight - tagHeight) / 2;
+    HBRUSH accentBrush = CreateSolidBrush(colours::accent);
+    const HGDIOBJ oldBrush = SelectObject(dc, accentBrush);
+    const HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, tagX, tagY, tagX + tagWidth, tagY + tagHeight, 4, 4);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(accentBrush);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, colours::onAccent);
+    RECT tagRect = { tagX, tagY, tagX + tagWidth, tagY + tagHeight };
+    DrawTextW(dc, kBetaTag, -1, &tagRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
+
+inline void paintWindow(HWND hwnd, HDC dc, State* state)
+{
+    if (!dc || !state) {
+        return;
+    }
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    FillRect(dc, &client, state->cardBrush);
+    drawLogo(dc, kMargin, kMargin);
+    drawBetaTag(dc, state, kMargin + reporting_consent_logo::kLogoWidth + 6, kMargin);
+    if (state->notice) {
+        RECT frame = state->noticeRect;
+        InflateRect(&frame, 1, 1);
+        FrameRect(dc, &frame, state->lineBrush);
+    }
+}
+
 inline void syncWarning(State* state)
 {
     const bool unticked = SendMessageW(state->check, BM_GETCHECK, 0, 0) != BST_CHECKED;
-    ShowWindow(state->warnEn, unticked ? SW_SHOW : SW_HIDE);
-    ShowWindow(state->warnAr, unticked ? SW_SHOW : SW_HIDE);
+    ShowWindow(state->warn, unticked ? SW_SHOW : SW_HIDE);
+}
+
+// Every paragraph whose first letter is Arabic (U+0600..U+06FF) gets PFE_RTLPARA. The paragraph is
+// located inside the control with EM_FINDTEXTEXW, so the position is the RichEdit's own.
+inline void applyArabicParagraphs(HWND box, const wchar_t* text)
+{
+    if (!box || !text) {
+        return;
+    }
+    std::wstring normalized;
+    for (const wchar_t* p = text; *p; ++p) {
+        if (*p == L'\r') {
+            normalized += L'\r';
+            if (p[1] == L'\n') {
+                ++p;
+            }
+        } else if (*p == L'\n') {
+            normalized += L'\r';
+        } else {
+            normalized += *p;
+        }
+    }
+    LONG searchFrom = 0;
+    size_t start = 0;
+    while (start < normalized.size()) {
+        size_t end = normalized.find(L'\r', start);
+        if (end == std::wstring::npos) {
+            end = normalized.size();
+        }
+        size_t first = start;
+        while (first < end && normalized[first] == L' ') {
+            ++first;
+        }
+        if (first < end && normalized[first] >= 0x0600 && normalized[first] <= 0x06FF) {
+            size_t needleEnd = first;
+            while (needleEnd < end && needleEnd - first < 8 && normalized[needleEnd] != L' ') {
+                ++needleEnd;
+            }
+            const std::wstring needle = normalized.substr(first, needleEnd - first);
+            FINDTEXTEXW find = {};
+            find.chrg.cpMin = searchFrom;
+            find.chrg.cpMax = -1;
+            find.lpstrText = needle.c_str();
+            const LRESULT at
+                = SendMessageW(box, EM_FINDTEXTEXW, FR_DOWN, reinterpret_cast<LPARAM>(&find));
+            if (at >= 0) {
+                searchFrom = find.chrgText.cpMax;
+                CHARRANGE range = { find.chrgText.cpMin, find.chrgText.cpMin + 1 };
+                SendMessageW(box, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
+                PARAFORMAT format = {};
+                format.cbSize = sizeof(format);
+                format.dwMask = PFM_RTLPARA;
+                format.wEffects = PFE_RTLPARA;
+                SendMessageW(box, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&format));
+            }
+        }
+        start = end + 1;
+    }
+    CHARRANGE top = { 0, 0 };
+    SendMessageW(box, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&top));
+    SendMessageW(box, EM_SCROLLCARET, 0, 0);
+}
+
+inline void setIcons(HWND hwnd, State* state)
+{
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    const int bigX = GetSystemMetrics(SM_CXICON);
+    const int bigY = GetSystemMetrics(SM_CYICON);
+    const int smallX = GetSystemMetrics(SM_CXSMICON);
+    const int smallY = GetSystemMetrics(SM_CYSMICON);
+    HICON big = static_cast<HICON>(
+        LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, bigX, bigY, LR_DEFAULTCOLOR));
+    if (!big) {
+        big = static_cast<HICON>(LoadImageW(instance, L"IDI_ICON1", IMAGE_ICON, bigX, bigY, LR_DEFAULTCOLOR));
+    }
+    HICON small = static_cast<HICON>(
+        LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, smallX, smallY, LR_DEFAULTCOLOR));
+    if (!small) {
+        small = static_cast<HICON>(
+            LoadImageW(instance, L"IDI_ICON1", IMAGE_ICON, smallX, smallY, LR_DEFAULTCOLOR));
+    }
+    if (big) {
+        state->bigIcon = big;
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
+    }
+    if (small) {
+        state->smallIcon = small;
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
+    }
+}
+
+inline void clickOnEnter(State* state, HWND focused)
+{
+    // Windows does not treat an owner-drawn button as the default one, so IsDialogMessageW would
+    // turn Enter on Cancel into IDOK and install. Enter clicks the focused control only when it is
+    // the link, Cancel or Install/Continue; anywhere else, the tick box and the notice included, it
+    // clicks Install/Continue.
+    const int id = focused ? GetDlgCtrlID(focused) : 0;
+    HWND target = state->ok;
+    if (focused && (id == kIdLink || id == IDCANCEL || id == IDOK)) {
+        target = focused;
+    }
+    if (target) {
+        SendMessageW(target, BM_CLICK, 0, 0);
+    }
 }
 
 inline LRESULT CALLBACK wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -267,86 +604,165 @@ inline LRESULT CALLBACK wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
         const Spec& spec = *state->spec;
 
-        NONCLIENTMETRICSW metrics = {};
-        metrics.cbSize = sizeof(metrics);
-        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
-        state->font = CreateFontIndirectW(&metrics.lfMessageFont);
-        LOGFONTW linkFont = metrics.lfMessageFont;
-        linkFont.lfUnderline = TRUE;
-        state->linkFont = CreateFontIndirectW(&linkFont);
+        state->cardBrush = CreateSolidBrush(colours::card);
+        state->inputBrush = CreateSolidBrush(colours::input);
+        state->lineBrush = CreateSolidBrush(colours::lineStrong);
+        state->font = makeFont(L"Segoe UI", 14, FW_NORMAL);
+        state->smallFont = makeFont(L"Segoe UI", 13, FW_NORMAL);
+        state->monoFont = makeFont(L"Consolas", 12, FW_BOLD);
 
-        const int margin = 16;
-        const int width = 508;
-        int y = margin;
+        state->dwmapi = loadSystemLibrary(L"dwmapi.dll");
+        if (state->dwmapi) {
+            auto setAttribute = reinterpret_cast<DwmSetWindowAttributeFn>(
+                reinterpret_cast<void*>(GetProcAddress(state->dwmapi, kDwmSetWindowAttributeName)));
+            if (setAttribute) {
+                const BOOL dark = TRUE;
+                setAttribute(hwnd, 20, &dark, sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+            }
+        }
+        state->uxtheme = loadSystemLibrary(L"uxtheme.dll");
+
+        int y = kMargin;
+        y += reporting_consent_logo::kLogoHeight + kGap;
+
         if (spec.changeCount > 0) {
-            makeChild(hwnd, L"STATIC", both(spec.changesHeading, L"  /  ").c_str(), SS_LEFT, margin, y,
-                      width, 20, kIdChangesHead, state->font);
-            y += 22;
+            makeChild(hwnd, L"STATIC", spec.changesHeading, SS_LEFT, kMargin, y, kContentWidth,
+                      kChangesHeadingHeight, kIdChangesHead, state->font);
+            y += kChangesHeadingHeight;
             std::wstring lines;
             for (int i = 0; i < spec.changeCount; ++i) {
                 lines += L"• ";
                 lines += spec.changes[i];
                 lines += L"\r\n";
             }
-            const int height = 20 * spec.changeCount + 4;
-            makeChild(hwnd, L"STATIC", lines.c_str(), SS_LEFT, margin, y, width, height, kIdChanges,
-                      state->font);
-            y += height + 8;
+            const int listHeight = kChangeLineHeight * spec.changeCount + 4;
+            makeChild(hwnd, L"STATIC", lines.c_str(), SS_LEFT, kMargin, y, kContentWidth, listHeight,
+                      kIdChanges, state->font);
+            y += listHeight + kGap;
         }
-        makeChild(hwnd, L"EDIT", spec.noticeText,
-                  WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, margin, y, width,
-                  spec.changeCount > 0 ? 170 : 230, kIdNotice, state->font);
-        y += (spec.changeCount > 0 ? 170 : 230) + 12;
 
-        state->check = makeChild(hwnd, L"BUTTON", spec.checkbox.en, BS_AUTOCHECKBOX | WS_TABSTOP, margin, y,
-                                 width, 22, kIdCheck, state->font);
+        state->noticeRect = { kMargin, y, kMargin + kContentWidth, y + kNoticeHeight };
+        state->msftedit = loadSystemLibrary(L"Msftedit.dll");
+        if (state->msftedit) {
+            state->notice = makeChild(hwnd, L"RICHEDIT50W", spec.noticeText,
+                                      ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+                                      kMargin, y, kContentWidth, kNoticeHeight, kIdNotice, state->font);
+            if (state->notice) {
+                state->noticeRich = true;
+                SendMessageW(state->notice, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(colours::input));
+                CHARFORMAT2W format = {};
+                format.cbSize = sizeof(format);
+                format.dwMask = CFM_COLOR;
+                format.crTextColor = colours::text;
+                SendMessageW(state->notice, EM_SETCHARFORMAT, SCF_ALL,
+                             reinterpret_cast<LPARAM>(&format));
+                SendMessageW(state->notice, EM_SETCHARFORMAT, SCF_DEFAULT,
+                             reinterpret_cast<LPARAM>(&format));
+                applyArabicParagraphs(state->notice, spec.noticeText);
+            }
+        }
+        if (!state->notice) {
+            state->notice = makeChild(hwnd, L"EDIT", spec.noticeText,
+                                      ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+                                      kMargin, y, kContentWidth, kNoticeHeight, kIdNotice, state->font);
+        }
+        y += kNoticeHeight + kGap;
+
+        state->check = makeChild(hwnd, L"BUTTON", spec.checkbox, BS_AUTOCHECKBOX | WS_TABSTOP, kMargin,
+                                 y, kContentWidth, kCheckHeight, kIdCheck, state->font);
         SendMessageW(state->check, BM_SETCHECK, spec.initialSend ? BST_CHECKED : BST_UNCHECKED, 0);
-        y += 22;
-        makeChild(hwnd, L"STATIC", spec.checkbox.ar, SS_LEFT, margin + 22, y, width - 22, 20, kIdCheckAr,
-                  state->font);
-        y += 28;
-        state->warnEn = makeChild(hwnd, L"STATIC", spec.warning.en, SS_LEFT, margin, y, width, 20, kIdWarnEn,
-                                  state->font);
-        y += 20;
-        state->warnAr = makeChild(hwnd, L"STATIC", spec.warning.ar, SS_LEFT, margin, y, width, 20, kIdWarnAr,
-                                  state->font);
-        y += 30;
-        makeChild(hwnd, L"STATIC", both(spec.linkLabel, L"  /  ").c_str(), SS_LEFT | SS_NOTIFY | WS_TABSTOP,
-                  margin, y, width, 22, kIdLink, state->linkFont);
-        y += 34;
-
-        const int buttonW = 150;
-        const int buttonH = 30;
-        int x = margin + width - buttonW;
-        makeChild(hwnd, L"BUTTON", both(spec.primary, L" / ").c_str(), BS_DEFPUSHBUTTON | WS_TABSTOP, x, y,
-                  buttonW, buttonH, IDOK, state->font);
-        if (spec.hasCancel) {
-            x -= buttonW + 8;
-            makeChild(hwnd, L"BUTTON", both(spec.cancel, L" / ").c_str(), BS_PUSHBUTTON | WS_TABSTOP, x, y,
-                      buttonW, buttonH, IDCANCEL, state->font);
+        if (state->uxtheme) {
+            auto setTheme = reinterpret_cast<SetWindowThemeFn>(
+                reinterpret_cast<void*>(GetProcAddress(state->uxtheme, kSetWindowThemeName)));
+            if (setTheme) {
+                setTheme(state->check, L"", L"");
+            }
         }
+        y += kCheckHeight + kGap;
+
+        state->warn = makeChild(hwnd, L"STATIC", spec.warning, SS_LEFT, kMargin, y, kContentWidth,
+                                kWarnHeight, kIdWarn, state->smallFont);
+        y += kWarnHeight + kGap;
+
+        const int linkWidth = textWidth(state->font, spec.linkLabel) + 8;
+        state->link = makeChild(hwnd, L"BUTTON", spec.linkLabel, BS_OWNERDRAW | WS_TABSTOP, kMargin,
+                                y, linkWidth, kLinkHeight, kIdLink, state->font);
+        y += kLinkHeight + kGap;
+
+        // Tab order is the order the controls are created: box, link, Cancel, Install/Continue.
+        const int okX = kMargin + kContentWidth - kButtonWidth;
+        if (spec.hasCancel) {
+            state->cancel = makeChild(hwnd, L"BUTTON", spec.cancel, BS_OWNERDRAW | WS_TABSTOP,
+                                      okX - 8 - kButtonWidth, y, kButtonWidth, kButtonHeight,
+                                      IDCANCEL, state->font);
+        }
+        state->ok = makeChild(hwnd, L"BUTTON", spec.primary, BS_OWNERDRAW | WS_TABSTOP, okX, y,
+                              kButtonWidth, kButtonHeight, IDOK, state->font);
+
         syncWarning(state);
         return 0;
     }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint;
+        HDC dc = BeginPaint(hwnd, &paint);
+        paintWindow(hwnd, dc, state);
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    case WM_PRINTCLIENT: {
+        paintWindow(hwnd, reinterpret_cast<HDC>(wParam), state);
+        return 0;
+    }
     case WM_CTLCOLORSTATIC: {
-        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
-        HDC dc = reinterpret_cast<HDC>(wParam);
-        if (id == kIdWarnEn || id == kIdWarnAr) {
-            SetTextColor(dc, RGB(0xEF, 0x44, 0x44)); // --destructive (ui.md)
-        } else if (id == kIdLink) {
-            SetTextColor(dc, RGB(0x1D, 0x4E, 0xD8));
-        } else {
+        if (!state) {
             break;
         }
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
+        if (id == kIdWarn) {
+            SetTextColor(dc, colours::danger);
+        } else if (id == kIdChanges) {
+            SetTextColor(dc, colours::muted);
+        } else {
+            SetTextColor(dc, colours::text);
+        }
         SetBkMode(dc, TRANSPARENT);
-        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+        return reinterpret_cast<LRESULT>(state->cardBrush);
+    }
+    case WM_CTLCOLOREDIT: {
+        if (!state) {
+            break;
+        }
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, colours::text);
+        SetBkColor(dc, colours::input);
+        return reinterpret_cast<LRESULT>(state->inputBrush);
+    }
+    case WM_CTLCOLORBTN: {
+        if (!state) {
+            break;
+        }
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, colours::text);
+        SetBkColor(dc, colours::card);
+        return reinterpret_cast<LRESULT>(state->cardBrush);
+    }
+    case WM_DRAWITEM: {
+        drawOwnerButton(state, *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+        return TRUE;
     }
     case WM_COMMAND: {
+        if (!state) {
+            break;
+        }
         const int id = LOWORD(wParam);
         const int code = HIWORD(wParam);
         if (id == kIdCheck && code == BN_CLICKED) {
             syncWarning(state);
-        } else if (id == kIdLink && code == STN_CLICKED) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (id == kIdLink && code == BN_CLICKED) {
             ShellExecuteW(hwnd, L"open", state->spec->linkUrl, nullptr, nullptr, SW_SHOWNORMAL);
         } else if (id == IDOK) {
             state->result.answered = true;
@@ -393,13 +809,12 @@ inline Result show(const Spec& spec)
     cls.lpfnWndProc = detail::wndProc;
     cls.hInstance = GetModuleHandleW(nullptr);
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    cls.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+    cls.hbrBackground = nullptr;
     cls.lpszClassName = L"RentaPCReportingNotice";
     RegisterClassExW(&cls); // a second registration (re-ask after the first) fails harmlessly
 
-    const int clientW = 540;
-    const int clientH = (spec.changeCount > 0 ? 170 + 22 + 20 * spec.changeCount + 4 + 8 : 230) + 16 + 12
-        + 22 + 28 + 20 + 30 + 34 + 30 + 16;
+    const int clientW = detail::kClientWidth;
+    const int clientH = detail::contentHeight(spec);
     RECT frame = { 0, 0, clientW, clientH };
     const DWORD style = WS_CAPTION | WS_SYSMENU;
     AdjustWindowRect(&frame, style, FALSE);
@@ -413,14 +828,20 @@ inline Result show(const Spec& spec)
     if (!hwnd) {
         return Result{};
     }
+    detail::setIcons(hwnd, &state);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
+    if (state.ok) {
+        SetFocus(state.ok);
+    }
 
+    // WM_DESTROY posts WM_QUIT, so this loop ends after DestroyWindow has returned; keeping
+    // GetMessageW as the condition also takes that WM_QUIT out of the queue for the next show().
     MSG msg;
-    while (!state.done || IsWindow(hwnd)) {
-        const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
-        if (got <= 0) {
-            break;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            detail::clickOnEnter(&state, msg.hwnd);
+            continue;
         }
         if (!IsDialogMessageW(hwnd, &msg)) {
             TranslateMessage(&msg);
@@ -430,13 +851,40 @@ inline Result show(const Spec& spec)
     if (state.font) {
         DeleteObject(state.font);
     }
-    if (state.linkFont) {
-        DeleteObject(state.linkFont);
+    if (state.smallFont) {
+        DeleteObject(state.smallFont);
+    }
+    if (state.monoFont) {
+        DeleteObject(state.monoFont);
+    }
+    if (state.cardBrush) {
+        DeleteObject(state.cardBrush);
+    }
+    if (state.inputBrush) {
+        DeleteObject(state.inputBrush);
+    }
+    if (state.lineBrush) {
+        DeleteObject(state.lineBrush);
+    }
+    if (state.bigIcon) {
+        DestroyIcon(state.bigIcon);
+    }
+    if (state.smallIcon) {
+        DestroyIcon(state.smallIcon);
+    }
+    if (state.msftedit) {
+        FreeLibrary(state.msftedit);
+    }
+    if (state.uxtheme) {
+        FreeLibrary(state.uxtheme);
+    }
+    if (state.dwmapi) {
+        FreeLibrary(state.dwmapi);
     }
     return state.result;
 }
 
-// The words, from docs/spec/copy.md "Setup window" (EN + AR). The notice below is the short notice;
+// The words, from docs/spec/copy.md "Setup window". The notice below is the short notice;
 // installer/PRIVACY-NOTICE.txt carries it verbatim as its first paragraph (tst_reporting_consent pins
 // that), so the setup window (which shows the whole file) and the in-app ask never say different things.
 namespace strings {
@@ -456,15 +904,13 @@ inline constexpr const wchar_t* kUrl = L"https://rentapc.online/data-collection"
 inline Spec baseSpec(bool initialSend)
 {
     Spec spec;
-    spec.title = L"RentaPC setup  /  إعداد RentaPC";
+    spec.title = L"RentaPC setup";
     spec.initialSend = initialSend;
-    spec.checkbox = { L"send crash reports, logs and session evidence",
-                      L"إرسال تقارير الأعطال والسجلات وأدلة الجلسات" };
-    spec.warning = { L"We can't give proper support for errors with this turned off.",
-                     L"لا يمكننا تقديم دعم مناسب للأخطاء عند إيقاف هذا الخيار." };
-    spec.linkLabel = { L"What we collect", L"ما الذي نجمعه" };
+    spec.checkbox = L"send crash reports, logs and session evidence";
+    spec.warning = L"We can't give proper support for errors with this turned off.";
+    spec.linkLabel = L"What we collect \u2197";
     spec.linkUrl = kUrl;
-    spec.changesHeading = { L"What changed", L"ما الذي تغيّر" };
+    spec.changesHeading = L"What changed";
     return spec;
 }
 

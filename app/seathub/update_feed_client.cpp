@@ -33,12 +33,27 @@ const char* kStateReady = "ready";
 const char* kStateInstalling = "installing";
 const char* kStateFailed = "failed";
 
+// copy.md P-181: the customer sentence when this build cannot verify the new version.
 const char* kNoChecksum =
-    "This build doesn't have a verified checksum for the new version yet, so RentaPC won't "
-    "install it automatically. Download it from the RentaPC website in the meantime.";
+    "RentaPC can't check the new version yet, so download it from the RentaPC website.";
 
-// copy.md § Support & errors: the customer sentence for an unreachable control plane.
-const char* kUnreachable = "We couldn't reach RentaPC. Try again in a moment.";
+// copy.md P-182: the customer sentence when the release feed cannot be reached (10-08).
+const char* kUnreachable = "We couldn't reach RentaPC. Check your internet, then try again.";
+
+// copy.md P-184: the customer sentence when the release address cannot be used.
+const char* kCannotDownload =
+    "RentaPC can't download the update, so get the new version from the RentaPC website.";
+
+// copy.md P-185: the release folder or package is not the release the signed row named.
+const char* kNotTheListedRelease =
+    "The update on the server isn't the release it listed, so try again in a moment.";
+
+// copy.md P-186: the installer could not be started (or the hand-off could not be saved).
+const char* kInstallerDidNotStart = "The installer couldn't start, so try again.";
+
+// copy.md P-187: the download finished but could not be installed.
+const char* kNotInstalled =
+    "The update couldn't be installed, so download the new version from the RentaPC website.";
 
 const char* kWhileStreaming =
     "RentaPC doesn't change its own files while a stream is running. The update will be offered "
@@ -279,7 +294,7 @@ bool UpdateFeedClient::mandatory() const
 QString UpdateFeedClient::nextAttemptText() const
 {
     const auto seconds = m_retry.now().secsTo(m_retry.nextAllowedAt);
-    if (m_retry.attemptsFailed <= 1 || seconds <= 0) return tr("the next time you open RentaPC");
+    if (m_retry.attemptsFailed <= 1 || seconds <= 0) return tr("the next time you open it");
     if (seconds < 7200) return tr("in about %1 minutes").arg(qRound(double(seconds) / 60));
     return tr("in about %1 hours").arg(qRound(double(seconds) / 3600));
 }
@@ -434,13 +449,17 @@ bool UpdateFeedClient::checkForUpdates()
 
     QUrl url(m_baseUrl + feedPath(appName()));
     if (!url.isValid()) {
-        finishWithError(QStringLiteral("The release feed address is unusable."), QString());
+        finishWithError(QString::fromLatin1(kCannotDownload), QString());
         return false;
     }
 
     QNetworkRequest request(url);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::NoLessSafeRedirectPolicy);
+    // 10-08: a server that accepts the connection and never answers must end in "failed" with the
+    // customer sentence, not stay in "checking" forever. Same 8 s as the control-plane client's
+    // kShortRequestTimeoutMs (control_plane_client.cpp).
+    request.setTransferTimeout(8000);
 
     m_reply = m_network->get(request);
     connect(m_reply, &QNetworkReply::finished, this, [this]() {
@@ -465,7 +484,10 @@ bool UpdateFeedClient::checkForUpdates()
         if (reply->error() != QNetworkReply::NoError && status != 200) {
             const bool pressed = m_pendingTryAgain || m_pendingDownload;
             m_offerFresh = false;
-            finishWithError(pressed ? QString::fromLatin1(kUnreachable) : reply->errorString(), QString());
+            // The customer reads the same sentence whether they pressed or not; the network error
+            // text goes to the log only (10-08, copy.md P-182).
+            qCWarning(seathubUpdates) << "the release feed could not be read:" << reply->errorString();
+            finishWithError(QString::fromLatin1(kUnreachable), QString());
             if (!m_retry.lastOffer.isEmpty()) {
                 const auto cached = parseRelease(QJsonDocument(QJsonObject::fromVariantMap(m_retry.lastOffer)).toJson(),
                                                   m_installedVersion, m_releasePublicKey);
@@ -551,7 +573,7 @@ bool UpdateFeedClient::downloadUpdate()
 
     QUrl setup(url);
     if (!setup.isValid()) {
-        finishWithError(QStringLiteral("The release download address is unusable."), QString());
+        finishWithError(QString::fromLatin1(kCannotDownload), QString());
         recordFailure("installer.unknown");
         return false;
     }
@@ -599,11 +621,19 @@ bool UpdateFeedClient::downloadUpdate()
 
 void UpdateFeedClient::onDownloadProgress(int percent)
 {
-    if (!m_downloading || percent == m_progress) {
+    if (!m_downloading) {
         return;
     }
-    m_progress = qBound(0, percent, 100);
-    emit progressChanged();
+    const int bounded = qBound(0, percent, 100);
+    if (bounded != m_progress) {
+        m_progress = bounded;
+        emit progressChanged();
+    }
+    // copy.md P-179: the applier hashes the bytes after its last progress report and the hash
+    // reports no steps, so a full bar is the wait for the check - a state of its own (10-08).
+    if (bounded >= 100 && m_state == QLatin1String(kStateDownloading)) {
+        setState(QString::fromLatin1(kStateVerifying));
+    }
 }
 
 void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersion,
@@ -611,8 +641,9 @@ void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersio
 {
     m_downloading = false;
     if (!ok) {
+        // The downloader's own error text stays in the log; the customer reads copy.md P-187 (10-08).
         qCWarning(seathubUpdates) << "the release could not be downloaded:" << error;
-        finishWithError(error, QString());
+        finishWithError(QString::fromLatin1(kNotInstalled), QString());
         recordFailure("installer.unknown");
         return;
     }
@@ -621,8 +652,7 @@ void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersio
         // The release folder does not carry the release the row names (for example the row was updated
         // before the folder was). Nothing was applied; it is an ordinary failed attempt.
         qCWarning(seathubUpdates) << "the release folder carries" << resolvedVersion << "but the row names" << offered;
-        finishWithError(QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."),
-                        QString());
+        finishWithError(QString::fromLatin1(kNotTheListedRelease), QString());
         recordFailure("installer.unknown");
         return;
     }
@@ -634,8 +664,7 @@ void UpdateFeedClient::onDownloadFinished(bool ok, const QString& resolvedVersio
     const QString stagedPackage = resolvedPackageSha256.trimmed();
     if (stagedPackage.isEmpty() || stagedPackage.compare(m_expectedSha256, Qt::CaseInsensitive) != 0) {
         qCWarning(seathubUpdates) << "the downloaded package does not match the signed row for" << offered;
-        finishWithError(QStringLiteral("The update on the server isn't the release it listed. Try again in a moment."),
-                        QString());
+        finishWithError(QString::fromLatin1(kNotTheListedRelease), QString());
         recordFailure("installer.unknown");
         return;
     }
@@ -675,7 +704,7 @@ bool UpdateFeedClient::installDownloaded()
     // Durable BEFORE the hand-off. Refuse it if its pending marker cannot be saved.
     if (!m_retry.target.isEmpty() && !m_retry.save(m_retryStatePath)) {
         m_retry.launched = false;
-        setFailure(SeatHubFailure::local(QStringLiteral("The installer couldn't be started.")).toVariantMap());
+        setFailure(SeatHubFailure::local(QString::fromLatin1(kInstallerDidNotStart)).toVariantMap());
         setState(QString::fromLatin1(kStateFailed)); return false;
     }
     QString error;
@@ -683,7 +712,7 @@ bool UpdateFeedClient::installDownloaded()
         // Nothing changed: the running version is intact and keeps running. The modal shows why it
         // stopped, and the failure is one attempt under the bounded retry (a manual press is free).
         qCWarning(seathubUpdates) << "Velopack did not take the update:" << error;
-        setFailure(SeatHubFailure::local(QStringLiteral("The installer couldn't be started.")).toVariantMap());
+        setFailure(SeatHubFailure::local(QString::fromLatin1(kInstallerDidNotStart)).toVariantMap());
         setState(QString::fromLatin1(kStateFailed));
         recordFailure("installer.unknown");
         return false;

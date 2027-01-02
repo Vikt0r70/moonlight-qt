@@ -33,6 +33,8 @@
 #include <QTemporaryDir>
 #include <QVector>
 
+#include <functional>
+
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
 
@@ -41,6 +43,14 @@
 
 #ifdef _WIN32
 #include <windows.h>
+
+// The same Common Controls 6 manifest the setup program carries (main.cpp), so the controls in the
+// pictures are the ones the setup window draws.
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' " \
+                        "version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' " \
+                        "language='*'\"")
+
+#include "native_picture.h"
 #endif
 
 using reporting_consent_store::Record;
@@ -289,7 +299,7 @@ VOID CALLBACK driveTick(HWND, UINT, UINT_PTR, DWORD)
         SendMessageW(box, BM_CLICK, 0, 0);
     }
     d.boxAfter = SendMessageW(box, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    d.warningAfter = IsWindowVisible(GetDlgItem(notice, ids::kIdWarnEn)) != FALSE;
+    d.warningAfter = IsWindowVisible(GetDlgItem(notice, ids::kIdWarn)) != FALSE;
     if (d.close) {
         SendMessageW(notice, WM_CLOSE, 0, 0);
     } else {
@@ -314,6 +324,94 @@ auto withCustomer(NoticeDrive* drive, Show show)
     return result;
 }
 
+// ---- Step driver for the look tests (10-08) ------------------------------------------------------
+// Tab, Enter and Esc must pass the window's own message loop, so the driver posts keys with
+// PostMessageW and acts on later timer ticks (20 ms apart), one step per tick.
+
+using TickFn = std::function<void(HWND, int)>;
+
+TickFn* g_tickFn = nullptr;
+int g_tickIndex = 0;
+int g_tickWaits = 0;
+
+VOID CALLBACK stepTick(HWND, UINT, UINT_PTR, DWORD)
+{
+    HWND notice = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), findNotice, reinterpret_cast<LPARAM>(&notice));
+    if (!notice) {
+        if (++g_tickWaits > 250) {
+            PostQuitMessage(0);
+        }
+        return;
+    }
+    if (g_tickFn) {
+        (*g_tickFn)(notice, g_tickIndex++);
+    }
+}
+
+template <typename Show>
+auto withSteps(TickFn tick, Show show)
+{
+    g_tickFn = &tick;
+    g_tickIndex = 0;
+    g_tickWaits = 0;
+    const UINT_PTR timer = SetTimer(nullptr, 0, 20, stepTick);
+    auto result = show();
+    KillTimer(nullptr, timer);
+    MSG quit;
+    while (PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+    }
+    g_tickFn = nullptr;
+    return result;
+}
+
+QString noticeTitle(HWND notice)
+{
+    wchar_t title[256] = {};
+    GetWindowTextW(notice, title, 256);
+    return QString::fromWCharArray(title);
+}
+
+// Works for the window text of every control here, including the RichEdit notice box.
+QString controlText(HWND control)
+{
+    if (!control) {
+        return {};
+    }
+    wchar_t text[8192] = {};
+    SendMessageW(control, WM_GETTEXT, 8192, reinterpret_cast<LPARAM>(text));
+    return QString::fromWCharArray(text);
+}
+
+int focusedId(HWND notice)
+{
+    HWND focused = GetFocus();
+    return focused && IsChild(notice, focused) ? GetDlgCtrlID(focused) : 0;
+}
+
+bool hasArabic(const QString& text)
+{
+    for (const QChar c : text) {
+        if (c.unicode() >= 0x0600 && c.unicode() <= 0x06FF) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The setup window as main.cpp builds it: ticked by default, Install and Cancel, the two notice
+// paragraphs in the box.
+window::Spec setupSpec(std::wstring* notice)
+{
+    *notice = std::wstring(window::strings::kNoticeEn) + L"\r\n\r\n" + window::strings::kNoticeAr;
+    window::Spec spec = window::strings::baseSpec(true);
+    spec.noticeText = notice->c_str();
+    spec.primary = L"Install";
+    spec.hasCancel = true;
+    spec.cancel = L"Cancel";
+    return spec;
+}
+
 // Test-local, clearly synthetic: the real package ships notice version one and no change list.
 const wchar_t* const kSyntheticChanges[] = { L"Synthetic change one", L"Synthetic change two" };
 constexpr int kSyntheticChangeCount = 2;
@@ -322,9 +420,7 @@ void checkRenderedChangeList(const NoticeDrive& drive)
 {
     QVERIFY2(drive.seen, "the notice window never opened");
     QVERIFY2(drive.headingDrawn, "a nonempty change list must draw the What changed heading");
-    QCOMPARE(drive.heading,
-             QStringLiteral("What changed  /  ")
-                 + QString::fromWCharArray(window::strings::baseSpec(true).changesHeading.ar));
+    QCOMPARE(drive.heading, QStringLiteral("What changed"));
     const QString bullet = QString(QChar(0x2022)) + QLatin1Char(' ');
     QCOMPARE(drive.items.split(QStringLiteral("\r\n"), Qt::SkipEmptyParts),
              (QStringList{ bullet + QStringLiteral("Synthetic change one"),
@@ -550,7 +646,7 @@ private slots:
         spec.noticeText = notice.c_str();
         spec.changes = kSyntheticChanges;
         spec.changeCount = kSyntheticChangeCount;
-        spec.primary = { L"OK", L"OK" };
+        spec.primary = L"Continue";
 
         NoticeDrive drive;
         drive.flipBox = flipBox;
@@ -618,6 +714,310 @@ private slots:
         QVERIFY(saved.recorded);
         QVERIFY(!saved.send);
         QCOMPARE(saved.noticeVersion, reporting_consent_store::kCurrentNoticeVersion);
+#else
+        QSKIP("the notice window is Windows-only");
+#endif
+    }
+
+    // ---- 10-08: the native setup window in the new look -----------------------------------------
+
+    // The window the setup file opens: 540 wide inside, title RentaPC setup, the notice box 220
+    // high, the words English only, the icon set, focus on Install and the Tab order box, link,
+    // Cancel, Install. It saves i1-first (ticked) and i1-unticked (box unticked, warning shown).
+    void theSetupWindowIsTheDrawnOne()
+    {
+#ifdef _WIN32
+        std::wstring notice;
+        const window::Spec spec = setupSpec(&notice);
+
+        int clientWidth = 0;
+        int noticeHeight = 0;
+        QString title;
+        QString checkLabel, linkLabel, installLabel, cancelLabel;
+        int focusFirst = 0;
+        bool iconBig = false;
+        bool iconSmall = false;
+        bool pictureFirst = false;
+        bool pictureUnticked = false;
+        bool warningWhileTicked = true;
+        bool warningWhileUnticked = false;
+        bool boxUnticked = false;
+        QStringList tabOrder;
+
+        const window::Result result = withSteps([&](HWND w, int tick) {
+            if (tick == 0) {
+                RECT client = {};
+                GetClientRect(w, &client);
+                clientWidth = client.right - client.left;
+                title = noticeTitle(w);
+                HWND box = GetDlgItem(w, ids::kIdNotice);
+                RECT boxRect = {};
+                GetWindowRect(box, &boxRect);
+                noticeHeight = boxRect.bottom - boxRect.top;
+                checkLabel = controlText(GetDlgItem(w, ids::kIdCheck));
+                linkLabel = controlText(GetDlgItem(w, ids::kIdLink));
+                installLabel = controlText(GetDlgItem(w, IDOK));
+                cancelLabel = controlText(GetDlgItem(w, IDCANCEL));
+                iconBig = SendMessageW(w, WM_GETICON, ICON_BIG, 0) != 0;
+                iconSmall = SendMessageW(w, WM_GETICON, ICON_SMALL, 0) != 0;
+                focusFirst = focusedId(w);
+                warningWhileTicked = IsWindowVisible(GetDlgItem(w, ids::kIdWarn)) != FALSE;
+                pictureFirst = saveNativePicture(w, QStringLiteral("i1-first"));
+                SendMessageW(GetDlgItem(w, ids::kIdCheck), BM_CLICK, 0, 0); // untick for the second picture
+            } else if (tick == 1) {
+                boxUnticked = SendMessageW(GetDlgItem(w, ids::kIdCheck), BM_GETCHECK, 0, 0) == BST_UNCHECKED;
+                warningWhileUnticked = IsWindowVisible(GetDlgItem(w, ids::kIdWarn)) != FALSE;
+                pictureUnticked = saveNativePicture(w, QStringLiteral("i1-unticked"));
+                SendMessageW(GetDlgItem(w, ids::kIdCheck), BM_CLICK, 0, 0); // tick it back
+                HWND focused = GetFocus();
+                PostMessageW(focused ? focused : w, WM_KEYDOWN, VK_TAB, 0);
+            } else if (tick >= 2 && tick <= 5) {
+                tabOrder.append(QString::number(focusedId(w)));
+                if (tick < 5) {
+                    HWND focused = GetFocus();
+                    PostMessageW(focused ? focused : w, WM_KEYDOWN, VK_TAB, 0);
+                } else {
+                    SendMessageW(w, WM_CLOSE, 0, 0);
+                }
+            }
+        }, [&] { return window::show(spec); });
+
+        QVERIFY(!result.answered);
+        QCOMPARE(clientWidth, 540);
+        QCOMPARE(title, QStringLiteral("RentaPC setup"));
+        QCOMPARE(noticeHeight, 220);
+        QCOMPARE(checkLabel, QStringLiteral("send crash reports, logs and session evidence"));
+        QCOMPARE(linkLabel, QStringLiteral("What we collect ") + QChar(0x2197));
+        QCOMPARE(installLabel, QStringLiteral("Install"));
+        QCOMPARE(cancelLabel, QStringLiteral("Cancel"));
+        QCOMPARE(focusFirst, static_cast<int>(IDOK));
+        QVERIFY2(iconBig, "the window has no large icon (bootstrapper.rc 1 ICON, or RC_ICONS)");
+        QVERIFY2(iconSmall, "the window has no small icon");
+        QVERIFY2(pictureFirst, "the first setup picture was not saved");
+        QVERIFY2(pictureUnticked, "the unticked setup picture was not saved");
+        QVERIFY2(!warningWhileTicked, "the warning must not show while the box is ticked");
+        QVERIFY2(boxUnticked, "clicking the box must untick it");
+        QVERIFY2(warningWhileUnticked, "the warning must show while the box is unticked");
+        QCOMPARE(tabOrder.join(QLatin1Char(',')),
+                 QStringLiteral("%1,%2,%3,%4")
+                     .arg(ids::kIdCheck)
+                     .arg(ids::kIdLink)
+                     .arg(IDCANCEL)
+                     .arg(IDOK));
+#else
+        QSKIP("the notice window is Windows-only");
+#endif
+    }
+
+    // Arabic letters appear in the notice box only, and the notice's Arabic paragraph is right to
+    // left (PFE_RTLPARA).
+    void onlyTheNoticeHasArabic()
+    {
+#ifdef _WIN32
+        std::wstring notice;
+        const window::Spec spec = setupSpec(&notice);
+
+        bool checked = false;
+        QString title;
+        QStringList arabicOutside;
+        bool noticeHasArabic = false;
+        bool arabicFound = false;
+        bool arabicRtl = false;
+        bool englishFound = false;
+        bool englishRtl = true;
+
+        const auto paragraphRtl = [](HWND box, const std::wstring& needle, bool* found) {
+            FINDTEXTEXW find = {};
+            find.chrg.cpMin = 0;
+            find.chrg.cpMax = -1;
+            find.lpstrText = needle.c_str();
+            const LRESULT at = SendMessageW(box, EM_FINDTEXTEXW, FR_DOWN, reinterpret_cast<LPARAM>(&find));
+            *found = at >= 0;
+            if (at < 0) {
+                return false;
+            }
+            CHARRANGE range = { find.chrgText.cpMin, find.chrgText.cpMin + 1 };
+            SendMessageW(box, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
+            PARAFORMAT format = {};
+            format.cbSize = sizeof(format);
+            SendMessageW(box, EM_GETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&format));
+            return (format.dwMask & PFM_RTLPARA) != 0 && (format.wEffects & PFE_RTLPARA) != 0;
+        };
+
+        const window::Result result = withSteps([&](HWND w, int tick) {
+            if (tick != 0) {
+                return;
+            }
+            checked = true;
+            title = noticeTitle(w);
+            HWND box = GetDlgItem(w, ids::kIdNotice);
+            for (HWND child = GetWindow(w, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+                if (child == box) {
+                    continue;
+                }
+                const QString text = controlText(child);
+                if (hasArabic(text)) {
+                    arabicOutside.append(text);
+                }
+            }
+            const QString boxText = controlText(box);
+            noticeHasArabic = hasArabic(boxText);
+
+            std::wstring arabicNeedle;
+            for (const wchar_t c : notice) {
+                if (c >= 0x0600 && c <= 0x06FF) {
+                    arabicNeedle.push_back(c);
+                    if (arabicNeedle.size() == 4) {
+                        break;
+                    }
+                }
+            }
+            arabicRtl = paragraphRtl(box, arabicNeedle, &arabicFound);
+            englishRtl = paragraphRtl(box, L"To fix", &englishFound);
+            SendMessageW(w, WM_CLOSE, 0, 0);
+        }, [&] { return window::show(spec); });
+
+        QVERIFY(checked);
+        QVERIFY(!result.answered);
+        QVERIFY2(!hasArabic(title), "the window title must not hold Arabic");
+        QVERIFY2(arabicOutside.isEmpty(),
+                 qPrintable(QStringLiteral("Arabic outside the notice box: ") + arabicOutside.join(QStringLiteral(" | "))));
+        QVERIFY2(noticeHasArabic, "the notice box must hold the Arabic notice");
+        QVERIFY2(arabicFound, "the Arabic paragraph was not found in the notice box");
+        QVERIFY2(arabicRtl, "the Arabic paragraph of the notice must be right to left (PFE_RTLPARA)");
+        QVERIFY2(englishFound, "the English paragraph was not found in the notice box");
+        QVERIFY2(!englishRtl, "the English paragraph of the notice must not be right to left");
+#else
+        QSKIP("the notice window is Windows-only");
+#endif
+    }
+
+    // Enter on Cancel answers nothing, and so do Esc and the close cross: nothing is installed.
+    void enterOnCancelInstallsNothing()
+    {
+#ifdef _WIN32
+        std::wstring notice;
+        const window::Spec spec = setupSpec(&notice);
+
+        bool sentEnter = false;
+        const window::Result enterResult = withSteps([&](HWND w, int tick) {
+            if (tick == 0) {
+                HWND cancel = GetDlgItem(w, IDCANCEL);
+                SetFocus(cancel);
+                PostMessageW(cancel, WM_KEYDOWN, VK_RETURN, 0);
+                sentEnter = true;
+            }
+        }, [&] { return window::show(spec); });
+        QVERIFY(sentEnter);
+        QVERIFY2(!enterResult.answered, "Enter on Cancel must not answer");
+
+        bool sentEscape = false;
+        const window::Result escapeResult = withSteps([&](HWND w, int tick) {
+            if (tick == 0) {
+                SetFocus(GetDlgItem(w, IDOK));
+                PostMessageW(w, WM_KEYDOWN, VK_ESCAPE, 0);
+                sentEscape = true;
+            }
+        }, [&] { return window::show(spec); });
+        QVERIFY(sentEscape);
+        QVERIFY2(!escapeResult.answered, "Esc must not answer");
+
+        bool sentClose = false;
+        const window::Result closeResult = withSteps([&](HWND w, int tick) {
+            if (tick == 0) {
+                SendMessageW(w, WM_CLOSE, 0, 0);
+                sentClose = true;
+            }
+        }, [&] { return window::show(spec); });
+        QVERIFY(sentClose);
+        QVERIFY2(!closeResult.answered, "the close cross must not answer");
+#else
+        QSKIP("the notice window is Windows-only");
+#endif
+    }
+
+    // Enter on the tick box, or on the notice, installs with the box as it stands; the tick box is
+    // not toggled by Enter.
+    void enterOnTheTickBoxInstalls()
+    {
+#ifdef _WIN32
+        std::wstring notice;
+        const window::Spec spec = setupSpec(&notice);
+
+        bool sentBox = false;
+        const window::Result boxResult = withSteps([&](HWND w, int tick) {
+            if (tick == 0) {
+                HWND box = GetDlgItem(w, ids::kIdCheck);
+                SetFocus(box);
+                PostMessageW(box, WM_KEYDOWN, VK_RETURN, 0);
+                sentBox = true;
+            }
+        }, [&] { return window::show(spec); });
+        QVERIFY(sentBox);
+        QVERIFY2(boxResult.answered, "Enter on the tick box must answer");
+        QVERIFY2(boxResult.send, "Enter on the tick box must leave the box ticked");
+
+        bool sentNotice = false;
+        const window::Result noticeResult = withSteps([&](HWND w, int tick) {
+            if (tick == 0) {
+                HWND box = GetDlgItem(w, ids::kIdNotice);
+                SetFocus(box);
+                PostMessageW(box, WM_KEYDOWN, VK_RETURN, 0);
+                sentNotice = true;
+            }
+        }, [&] { return window::show(spec); });
+        QVERIFY(sentNotice);
+        QVERIFY2(noticeResult.answered, "Enter on the notice must answer");
+        QVERIFY2(noticeResult.send, "Enter on the notice must keep the box ticked");
+#else
+        QSKIP("the notice window is Windows-only");
+#endif
+    }
+
+    // The in-app repeat notice: What changed, the list, one button Continue, focused. Saves i1-again.
+    void theRepeatNoticeContinues()
+    {
+#ifdef _WIN32
+        QVERIFY(reporting_consent_store::write(false, 0));
+        ReportingConsent::loadFromStore();
+
+        bool seen = false;
+        bool headingDrawn = false;
+        QString heading, items, okText;
+        bool hasCancel = true;
+        int focusId = 0;
+        bool picture = false;
+
+        const bool answered = withSteps([&](HWND w, int tick) {
+            if (tick != 0) {
+                return;
+            }
+            seen = true;
+            headingDrawn = GetDlgItem(w, ids::kIdChangesHead) != nullptr;
+            heading = childText(w, ids::kIdChangesHead);
+            items = childText(w, ids::kIdChanges);
+            okText = childText(w, IDOK);
+            hasCancel = GetDlgItem(w, IDCANCEL) != nullptr;
+            focusId = focusedId(w);
+            picture = saveNativePicture(w, QStringLiteral("i1-again"));
+            SendMessageW(w, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+        }, [&] { return ReportingConsent::askAtStartup(kSyntheticChanges, kSyntheticChangeCount); });
+
+        QVERIFY(seen);
+        QVERIFY2(headingDrawn, "the repeat notice must draw the What changed heading");
+        QCOMPARE(heading, QStringLiteral("What changed"));
+        const QString bullet = QString(QChar(0x2022)) + QLatin1Char(' ');
+        QCOMPARE(items.split(QStringLiteral("\r\n"), Qt::SkipEmptyParts),
+                 (QStringList{ bullet + QStringLiteral("Synthetic change one"),
+                               bullet + QStringLiteral("Synthetic change two") }));
+        QCOMPARE(okText, QStringLiteral("Continue"));
+        QVERIFY2(!hasCancel, "the repeat notice has one button, Continue");
+        QCOMPARE(focusId, static_cast<int>(IDOK));
+        QVERIFY2(picture, "the repeat notice picture was not saved");
+        QVERIFY(answered);
+        const Record saved = reporting_consent_store::read();
+        QVERIFY(saved.recorded);
+        QVERIFY(!saved.send);
 #else
         QSKIP("the notice window is Windows-only");
 #endif
@@ -692,6 +1092,44 @@ private slots:
         SeatHubTelemetry::deleteCache();
     }
 
+    // 10-08 Task 3: the written offer shipped in licenses\ names the exact commit the build came
+    // from. WRITTEN-OFFER.txt carries the placeholder @COMMIT@ and no branch or pins.yaml, and
+    // build-seathub.ps1 fills the placeholder with `git rev-parse HEAD` and refuses a bad result.
+    void theSourceOfferNamesTheBuiltCommit()
+    {
+        const QString root = forkRoot();
+        QVERIFY2(!root.isEmpty(), "installer/bootstrapper/bootstrapper.rc not found above the test exe");
+        const QString offerRel = QStringLiteral("installer/WRITTEN-OFFER.txt");
+        const QString buildRel = QStringLiteral("scripts/build-seathub.ps1");
+
+        QString offer, build;
+        QVERIFY2(readText(root, offerRel, &offer), "cannot read installer/WRITTEN-OFFER.txt");
+        QVERIFY2(readText(root, buildRel, &build), "cannot read scripts/build-seathub.ps1");
+
+        QVERIFY2(offer.contains(QStringLiteral("https://github.com/Vikt0r70/moonlight-qt/tree/@COMMIT@")),
+                 "WRITTEN-OFFER.txt must give the source address with @COMMIT@ in place of the commit");
+        QVERIFY2(!offer.contains(QStringLiteral("seathub/main")),
+                 "WRITTEN-OFFER.txt must not name the branch seathub/main");
+        QVERIFY2(!offer.contains(QStringLiteral("pins.yaml")),
+                 "WRITTEN-OFFER.txt must not point at pins.yaml");
+        QVERIFY2(offer.contains(QStringLiteral(
+                     "The address above names the exact revision this program was built from.")),
+                 "WRITTEN-OFFER.txt must say the address names the revision the program was built from");
+
+        QVERIFY2(build.contains(QStringLiteral("installer\\WRITTEN-OFFER.txt")),
+                 "build-seathub.ps1 must read the written offer");
+        QVERIFY2(build.contains(QStringLiteral("rev-parse HEAD")),
+                 "build-seathub.ps1 must read the built commit with git rev-parse HEAD");
+        QVERIFY2(build.contains(QStringLiteral("'^[0-9a-f]{40}$'")),
+                 "build-seathub.ps1 must refuse a commit that is not 40 hex digits");
+        QVERIFY2(build.contains(QStringLiteral(".Replace('@COMMIT@', $builtCommit)")),
+                 "build-seathub.ps1 must replace @COMMIT@ with the built commit");
+        QVERIFY2(build.contains(QStringLiteral("Contains('@COMMIT@')")) && build.contains(QStringLiteral("throw")),
+                 "build-seathub.ps1 must refuse an offer that still holds @COMMIT@");
+        QVERIFY2(build.contains(QStringLiteral("WriteAllText((Join-Path $licensesDir 'WRITTEN-OFFER.txt')")),
+                 "build-seathub.ps1 must write the filled offer into licenses\\");
+    }
+
     // T083: every user-visible string of the RentaPC setup file (version-resource fields, window
     // copy, error dialogs) matches the approved copy, and docs/bootstrapper-visible-audit.md lists
     // each one. A new or edited literal that the matrix does not know fails here.
@@ -759,6 +1197,7 @@ private slots:
 
         // ---- Version resource: every field, pinned here and listed in the matrix. ----
         const QStringList approvedRc = {
+            QStringLiteral("1 ICON \"../../app/seathub.ico\""),
             QStringLiteral("101 RCDATA \"../PRIVACY-NOTICE.txt\""),
             QStringLiteral("102 RCDATA \"inner-setup.bin\""),
             QStringLiteral("FILEVERSION RENTAPC_VER_NUMBERS"),
@@ -784,7 +1223,7 @@ private slots:
             QVERIFY2(hasRow("line", rcRel, approved), qPrintable(QStringLiteral("matrix lacks rc line: ") + approved));
         }
         static const QRegularExpression rcVisible(
-            QStringLiteral("^(VALUE |BLOCK |FILEVERSION|PRODUCTVERSION|\\d+ RCDATA)"));
+            QStringLiteral("^(VALUE |BLOCK |FILEVERSION|PRODUCTVERSION|\\d+ RCDATA|\\d+ ICON)"));
         for (const QString& line : rcLines) {
             if (rcVisible.match(line).hasMatch()) {
                 QVERIFY2(hasRow("line", rcRel, line), qPrintable(QStringLiteral("rc line not in the matrix: ") + line));
@@ -847,10 +1286,12 @@ private slots:
         boxRows.sort();
         QCOMPARE(boxRows, calls);
         const QStringList approvedBoxes = {
-            QStringLiteral("RentaPC setup") + QChar(0x1f) + QStringLiteral("RentaPC setup could not unpack its installer."),
-            QStringLiteral("RentaPC setup") + QChar(0x1f) + QStringLiteral("RentaPC setup could not start its installer."),
             QStringLiteral("RentaPC setup") + QChar(0x1f)
-                + QStringLiteral("RentaPC setup could not save your choice, so it did not install."),
+                + QStringLiteral("Setup couldn't unpack its files, so free some disk space and run it again."),
+            QStringLiteral("RentaPC setup") + QChar(0x1f)
+                + QStringLiteral("Setup couldn't start its installer, so run it again."),
+            QStringLiteral("RentaPC setup") + QChar(0x1f)
+                + QStringLiteral("Setup couldn't save your choice and installed nothing, so run it again."),
         };
         for (const QString& box : approvedBoxes) {
             QVERIFY2(calls.contains(box), qPrintable(QStringLiteral("approved error dialog missing from main.cpp: ") + box));
@@ -885,13 +1326,47 @@ private slots:
             }
         }
 
+        // ---- Every library load in the two window sources names System32 only (10-08). ----
+        for (auto s = scans.constBegin(); s != scans.constEnd(); ++s) {
+            const QString& code = s.value()->code;
+            static const QRegularExpression loadCall(QStringLiteral("\\bLoadLibrary[A-Za-z]*\\s*\\("));
+            auto m = loadCall.globalMatch(code);
+            int loads = 0;
+            while (m.hasNext()) {
+                const auto hit = m.next();
+                int depth = 0;
+                int end = hit.capturedEnd() - 1;
+                for (; end < code.size(); ++end) {
+                    if (code[end] == QLatin1Char('(')) {
+                        ++depth;
+                    } else if (code[end] == QLatin1Char(')')) {
+                        --depth;
+                        if (depth == 0) {
+                            ++end;
+                            break;
+                        }
+                    }
+                }
+                const QString call = code.mid(hit.capturedStart(), end - hit.capturedStart());
+                QVERIFY2(call.contains(QStringLiteral("LOAD_LIBRARY_SEARCH_SYSTEM32")),
+                         qPrintable(s.key()
+                                    + QStringLiteral(": library load without LOAD_LIBRARY_SEARCH_SYSTEM32: ")
+                                    + call));
+                ++loads;
+            }
+            if (s.key() == storeRel) {
+                QVERIFY2(loads > 0, "the store header must load its system libraries itself");
+            }
+        }
+
         // ---- Approved ASCII window copy, pinned here so the matrix is never the only authority. ----
         const QStringList approvedWindow = {
             QStringLiteral("send crash reports, logs and session evidence"),
             QStringLiteral("We can't give proper support for errors with this turned off."),
-            QStringLiteral("What we collect"),
+            QStringLiteral("What we collect \\u2197"),
             QStringLiteral("What changed"),
             QStringLiteral("https://rentapc.online/data-collection"),
+            QStringLiteral("Beta"),
         };
         QSet<QString> storeHave;
         for (const AuditLiteral& lit : storeScan.literals) {
@@ -903,9 +1378,9 @@ private slots:
         }
         bool titleFound = false;
         for (const QString& raw : storeHave) {
-            titleFound = titleFound || raw.startsWith(QStringLiteral("RentaPC setup  /  "));
+            titleFound = titleFound || raw == QStringLiteral("RentaPC setup");
         }
-        QVERIFY2(titleFound, "window title must start with \"RentaPC setup  /  \" (copy.md Setup window)");
+        QVERIFY2(titleFound, "window title must be \"RentaPC setup\" (copy.md P-192)");
         QSet<QString> mainHave;
         for (const AuditLiteral& lit : mainScan.literals) {
             mainHave.insert(lit.raw);
