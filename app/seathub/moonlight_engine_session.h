@@ -121,6 +121,7 @@ public:
     /// session ACTIVE while no frame has arrived locally. The charge is real, so the question draws
     /// the active-stream cost line even though `connectionStarted` never fired.
     bool requestEndChoiceConfirmedActive(QWindow* owner = nullptr) override;
+    bool requestEndChoiceAgain(QWindow* owner, const EndChoiceAnswer& first) override;
     void stopAfterEndDispatched() override;
     bool endQuestionOpenAtRunEnd() const override { return m_questionOpenAtRunEnd; }
     bool publishOverlaySurface(SDL_Surface* surface) override;
@@ -160,9 +161,11 @@ private:
     /// synthesised quit keystroke.
     bool pushQuit();
 
-    /// 08-09 (H11): the one body behind both public routes. `activeStream` is the confirmed-stream
-    /// context the caller knows and is the only thing that selects the cost line.
-    bool requestEndChoiceWithContext(QWindow* owner, bool activeStream);
+    /// 08-09 (H11): the one body behind the public routes. `activeStream` is the confirmed-stream
+    /// context the caller knows and is the only thing that selects the cost line. `first` is the
+    /// customer's first answer when they are asked a second time, and null otherwise.
+    bool requestEndChoiceWithContext(QWindow* owner, bool activeStream,
+                                     const EndChoiceAnswer* first = nullptr);
 
     PairedHostPtr m_host;
     Session* m_engine = nullptr;

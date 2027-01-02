@@ -1351,6 +1351,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
     // dismissed before any per-attempt flag is cleared. Nothing from it may bleed into this Play.
     seathub::dismissEndChoice();
     setAttachedSessionEnded(false);
+    m_rentalOverByServer = false;
     setRenterPaired(false);
     // 3.68.0/ADR-0212 item 2: a new attempt starts with no server Cancel-minimum fact.
     setCancelMinimumAppliesState(false, false);
@@ -1645,6 +1646,7 @@ void SeatHubClient::setAttachedSession(const QString& sessionId)
     }
     if (sessionId.isEmpty()) {
         m_sessionEnded = false;
+        m_rentalOverByServer = false;
         // 04-29 (D1): with no session attached there is no cancelled attempt for Play to skip.
         m_attemptEndedByCancel = false;
         // H13: the ACTIVE terms belonged to that attached attempt.
@@ -2258,6 +2260,15 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
             }
         }
         m_activeTermsLatched = true;
+        // The second question starts with the first answer, read before it is dropped below. A kept
+        // record sent from the waiting release has no answer here and meant `Cancel my session`.
+        if (m_endChoiceHas) {
+            m_endReaskFirst = EndChoiceAnswer{m_endChoiceHold, m_endChoiceHoldMinutes, false};
+        } else if (delivery == EndDelivery::WaitingRelease) {
+            m_endReaskFirst = EndChoiceAnswer{false, -1, false};
+        } else {
+            m_endReaskFirst = EndChoiceAnswer{true, 10, false};
+        }
         // The refused intent is not this attempt's answer: a fresh second answer is.
         m_endChoiceHas = false;
         m_endChoiceHold = false;
@@ -2269,7 +2280,8 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
         m_teardownGuard.reset();
         m_endDispatchedForAttempt = false;
         setRetryBusy(false);
-        if (!newerActive) {
+        // A rental that ended before this refusal arrived has nothing left to ask about.
+        if (!newerActive && !m_rentalOverByServer) {
             scheduleEndReask();
         }
         return;
@@ -4264,7 +4276,16 @@ bool SeatHubClient::requestEndChoice(QWindow* owner)
     return askEndChoice(owner, false);
 }
 
-bool SeatHubClient::askEndChoice(QWindow* owner, bool serverConfirmedActive)
+void SeatHubClient::askEndAgain(QWindow* owner, const EndChoiceAnswer& first)
+{
+    m_endReaskFirst = first;
+    askEndChoice(owner, true, &first);
+    // Which question this opened; 0 when none could open.
+    m_endReaskNumber = seathub::endChoiceNumber();
+}
+
+bool SeatHubClient::askEndChoice(QWindow* owner, bool serverConfirmedActive,
+                                 const EndChoiceAnswer* first)
 {
     // CUST-22: the one route for every deliberate exit. Before a control-plane session exists (the
     // local tracer) there is no End to carry a choice, so the plain local end is correct. While
@@ -4298,18 +4319,20 @@ bool SeatHubClient::askEndChoice(QWindow* owner, bool serverConfirmedActive)
         // own ACTIVE word (CancelLostToActive, or a guarded 409 latched for this attempt) overrides
         // it, because then the stream's minimum really does apply even while this client is still
         // connecting.
-        const bool asked = activeTerms ? engine->requestEndChoiceConfirmedActive(window)
-                                       : engine->requestEndChoice(window);
+        // A second asking always follows the server's own ACTIVE word.
+        const bool asked = first         ? engine->requestEndChoiceAgain(window, *first)
+                           : activeTerms ? engine->requestEndChoiceConfirmedActive(window)
+                                         : engine->requestEndChoice(window);
         if (asked) {
             return true;
         }
     }
     // The engine adapter does not exist yet (pairing/prep) or cannot ask: the same dialog, owned by
     // the visible Qt window. Its definition still lives in the adapter.
-    return seathub::showEndChoiceOnQtOwner(window, m_streamStarted || activeTerms,
-                                           [this](const EndChoiceAnswer& answer) {
-                                               handleEndChoiceAnswered(answer);
-                                           });
+    return seathub::showEndChoiceOnQtOwner(
+        window, m_streamStarted || activeTerms,
+        [this](const EndChoiceAnswer& answer) { handleEndChoiceAnswered(answer); },
+        first ? *first : EndChoiceAnswer{true, 10, false});
 }
 
 void SeatHubClient::scheduleEndReask()
@@ -4342,7 +4365,9 @@ void SeatHubClient::requestDeferredEndReask()
     m_endStopRequested = false;
     m_endDelivery = EndDelivery::Active;
     m_teardownGuard.reset();
-    askEndChoice(m_hostWindow, true);
+    // A copy: `askEndAgain()` writes the member.
+    const EndChoiceAnswer first = m_endReaskFirst;
+    askEndAgain(m_hostWindow, first);
 }
 
 bool SeatHubClient::requestShellClose(QWindow* owner)
@@ -4764,7 +4789,8 @@ void SeatHubClient::applyStrictCancelAnswer(QWindow* owner, const QString& sessi
             // draw the stream's cost line. It opens BEFORE the engine is built and
             // started, because starting the engine blocks this thread. An End question
             // that cannot open does not drop the kept result.
-            askEndChoice(owner, true);
+            // The customer had pressed Cancel, so the question starts on `Cancel my session`.
+            askEndAgain(owner, EndChoiceAnswer{false, -1, false});
             // Apply the kept result through its own handlers, in the order the seam
             // sends them; each consumes the classification, so it is set again.
             if (kept.hasHost) {
@@ -4787,7 +4813,7 @@ void SeatHubClient::applyStrictCancelAnswer(QWindow* owner, const QString& sessi
         // 08-09 (H11): the server confirmed an ACTIVE stream, so this dialog must draw the
         // stream's cost line and a Hold answered here is a disclosed Hold. This is the one
         // route that does not wait for its own connectionStarted.
-        askEndChoice(owner, true);
+        askEndAgain(owner, EndChoiceAnswer{false, -1, false});
         return;
     }
     m_endOutbox.removeCancel(sessionId, m_accountId);
@@ -7595,6 +7621,7 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
     if (m_appState == QLatin1String(kStateReconnecting)
         && session.state == QLatin1String("ENDING")) {
         setAttachedSessionEnded(true);
+        m_rentalOverByServer = true;
         finishPlay(QStringLiteral("server_ended"), QStringLiteral("ok"), QStringLiteral("stream"));
         finishLostStream();
         return;
@@ -7629,6 +7656,7 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         // locally; teardown follows from `handleReadyForDeletion()`.
         if (session.id.isEmpty() || session.id == m_sessionId) {
             setAttachedSessionEnded(true);
+            m_rentalOverByServer = true;
             // 04-29 (D1): this frame ended the attempt while the customer's Cancel was in flight,
             // so it is that cancelled attempt ending. A later Play must not re-end it.
             if (cancelTapped) {

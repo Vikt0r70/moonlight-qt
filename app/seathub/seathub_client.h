@@ -1234,7 +1234,12 @@ private:
     /// word that this session is ACTIVE - what `CancelLostToActive` means - so the question draws the
     /// active-stream cost line even while this client is still connecting. False uses the local
     /// stream-start fact (`m_streamStarted`) alone.
-    bool askEndChoice(QWindow* owner, bool serverConfirmedActive);
+    /// `first` is set only on a second asking (`askEndAgain()`): the newly opened question starts
+    /// with it ticked.
+    bool askEndChoice(QWindow* owner, bool serverConfirmedActive,
+                      const EndChoiceAnswer* first = nullptr);
+    /// Asks the question a second time, starting with the customer's first answer `first`.
+    void askEndAgain(QWindow* owner, const EndChoiceAnswer& first);
     /// Marks this attempt as the customer's own quit before any report is built (ADR-0170: a
     /// deliberate End is never a failed one). Shared by `interrupt()` and the dialog answer.
     void markCustomerDeliberateEnd();
@@ -1836,6 +1841,8 @@ private:
     /// True once the control plane has reported `m_sessionId` terminal, or this client has started
     /// ending it. A late step for a session that is over (a handshake result, say) is dropped.
     bool m_sessionEnded = false;
+    /// Only the server's own word sets this; m_sessionEnded is also set by local start failures.
+    bool m_rentalOverByServer = false;
     /// 04-29 T2 (D1, T-04-84): this attempt ended because the customer's own Cancel was confirmed
     /// (the `/cancel` answer, or a terminal frame that arrived while that Cancel was in flight). Set
     /// by exactly those two setters and cleared by `beginSession()`, or when the attached session is
@@ -1902,6 +1909,10 @@ private:
     /// H13: the immutable route saved with this attempt's End intent.
     EndDelivery m_endDelivery = EndDelivery::Legacy;
     bool m_endReaskScheduled = false;
+    /// What the second question starts with ticked, and the number of the question it opened (0 for
+    /// none).
+    EndChoiceAnswer m_endReaskFirst{true, 10, false};
+    int m_endReaskNumber = 0;
     /// The exact intent handed to the current teardown, read back from disk after its durable
     /// write. A delayed answer retires only these bytes, so a newer confirmed record survives.
     EndOutbox::Entry m_sentEndEntry;

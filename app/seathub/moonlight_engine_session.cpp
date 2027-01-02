@@ -257,7 +257,13 @@ bool MoonlightEngineSession::requestEndChoiceConfirmedActive(QWindow* owner)
     return requestEndChoiceWithContext(owner, true);
 }
 
-bool MoonlightEngineSession::requestEndChoiceWithContext(QWindow* owner, bool activeStream)
+bool MoonlightEngineSession::requestEndChoiceAgain(QWindow* owner, const EndChoiceAnswer& first)
+{
+    return requestEndChoiceWithContext(owner, true, &first);
+}
+
+bool MoonlightEngineSession::requestEndChoiceWithContext(QWindow* owner, bool activeStream,
+                                                         const EndChoiceAnswer* first)
 {
     // CUST-22 / ADR-0176: one route for every deliberate exit. When the stream window exists the
     // question is over it, on the thread that owns it (this call is already marshalled there by the
@@ -269,14 +275,19 @@ bool MoonlightEngineSession::requestEndChoiceWithContext(QWindow* owner, bool ac
     // screen (monotone), so the server's ACTIVE word reaches the question even when this client's own
     // stream fact is still false. Short-cutting here would answer "open" while leaving the free deck
     // up.
-    if (seathub::EndChoiceDialog::requestOverStream(activeStream) == seathub::EndRequest::Opened) {
+    // `first` is set only when the customer is asked a second time.
+    const seathub::EndRequest request =
+        first == nullptr ? seathub::EndChoiceDialog::requestOverStream(activeStream)
+                         : seathub::EndChoiceDialog::requestOverStream(activeStream, *first);
+    if (request == seathub::EndRequest::Opened) {
         return true;
     }
     if (owner == nullptr) {
         return false;
     }
     return seathub::showEndChoiceOnQtOwner(
-        owner, activeStream, [this](const EndChoiceAnswer& answer) { emit endChoiceAnswered(answer); });
+        owner, activeStream, [this](const EndChoiceAnswer& answer) { emit endChoiceAnswered(answer); },
+        first == nullptr ? EndChoiceAnswer{true, 10, false} : *first);
 }
 
 void MoonlightEngineSession::openEndChoiceOverStream()
@@ -339,7 +350,6 @@ bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
                             const std::function<void(const EndChoiceAnswer&)>& answered,
                             const EndChoiceAnswer& first)
 {
-    Q_UNUSED(first);
     if (owner == nullptr) {
         return false;
     }
@@ -356,7 +366,8 @@ bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
                                          answer.activeTerms = EndChoiceDialog::chosenAnswerActiveStream();
                                          answered(answer);
                                      }
-                                 });
+                                 },
+                                 first);
 }
 #else
 // ADR-0176 decision 7: the question is Windows-only; elsewhere there is nothing to open.
@@ -369,7 +380,7 @@ bool showEndChoiceOnQtOwner(QWindow*, bool, const std::function<void(const EndCh
 
 int endChoiceNumber()
 {
-    return 0;
+    return EndChoiceDialog::openQuestionNumber();
 }
 
 void dismissEndChoice()

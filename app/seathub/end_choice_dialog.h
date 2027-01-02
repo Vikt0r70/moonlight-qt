@@ -304,6 +304,10 @@ struct State
     bool discardPress = false;
     EndChoiceLabels labels;
     EndChoiceDialog::Result result;
+    /// What the question starts with ticked: the customer's first answer on a second asking.
+    EndChoiceAnswer first{true, 10, false};
+    /// Which question this is, counted from 1.
+    int number = 0;
     EndChoice answered = EndChoice::None;
     bool closed = false;
     bool captureReleased = false;
@@ -321,6 +325,7 @@ struct State
 };
 
 inline State* g_state = nullptr;
+inline int g_questionCount = 0;
 // CR-06: the owner window (the stream) died while this question was still unanswered and open,
 // so Windows destroyed the popup with it before anyone read `isOpen()`. Explicit dismissals set
 // `State::closed` first and never set this.
@@ -415,6 +420,13 @@ inline bool snapshotCapture(State* st)
 /// engine's capture away (the engine holds the foreground while it sets capture post-decoder).
 inline void activateWindow(HWND hwnd, HWND focusTarget);
 
+/// The ticked one of `Hold my seat` and `Cancel my session`. Keyboard focus starts there, so it
+/// never starts on the option that is not ticked.
+inline HWND selectedOption(const State* st)
+{
+    return IsDlgButtonChecked(st->hwnd, kIdStop) == BST_CHECKED ? st->stop : st->hold;
+}
+
 /// Release what `snapshotCapture` found. Idempotent: only a recorded snapshot is applied, and it may
 /// run again when the stream is observed re-taking capture while the question is open (R7 F1); the
 /// first snapshot is never overwritten (mouse first, then keyboard - the order `setCaptureActive()`
@@ -429,7 +441,7 @@ inline void applyRelease(State* st)
     SDL_SetWindowKeyboardGrab(st->sdlWindow, SDL_FALSE);
     SDL_ShowCursor(SDL_ENABLE);
     if (st->hwnd && IsWindow(st->hwnd) && IsWindowVisible(st->hwnd)) {
-        activateWindow(st->hwnd, st->hold);
+        activateWindow(st->hwnd, selectedOption(st));
     }
 }
 
@@ -1017,10 +1029,14 @@ inline bool createChildren(State* st)
             return false;
         }
     }
-    CheckRadioButton(st->hwnd, kIdHold, kIdStop, kIdHold);
-    // `10 minutes` is ticked with `Hold my seat`, so the End body always carries a length
-    // (`docs/spec/copy.md` § In session).
-    CheckRadioButton(st->hwnd, kIdLength10, kIdLengthNoLimit, kIdLength10);
+    CheckRadioButton(st->hwnd, kIdHold, kIdStop, st->first.hold ? kIdHold : kIdStop);
+    // A length is always ticked, so the End body always carries one (`docs/spec/copy.md`
+    // § In session): the first answer's, and `10 minutes` when it named none.
+    const int length = st->first.holdMinutes == 30  ? kIdLength30
+                       : st->first.holdMinutes == 60 ? kIdLength60
+                       : st->first.holdMinutes == 0  ? kIdLengthNoLimit
+                                                     : kIdLength10;
+    CheckRadioButton(st->hwnd, kIdLength10, kIdLengthNoLimit, length);
     st->contentHeight = layoutChildren(st);
     return true;
 }
@@ -1055,7 +1071,7 @@ inline LRESULT CALLBACK dialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             return -1;
         }
         state->background = dialogBrush();
-        SetFocus(state->hold);
+        SetFocus(selectedOption(state));
         return 0;
     }
     case WM_DPICHANGED: {
@@ -1361,19 +1377,18 @@ inline void EndChoiceDialog::bringToFront()
         return;
     }
     SetWindowPos(st->hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    end_choice_detail::activateWindow(st->hwnd, st->hold);
+    end_choice_detail::activateWindow(st->hwnd, selectedOption(st));
 }
 
 inline int EndChoiceDialog::openQuestionNumber()
 {
-    return 0;
+    return end_choice_detail::g_state ? end_choice_detail::g_state->number : 0;
 }
 
 inline bool EndChoiceDialog::show(HWND owner, SDL_Window* sdlWindow, const EndChoiceLabels& labels,
                                   Result result, const EndChoiceAnswer& first)
 {
     using namespace end_choice_detail;
-    Q_UNUSED(first);
     if (g_state) {
         // H13: `WM_DESTROY` runs the answer sink before `WM_NCDESTROY` clears `g_state`. A State
         // already marked closed is not a usable question: report failure so the caller can defer
@@ -1402,6 +1417,8 @@ inline bool EndChoiceDialog::show(HWND owner, SDL_Window* sdlWindow, const EndCh
     st->sdlWindow = sdlWindow;
     st->labels = labels;
     st->result = std::move(result);
+    st->first = first;
+    st->number = ++g_questionCount;
     g_state = st;
     // R7 F1 (WR-30): disable the owner BEFORE the capture is released. Once a captured stream's
     // relative mode is off, Windows frees the cursor to move over the stream; if the owner were
@@ -1509,7 +1526,7 @@ inline bool EndChoiceDialog::show(HWND owner, SDL_Window* sdlWindow, const EndCh
     }
     // The owner was disabled before the first capture release (R7 F1) and is re-enabled by
     // `finish()` or the two failure blocks above.
-    activateWindow(hwnd, st->hold);
+    activateWindow(hwnd, selectedOption(st));
     return true;
 }
 
@@ -1586,7 +1603,7 @@ inline void EndChoiceDialog::attachStreamWindow(HWND hwnd, SDL_Window* sdlWindow
     SetWindowPos(st->hwnd, HWND_TOP, ownerRect.left + (ownerRect.right - ownerRect.left - width) / 2,
                  ownerRect.top + (ownerRect.bottom - ownerRect.top - height) / 2, 0, 0,
                  SWP_NOSIZE | SWP_NOACTIVATE);
-    activateWindow(st->hwnd, st->hold);
+    activateWindow(st->hwnd, selectedOption(st));
 }
 
 inline void EndChoiceDialog::detachStreamWindow()
@@ -1612,7 +1629,6 @@ inline EndRequest EndChoiceDialog::requestOverStream()
 inline EndRequest EndChoiceDialog::requestOverStream(bool activeStream, const EndChoiceAnswer& first)
 {
     using namespace end_choice_detail;
-    Q_UNUSED(first);
 #ifdef SEATHUB_DIALOG_TEST_ACCESS
     g_lastRequest = EndRequest::Failed;
 #endif
@@ -1656,7 +1672,8 @@ inline EndRequest EndChoiceDialog::requestOverStream(bool activeStream, const En
                                      answer.hold ? g_lastHoldMinutes : -1;
                                  answer.activeTerms = g_lastAnswerActive;
                                  sink(answer);
-                             });
+                             },
+                             first);
     return opened ? EndRequest::Opened : EndRequest::Failed;
 }
 
