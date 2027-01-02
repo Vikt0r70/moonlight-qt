@@ -169,6 +169,7 @@ inline bool noticeVersionIsNewer(const Record& record, unsigned packageNoticeVer
 #if defined(_WIN32) && defined(RENTAPC_CONSENT_WINDOW)
 
 #include <richedit.h>
+#include <commdlg.h> // FR_DOWN
 #include <shellapi.h>
 
 #include <cwchar>
@@ -562,19 +563,19 @@ inline void setIcons(HWND hwnd, State* state)
     if (!big) {
         big = static_cast<HICON>(LoadImageW(instance, L"IDI_ICON1", IMAGE_ICON, bigX, bigY, LR_DEFAULTCOLOR));
     }
-    HICON small = static_cast<HICON>(
+    HICON littleIcon = static_cast<HICON>(
         LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, smallX, smallY, LR_DEFAULTCOLOR));
-    if (!small) {
-        small = static_cast<HICON>(
+    if (!littleIcon) {
+        littleIcon = static_cast<HICON>(
             LoadImageW(instance, L"IDI_ICON1", IMAGE_ICON, smallX, smallY, LR_DEFAULTCOLOR));
     }
     if (big) {
         state->bigIcon = big;
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
     }
-    if (small) {
-        state->smallIcon = small;
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
+    if (littleIcon) {
+        state->smallIcon = littleIcon;
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(littleIcon));
     }
 }
 

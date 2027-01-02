@@ -431,6 +431,8 @@ void checkRenderedChangeList(const NoticeDrive& drive)
 
 } // namespace
 
+namespace ids = reporting_consent_window::detail;
+
 class TstReportingConsent : public QObject
 {
     Q_OBJECT

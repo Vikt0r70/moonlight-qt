@@ -178,7 +178,7 @@ public:
         item->setSize(size);
         if (parentToWindow) {
             item->setParentItem(window.contentItem());
-            item->setPosition(0, 0);
+            item->setPosition(QPointF(0, 0));
             window.resize(size.toSize());
         }
         return true;
