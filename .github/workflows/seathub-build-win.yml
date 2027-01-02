@@ -311,6 +311,8 @@ jobs:
           # itself (QDir::mkpath), so it need not exist beforehand. The upload below runs even when
           # a suite fails, so partial pictures are kept.
           SEATHUB_LOOK_DIR: ${{ runner.temp }}\seathub-look-pictures
+          # The build step above fetched the look's fonts here; without this the pictures use Segoe UI.
+          SEATHUB_FONTS_DIR: ${{ github.workspace }}\build\fonts
         run: |
           $ErrorActionPreference = 'Stop'
           $out = (& cmd.exe /d /s /c 'tests\run-all-suites.cmd' 2>&1 | Out-String)
