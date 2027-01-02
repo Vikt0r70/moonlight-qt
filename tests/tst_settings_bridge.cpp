@@ -18,8 +18,44 @@
 #include <QSettings>
 #include <QTemporaryDir>
 
+#include "seathub/pc_screen_modes.h"
 #include "seathub/settings_bridge.h"
 #include "settings/streamingpreferences.h"
+
+namespace {
+
+QString modeText(const PcScreenModes::Mode& mode)
+{
+    return QStringLiteral("%1x%2@%3").arg(mode.width).arg(mode.height).arg(mode.fps);
+}
+
+// Size, rate and codec, chosen the way the page's custom fields write them.
+bool choose(SettingsBridge* bridge, int width, int height, int fps,
+            const QString& codec = QStringLiteral("Automatic (Recommended)"))
+{
+    return bridge->setValue(QStringLiteral("width"), width)
+        && bridge->setValue(QStringLiteral("height"), height)
+        && bridge->setValue(QStringLiteral("fps"), fps)
+        && bridge->setValue(QStringLiteral("videocfg"), codec);
+}
+
+// What the store holds, which is what the next run of the app reads.
+QString storedMode()
+{
+    const QSettings settings;
+    return modeText({ settings.value(QStringLiteral("width")).toInt(),
+                      settings.value(QStringLiteral("height")).toInt(),
+                      settings.value(QStringLiteral("fps")).toInt() });
+}
+
+// What the engine reads at a start.
+QString engineMode()
+{
+    const StreamingPreferences* prefs = StreamingPreferences::get();
+    return modeText({ prefs->width, prefs->height, prefs->fps });
+}
+
+} // namespace
 
 class TstSettingsBridge : public QObject
 {
@@ -51,6 +87,16 @@ private slots:
     void reselectingTheCurrentPresetKeepsAManualBitrate();
     void test_settings_bridge_recalculates_on_resolution_change();
 
+    void theListsAreTheContracts();
+    void aPairThePcLacksGetsTheNearestOne();
+    void h264NeverGoesAbove4096();
+    void theEngineGetsTheAskedPairAndTheSavedOneStays();
+    void aChangeAfterAStartSavesOnlyThatChange();
+    void matchMyScreenFollowsTheScreen();
+    void choosingASizeMovesTheRateAndSaysSo();
+    void aSavedRateUnder60Becomes60();
+    void theModeNoticeNamesWhatTheCustomerGets();
+
 private:
     QTemporaryDir m_settingsDir;
     SettingsBridge* m_bridge = nullptr;
@@ -73,6 +119,9 @@ void TstSettingsBridge::init()
     // recomputeShowPerfOverlay) for every test, so one test's writes cannot leak into another's
     // "on every load" assertion.
     delete m_bridge;
+    // A start leaves the asked pair in the shared preference object; a new run of the app reads the
+    // store again.
+    StreamingPreferences::get()->reload();
     m_bridge = new SettingsBridge(this);
 }
 
@@ -183,18 +232,20 @@ void TstSettingsBridge::bridgeWritesThroughAndPersists()
     QCOMPARE(m_bridge->getValue(QStringLiteral("width")).toInt(), 1920);
 
     // A merged control writes both of the keys it owns.
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1440p")));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("2560x1440")));
     QCOMPARE(m_bridge->getValue(QStringLiteral("width")).toInt(), 2560);
     QCOMPARE(m_bridge->getValue(QStringLiteral("height")).toInt(), 1440);
 
-    // Same pattern for the new frame-rate preset (D-26: derived from upstream's own two fixed
-    // presets, 30 and 60, plus Custom for anything else).
+    // Same pattern for the frame-rate preset: the rates the rented PC has at that size (D-20).
     QCOMPARE(m_bridge->frameRatePresets(),
-             (QStringList{ QStringLiteral("30 FPS"), QStringLiteral("60 FPS"),
+             (QStringList{ QStringLiteral("Match my screen"), QStringLiteral("60"),
+                           QStringLiteral("75"), QStringLiteral("90"), QStringLiteral("100"),
+                           QStringLiteral("120"), QStringLiteral("144"), QStringLiteral("165"),
+                           QStringLiteral("200"), QStringLiteral("240"), QStringLiteral("244"),
                            QStringLiteral("Custom") }));
-    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("30 FPS")));
-    QCOMPARE(m_bridge->getValue(QStringLiteral("fps")).toInt(), 30);
-    QCOMPARE(m_bridge->frameRatePreset(), QStringLiteral("30 FPS"));
+    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("75")));
+    QCOMPARE(m_bridge->getValue(QStringLiteral("fps")).toInt(), 75);
+    QCOMPARE(m_bridge->frameRatePreset(), QStringLiteral("75"));
     QVERIFY(m_bridge->setValue(QStringLiteral("fps"), 45));
     QCOMPARE(m_bridge->frameRatePreset(), QStringLiteral("Custom"));
 
@@ -281,7 +332,7 @@ void TstSettingsBridge::writesRefusedDuringStream()
     QVERIFY(!m_bridge->setValue(QStringLiteral("width"), 1280));
     QCOMPARE(m_bridge->getSavedValue(QStringLiteral("width")).toInt(), 2560);
     QCOMPARE(StreamingPreferences::get()->width, 2560);
-    QVERIFY(!m_bridge->setResolutionPreset(QStringLiteral("720p")));
+    QVERIFY(!m_bridge->setResolutionPreset(QStringLiteral("1280x720")));
     QVERIFY(!m_bridge->setCaptureSysKeysMode(QStringLiteral("always")));
 
     m_bridge->setStreamingActive(false);
@@ -582,27 +633,27 @@ void TstSettingsBridge::savedValuesAreNeverReset()
 void TstSettingsBridge::aSizeOrRateChangeRecalculatesLikeMoonlight()
 {
     // Changing framerate or resolution recalculates bitrate via StreamingPreferences::getDefaultBitrate
-    QVERIFY(m_bridge->setValue(QStringLiteral("fps"), 30));
-    const int expected30Fps = StreamingPreferences::getDefaultBitrate(
+    QVERIFY(m_bridge->setValue(QStringLiteral("fps"), 75));
+    const int expected75Fps = StreamingPreferences::getDefaultBitrate(
         m_bridge->getValue(QStringLiteral("width")).toInt(),
         m_bridge->getValue(QStringLiteral("height")).toInt(),
-        30,
+        75,
         StreamingPreferences::get()->enableYUV444);
-    QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), expected30Fps);
+    QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), expected75Fps);
 
     // Changing resolution preset also recalculates bitrate
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("720p")));
-    const int expected720p30 = StreamingPreferences::getDefaultBitrate(
-        1280, 720, 30, StreamingPreferences::get()->enableYUV444);
-    QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), expected720p30);
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1280x720")));
+    const int expected720p75 = StreamingPreferences::getDefaultBitrate(
+        1280, 720, 75, StreamingPreferences::get()->enableYUV444);
+    QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), expected720p75);
 
     // The exact round trip: 1080p 60 -> 4K 60 -> 1080p 60 (Moonlight's formula: 20,000 and 80,000).
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1080p")));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1920x1080")));
     QVERIFY(m_bridge->setValue(QStringLiteral("fps"), 60));
     QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), 20000);
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("4K")));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("3840x2160")));
     QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), 80000);
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1080p")));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1920x1080")));
     QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), 20000);
 }
 
@@ -610,7 +661,7 @@ void TstSettingsBridge::aSameValueWriteKeepsAManualBitrate()
 {
     // V-STREAM: the bitrate is recalculated only when the size or rate actually changes. Writing
     // the value that is already saved must leave a bitrate the customer chose alone.
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1080p")));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1920x1080")));
     QVERIFY(m_bridge->setValue(QStringLiteral("fps"), 60));
     QVERIFY(m_bridge->setValue(QStringLiteral("bitrate"), 45000));
 
@@ -630,12 +681,12 @@ void TstSettingsBridge::aSameValueWriteKeepsAManualBitrate()
 
 void TstSettingsBridge::reselectingTheCurrentPresetKeepsAManualBitrate()
 {
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1080p")));
-    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("60 FPS")));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1920x1080")));
+    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("60")));
     QVERIFY(m_bridge->setValue(QStringLiteral("bitrate"), 45000));
 
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1080p")));
-    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("60 FPS")));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1920x1080")));
+    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("60")));
     QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), 45000);
 }
 
@@ -643,10 +694,256 @@ void TstSettingsBridge::test_settings_bridge_recalculates_on_resolution_change()
 {
     // Verified grep target: recalculate bitrate when resolution changes
     QVERIFY(m_bridge->setValue(QStringLiteral("fps"), 60));
-    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1440p")));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("2560x1440")));
     const int expected1440p = StreamingPreferences::getDefaultBitrate(
         2560, 1440, 60, StreamingPreferences::get()->enableYUV444);
     QCOMPARE(m_bridge->getValue(QStringLiteral("bitrate")).toInt(), expected1440p);
+}
+
+// ------------------------------------------------------------------ the rented PC's sizes (D-20)
+
+void TstSettingsBridge::theListsAreTheContracts()
+{
+    struct Size {
+        int width;
+        int height;
+        QString group;
+        QStringList rates;
+    };
+    const QString standard = QStringLiteral("Standard screens (16:9)");
+    const QString taller = QStringLiteral("Taller screens (16:10)");
+    const QString wide = QStringLiteral("Wide screens");
+    const auto rates = [](const char* list) {
+        return QString::fromLatin1(list).split(QLatin1Char(' '));
+    };
+    const QList<Size> sizes = {
+        { 1280, 720, standard, rates("60 75 120 144 165 200 240") },
+        { 1600, 900, standard, rates("60 75") },
+        { 1920, 1080, standard, rates("60 75 90 100 120 144 165 200 240 244") },
+        { 2560, 1440, standard, rates("60 75 90 100 120 144 165 200 240 244") },
+        { 3840, 2160, standard, rates("60 75 90 120") },
+        { 1920, 1200, taller, rates("60 75 120 144 165") },
+        { 2560, 1600, taller, rates("60 75 90 120 144 165 200 240") },
+        { 2560, 1080, wide, rates("60 75 120 144") },
+        { 3440, 1440, wide, rates("60 75 120 144 165 200") },
+        { 3840, 1600, wide, rates("60 75 120 144") },
+        { 5120, 1440, wide, rates("60 75 120 144") },
+    };
+
+    QStringList values{ QStringLiteral("Match my screen") };
+    QStringList labels{ QStringLiteral("Match my screen (2560x1440)") };
+    QStringList groups{ QString() };
+    for (const Size& size : sizes) {
+        const QString name = QStringLiteral("%1x%2").arg(size.width).arg(size.height);
+        values.append(name);
+        labels.append(name);
+        groups.append(size.group);
+    }
+    values.append(QStringLiteral("Custom"));
+    labels.append(QStringLiteral("Custom"));
+    groups.append(QString());
+
+    m_bridge->setScreenForTests({ 2560, 1440, 144 });
+    QCOMPARE(m_bridge->resolutionPresets(), values);
+
+    QStringList optionValues;
+    QStringList optionLabels;
+    QStringList optionGroups;
+    const QVariantList options = m_bridge->resolutionOptions();
+    for (const QVariant& option : options) {
+        const QVariantMap row = option.toMap();
+        optionValues.append(row.value(QStringLiteral("value")).toString());
+        optionLabels.append(row.value(QStringLiteral("label")).toString());
+        optionGroups.append(row.value(QStringLiteral("group")).toString());
+    }
+    QCOMPARE(optionValues, values);
+    QCOMPARE(optionLabels, labels);
+    QCOMPARE(optionGroups, groups);
+
+    for (const Size& size : sizes) {
+        QVERIFY(choose(m_bridge, size.width, size.height, 60));
+        const QString name = QStringLiteral("%1x%2").arg(size.width).arg(size.height);
+        QCOMPARE(m_bridge->resolutionPreset(), name);
+        const QStringList expected = QStringList{ QStringLiteral("Match my screen") }
+            + size.rates + QStringList{ QStringLiteral("Custom") };
+        QCOMPARE(name + QLatin1String(": ") + m_bridge->frameRatePresets().join(QLatin1Char(' ')),
+                 name + QLatin1String(": ") + expected.join(QLatin1Char(' ')));
+    }
+}
+
+void TstSettingsBridge::aPairThePcLacksGetsTheNearestOne()
+{
+    using PcScreenModes::nearestMode;
+    QCOMPARE(modeText(nearestMode({ 3440, 1440, 100 }, false)), QStringLiteral("3440x1440@75"));
+    QCOMPARE(modeText(nearestMode({ 3840, 2160, 240 }, false)), QStringLiteral("3840x2160@120"));
+    QCOMPARE(modeText(nearestMode({ 1366, 768, 60 }, false)), QStringLiteral("1280x720@60"));
+    QCOMPARE(modeText(nearestMode({ 2256, 1504, 60 }, false)), QStringLiteral("1920x1080@60"));
+    QCOMPARE(modeText(nearestMode({ 1920, 1080, 300 }, false)), QStringLiteral("1920x1080@244"));
+    QCOMPARE(modeText(nearestMode({ 1600, 900, 50 }, false)), QStringLiteral("1600x900@60"));
+}
+
+void TstSettingsBridge::h264NeverGoesAbove4096()
+{
+    StreamingPreferences* prefs = StreamingPreferences::get();
+    QCOMPARE(modeText(PcScreenModes::nearestMode({ 5120, 1440, 60 }, true)),
+             QStringLiteral("1920x1080@60"));
+
+    QVERIFY(choose(m_bridge, 5120, 1440, 60, QStringLiteral("H.264")));
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("1920x1080@60"));
+    QCOMPARE(prefs->videoCodecConfig, StreamingPreferences::VCC_FORCE_H264);
+
+    QVERIFY(m_bridge->setValue(QStringLiteral("videocfg"),
+                               QStringLiteral("Automatic (Recommended)")));
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("5120x1440@60"));
+    // Automatic could pick H.264 on a computer without an HEVC chip.
+    QCOMPARE(prefs->videoCodecConfig, StreamingPreferences::VCC_FORCE_HEVC);
+    QCOMPARE(m_bridge->getSavedValue(QStringLiteral("videocfg")).toString(),
+             QStringLiteral("Automatic (Recommended)"));
+    QCOMPARE(QSettings().value(QStringLiteral("videocfg")).toInt(),
+             int(StreamingPreferences::VCC_AUTO));
+}
+
+void TstSettingsBridge::theEngineGetsTheAskedPairAndTheSavedOneStays()
+{
+    QVERIFY(choose(m_bridge, 2560, 1440, 300));
+
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("2560x1440@244"));
+    QCOMPARE(m_bridge->getSavedValue(QStringLiteral("fps")).toInt(), 300);
+    QCOMPARE(storedMode(), QStringLiteral("2560x1440@300"));
+    // What the rest of the app reads: the pair it asks for.
+    QCOMPARE(m_bridge->effectiveValues().value(QStringLiteral("fps")).toInt(), 244);
+
+    // The next Play in the same run, then a write that saves the whole preference object.
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("2560x1440@244"));
+    const QStringList defaultsOn = { QStringLiteral("statsVideoStream"),
+                                     QStringLiteral("statsRenderingFrameRate"),
+                                     QStringLiteral("statsNetworkLatency") };
+    for (const QString& key : defaultsOn) {
+        QVERIFY(m_bridge->setStatsToggle(key, false));
+    }
+    const QString stored = storedMode();
+    const QString preset = m_bridge->frameRatePreset();
+    const int saved = m_bridge->getSavedValue(QStringLiteral("fps")).toInt();
+    const QString engine = engineMode();
+    for (const QString& key : defaultsOn) {
+        QVERIFY(m_bridge->setStatsToggle(key, true));
+    }
+    QCOMPARE(stored, QStringLiteral("2560x1440@300"));
+    QCOMPARE(preset, QStringLiteral("Custom"));
+    QCOMPARE(saved, 300);
+    QCOMPARE(engine, QStringLiteral("2560x1440@244"));
+}
+
+void TstSettingsBridge::aChangeAfterAStartSavesOnlyThatChange()
+{
+    QVERIFY(choose(m_bridge, 1366, 768, 60));
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("1280x720@60"));
+
+    QVERIFY(m_bridge->setValue(QStringLiteral("fps"), 75));
+    QCOMPARE(storedMode(), QStringLiteral("1366x768@75"));
+    QCOMPARE(m_bridge->getSavedValue(QStringLiteral("bitrate")).toInt(),
+             StreamingPreferences::getDefaultBitrate(1366, 768, 75,
+                                                     StreamingPreferences::get()->enableYUV444));
+}
+
+void TstSettingsBridge::matchMyScreenFollowsTheScreen()
+{
+    QVERIFY(choose(m_bridge, 1920, 1080, 60));
+    // Windows reports 143 for a 144 Hz screen.
+    m_bridge->setScreenForTests({ 2560, 1440, 143 });
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("Match my screen")));
+    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("Match my screen")));
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("2560x1440@144"));
+    QCOMPARE(m_bridge->resolutionPreset(), QStringLiteral("Match my screen"));
+    QCOMPARE(m_bridge->frameRatePreset(), QStringLiteral("Match my screen"));
+
+    m_bridge->setScreenForTests({ 1920, 1080, 60 });
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("1920x1080@60"));
+
+    // A new run of the app.
+    delete m_bridge;
+    StreamingPreferences::get()->reload();
+    m_bridge = new SettingsBridge(this);
+    m_bridge->setScreenForTests({ 2560, 1440, 144 });
+    QCOMPARE(m_bridge->resolutionPreset(), QStringLiteral("Match my screen"));
+    QCOMPARE(m_bridge->frameRatePreset(), QStringLiteral("Match my screen"));
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("2560x1440@144"));
+
+    // Any other choice ends it.
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("1920x1080")));
+    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("60")));
+    QCOMPARE(m_bridge->resolutionPreset(), QStringLiteral("1920x1080"));
+    QCOMPARE(m_bridge->frameRatePreset(), QStringLiteral("60"));
+    m_bridge->prepareForSession();
+    QCOMPARE(engineMode(), QStringLiteral("1920x1080@60"));
+}
+
+void TstSettingsBridge::choosingASizeMovesTheRateAndSaysSo()
+{
+    QVERIFY(choose(m_bridge, 1920, 1080, 100));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("3440x1440")));
+    QCOMPARE(m_bridge->getSavedValue(QStringLiteral("fps")).toInt(), 75);
+    QCOMPARE(m_bridge->rateNote(),
+             QStringLiteral("100 FPS isn't available at 3440x1440, so 75 was chosen."));
+
+    QVERIFY(m_bridge->setFrameRatePreset(QStringLiteral("60")));
+    QCOMPARE(m_bridge->rateNote(), QString());
+
+    // A rate the customer typed is kept; the strip under it says what the PC shows.
+    QVERIFY(choose(m_bridge, 1920, 1080, 300));
+    QVERIFY(m_bridge->setResolutionPreset(QStringLiteral("2560x1440")));
+    QCOMPARE(m_bridge->getSavedValue(QStringLiteral("fps")).toInt(), 300);
+    QCOMPARE(m_bridge->rateNote(), QString());
+}
+
+void TstSettingsBridge::aSavedRateUnder60Becomes60()
+{
+    QSettings settings;
+    settings.setValue(QStringLiteral("fps"), 30);
+    settings.setValue(QStringLiteral("bitrate"), 45000);
+    settings.sync();
+    StreamingPreferences::get()->reload();
+
+    SettingsBridge bridge;
+    QCOMPARE(bridge.getSavedValue(QStringLiteral("fps")).toInt(), 60);
+    QCOMPARE(QSettings().value(QStringLiteral("fps")).toInt(), 60);
+    QCOMPARE(bridge.getSavedValue(QStringLiteral("bitrate")).toInt(), 45000);
+}
+
+void TstSettingsBridge::theModeNoticeNamesWhatTheCustomerGets()
+{
+    const auto notice = [this] {
+        const QVariantMap map = m_bridge->modeNotice();
+        return map.isEmpty() ? QString()
+                             : map.value(QStringLiteral("key")).toString() + QLatin1String(" | ")
+                                 + map.value(QStringLiteral("text")).toString();
+    };
+
+    QVERIFY(choose(m_bridge, 2560, 1440, 300));
+    QCOMPARE(notice(), QStringLiteral(
+        "fps | Our PC can't show 2560x1440 at 300 FPS, so you'll get 2560x1440 at 244 FPS. To choose "
+        "yourself, pick another resolution or frame rate."));
+
+    QVERIFY(choose(m_bridge, 1366, 768, 60));
+    QCOMPARE(notice(), QStringLiteral(
+        "width | Our PC can't show 1366x768 at 60 FPS, so you'll get 1280x720 at 60 FPS. To choose "
+        "yourself, pick another resolution or frame rate."));
+
+    QVERIFY(choose(m_bridge, 5120, 1440, 60, QStringLiteral("H.264")));
+    QCOMPARE(notice(), QStringLiteral(
+        "width | 5120x1440 at 60 FPS needs HEVC or AV1, so you'll get 1920x1080 at 60 FPS. Set Video "
+        "codec to Automatic, or pick another resolution."));
+
+    QVERIFY(choose(m_bridge, 1920, 1080, 60));
+    QCOMPARE(notice(), QString());
 }
 
 QTEST_MAIN(TstSettingsBridge)

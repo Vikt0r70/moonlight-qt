@@ -3,12 +3,70 @@
 #include "settings/streamingpreferences.h"
 #include "stats_catalogue.h"
 
+#include <QGuiApplication>
 #include <QLoggingCategory>
 #include <QSettings>
+#include <QWindow>
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+// The test project does not link it.
+#pragma comment(lib, "user32.lib")
+#endif
 
 Q_LOGGING_CATEGORY(seathubSettings, "seathub.settings")
 
 namespace {
+
+const QString kMatchScreen = QStringLiteral("Match my screen");
+const QString kCustom = QStringLiteral("Custom");
+// "Match my screen" is two switches of the app's own, beside the stats switches.
+const QString kMatchScreenSize = QStringLiteral("seathub/matchscreensize");
+const QString kMatchScreenRate = QStringLiteral("seathub/matchscreenrate");
+
+QString sizeName(int width, int height)
+{
+    return QStringLiteral("%1x%2").arg(width).arg(height);
+}
+
+QString describeMode(const PcScreenModes::Mode& mode)
+{
+    return QStringLiteral("%1 at %2 FPS").arg(sizeName(mode.width, mode.height)).arg(mode.fps);
+}
+
+// The real pixels and rate of the screen the app's window is on, or of the primary screen.
+PcScreenModes::Mode windowsScreenMode()
+{
+    const PcScreenModes::Mode unknown = { 1920, 1080, 60 };
+#ifdef Q_OS_WIN
+    HMONITOR monitor = nullptr;
+    const QWindowList windows = QGuiApplication::topLevelWindows();
+    for (QWindow* window : windows) {
+        if (window->isVisible()) {
+            monitor = MonitorFromWindow(reinterpret_cast<HWND>(window->winId()),
+                                        MONITOR_DEFAULTTOPRIMARY);
+            break;
+        }
+    }
+    if (!monitor) {
+        monitor = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    }
+
+    MONITORINFOEXW info = {};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    if (!GetMonitorInfoW(monitor, &info)
+        || !EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) {
+        return unknown;
+    }
+    // 0 and 1 mean "the hardware's default rate".
+    const int rate = mode.dmDisplayFrequency > 1 ? int(mode.dmDisplayFrequency) : unknown.fps;
+    return { int(mode.dmPelsWidth), int(mode.dmPelsHeight), rate };
+#else
+    return unknown;
+#endif
+}
 
 // ---------------------------------------------------------------------------------------------
 // The catalogue (D-11, D-24, D-25, D-25a, D-47, CUST-17).
@@ -249,27 +307,6 @@ int optionIndex(const Setting& s, const QString& value)
     return -1;
 }
 
-// The four resolution presets upstream's CLI and settings page share
-// (`commandlineparser.cpp:344-348`), plus "Custom" for anything else.
-struct ResolutionPreset {
-    const char* name;
-    int width;
-    int height;
-};
-
-const ResolutionPreset kResolutionPresets[] = {
-    { "720p", 1280, 720 },
-    { "1080p", 1920, 1080 },
-    { "1440p", 2560, 1440 },
-    { "4K", 3840, 2160 },
-};
-
-// Upstream always offers 30 and 60 FPS plus a per-display detected refresh rate plus Custom
-// (RESEARCH Q4). SeatHub's page offers the two fixed presets every install has, plus Custom for
-// anything else, including a display's own native rate - a proper subset of upstream's option
-// set, never a value upstream would refuse, and recorded as a deviation in the settings audit.
-const int kFrameRatePresets[] = { 30, 60 };
-
 // SeatHub's sentences for a setting the engine could not honour as saved. Composed in
 // `copy.md`'s voice (plain, factual); the engine's own sentence never reaches a screen
 // (D-51, T-03-05) and is kept in `m_warningDiagnostics` for the support bundle only.
@@ -482,13 +519,13 @@ QVariant SettingsBridge::getSavedValue(const QString& key) const
     }
 
     if (key == QLatin1String("width")) {
-        return m_preferences->width;
+        return m_hasKept ? m_keptMode.width : m_preferences->width;
     }
     if (key == QLatin1String("height")) {
-        return m_preferences->height;
+        return m_hasKept ? m_keptMode.height : m_preferences->height;
     }
     if (key == QLatin1String("fps")) {
-        return m_preferences->fps;
+        return m_hasKept ? m_keptMode.fps : m_preferences->fps;
     }
     if (key == QLatin1String("bitrate")) {
         return m_preferences->bitrateKbps;
@@ -579,13 +616,13 @@ QVariant SettingsBridge::getSavedValue(const QString& key) const
     if (key == QLatin1String("videocfg")) {
         // VCC_FORCE_HEVC_HDR_DEPRECATED is read as VCC_AUTO by `reload()`, so it is never a
         // value this bridge reports or writes back.
-        if (m_preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_HEVC_HDR_DEPRECATED) {
+        if (savedCodec() == StreamingPreferences::VCC_FORCE_HEVC_HDR_DEPRECATED) {
             return QString::fromLatin1(kVideoCodecs[0]);
         }
-        if (m_preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_AV1) {
+        if (savedCodec() == StreamingPreferences::VCC_FORCE_AV1) {
             return QString::fromLatin1(kVideoCodecs[3]);
         }
-        return QString::fromLatin1(kVideoCodecs[int(m_preferences->videoCodecConfig)]);
+        return QString::fromLatin1(kVideoCodecs[savedCodec()]);
     }
     if (key == QLatin1String("videodec")) {
         return QString::fromLatin1(kVideoDecoders[int(m_preferences->videoDecoderSelection)]);
@@ -645,6 +682,10 @@ QVariantMap SettingsBridge::effectiveValues() const
     for (const Setting& s : kSettings) {
         out.insert(QString::fromLatin1(s.key), getValue(QString::fromLatin1(s.key)));
     }
+    const PcScreenModes::Mode asked = askedMode();
+    out.insert(QStringLiteral("width"), asked.width);
+    out.insert(QStringLiteral("height"), asked.height);
+    out.insert(QStringLiteral("fps"), asked.fps);
     return out;
 }
 
@@ -662,6 +703,8 @@ bool SettingsBridge::writeThrough(const QString& key, const QVariant& value)
         // upstream's `updateBitrateForSelection` does - a write of the saved value must not
         // replace a bitrate the customer chose.
         const int width = value.toInt();
+        releaseKept();
+        QSettings().remove(kMatchScreenSize);
         const bool changed = m_preferences->width != width;
         m_preferences->width = width;
         if (changed) {
@@ -670,6 +713,8 @@ bool SettingsBridge::writeThrough(const QString& key, const QVariant& value)
     }
     else if (key == QLatin1String("height")) {
         const int height = value.toInt();
+        releaseKept();
+        QSettings().remove(kMatchScreenSize);
         const bool changed = m_preferences->height != height;
         m_preferences->height = height;
         if (changed) {
@@ -681,6 +726,8 @@ bool SettingsBridge::writeThrough(const QString& key, const QVariant& value)
         if (fps <= 0) {
             return false;
         }
+        releaseKept();
+        QSettings().remove(kMatchScreenRate);
         const bool changed = m_preferences->fps != fps;
         m_preferences->fps = fps;
         if (changed) {
@@ -784,6 +831,7 @@ bool SettingsBridge::writeThrough(const QString& key, const QVariant& value)
             StreamingPreferences::VCC_FORCE_HEVC,
             StreamingPreferences::VCC_FORCE_AV1,
         };
+        releaseKept();
         m_preferences->videoCodecConfig = kCodecMap[index];
     }
     else if (key == QLatin1String("videodec")) {
@@ -828,7 +876,8 @@ bool SettingsBridge::writeThrough(const QString& key, const QVariant& value)
         return false;
     }
 
-    m_preferences->save();
+    save();
+    m_rateNote.clear();
     emit valueChanged(key);
 
     // A write through one member of a merge is a write to the merged control.
@@ -848,66 +897,257 @@ bool SettingsBridge::writeThrough(const QString& key, const QVariant& value)
 
 QStringList SettingsBridge::resolutionPresets() const
 {
-    QStringList out;
-    for (const ResolutionPreset& p : kResolutionPresets) {
-        out.append(QString::fromLatin1(p.name));
+    QStringList out{ kMatchScreen };
+    for (const PcScreenModes::Size& size : PcScreenModes::sizes()) {
+        out.append(sizeName(size.width, size.height));
     }
-    out.append(QStringLiteral("Custom"));
+    out.append(kCustom);
+    return out;
+}
+
+QVariantList SettingsBridge::resolutionOptions() const
+{
+    QVariantList out;
+    const auto add = [&out](const QString& value, const QString& label, const QString& group) {
+        out.append(QVariantMap{ { QStringLiteral("value"), value },
+                                { QStringLiteral("label"), label },
+                                { QStringLiteral("group"), group } });
+    };
+    const PcScreenModes::Mode screen = screenMode();
+    add(kMatchScreen,
+        QStringLiteral("%1 (%2)").arg(kMatchScreen, sizeName(screen.width, screen.height)),
+        QString());
+    for (const PcScreenModes::Size& size : PcScreenModes::sizes()) {
+        const QString name = sizeName(size.width, size.height);
+        add(name, name, QString::fromLatin1(size.group));
+    }
+    add(kCustom, kCustom, QString());
     return out;
 }
 
 QString SettingsBridge::resolutionPreset() const
 {
-    for (const ResolutionPreset& p : kResolutionPresets) {
-        if (m_preferences->width == p.width && m_preferences->height == p.height) {
-            return QString::fromLatin1(p.name);
-        }
+    if (QSettings().value(kMatchScreenSize).toBool()) {
+        return kMatchScreen;
     }
-    return QStringLiteral("Custom");
+    const int width = getSavedValue(QStringLiteral("width")).toInt();
+    const int height = getSavedValue(QStringLiteral("height")).toInt();
+    return PcScreenModes::ratesFor(width, height).isEmpty() ? kCustom : sizeName(width, height);
 }
 
 bool SettingsBridge::setResolutionPreset(const QString& preset)
 {
-    for (const ResolutionPreset& p : kResolutionPresets) {
-        if (preset == QLatin1String(p.name)) {
-            // One control, one stored pair: preset names and custom values cannot disagree.
-            const bool ok = setValue(QStringLiteral("width"), p.width);
-            return setValue(QStringLiteral("height"), p.height) && ok;
+    if (preset == kCustom) {
+        // "Custom" is a state of the pair, not a value to store - the width and height fields
+        // carry it. It does end "Match my screen".
+        if (!m_streaming && QSettings().value(kMatchScreenSize).toBool()) {
+            QSettings().remove(kMatchScreenSize);
+            emit valueChanged(QStringLiteral("width"));
+            return true;
+        }
+        return resolutionPreset() == kCustom;
+    }
+
+    PcScreenModes::Mode size = {};
+    if (preset == kMatchScreen) {
+        size = screenMode();
+    }
+    else {
+        for (const PcScreenModes::Size& candidate : PcScreenModes::sizes()) {
+            if (preset == sizeName(candidate.width, candidate.height)) {
+                size = { candidate.width, candidate.height, 0 };
+            }
         }
     }
-    // "Custom" is a state of the pair, not a value to store - the width and height fields
-    // carry it. Anything else is not a preset this build knows.
-    return preset == QLatin1String("Custom") && resolutionPreset() == QLatin1String("Custom");
+    if (size.width == 0) {
+        return false;
+    }
+
+    // A rate taken from the list moves with the size; a typed one or the screen's stays.
+    const QString previousRate = frameRatePreset();
+    // One control, one stored pair: preset names and custom values cannot disagree.
+    const bool ok = setValue(QStringLiteral("width"), size.width);
+    if (!setValue(QStringLiteral("height"), size.height) || !ok) {
+        return false;
+    }
+    if (preset == kMatchScreen) {
+        // The writes above ended the switch, as any other choice of a size does.
+        QSettings().setValue(kMatchScreenSize, true);
+        emit valueChanged(QStringLiteral("width"));
+    }
+
+    bool listed = false;
+    const int rate = previousRate.toInt(&listed);
+    const PcScreenModes::Mode asked = askedMode();
+    if (listed && !PcScreenModes::ratesFor(asked.width, asked.height).contains(rate)
+        && setValue(QStringLiteral("fps"), asked.fps)) {
+        m_rateNote = QStringLiteral("%1 FPS isn't available at %2, so %3 was chosen.")
+                         .arg(QString::number(rate), sizeName(size.width, size.height),
+                              QString::number(asked.fps));
+        emit valueChanged(QStringLiteral("fps"));
+    }
+    return true;
 }
 
 QStringList SettingsBridge::frameRatePresets() const
 {
-    QStringList out;
-    for (int fps : kFrameRatePresets) {
-        out.append(QString::number(fps) + QStringLiteral(" FPS"));
+    const PcScreenModes::Mode asked = askedMode();
+    QStringList out{ kMatchScreen };
+    const QList<int> rates = PcScreenModes::ratesFor(asked.width, asked.height);
+    for (int fps : rates) {
+        out.append(QString::number(fps));
     }
-    out.append(QStringLiteral("Custom"));
+    out.append(kCustom);
     return out;
 }
 
 QString SettingsBridge::frameRatePreset() const
 {
-    for (int fps : kFrameRatePresets) {
-        if (m_preferences->fps == fps) {
-            return QString::number(fps) + QStringLiteral(" FPS");
-        }
+    if (QSettings().value(kMatchScreenRate).toBool()) {
+        return kMatchScreen;
     }
-    return QStringLiteral("Custom");
+    const PcScreenModes::Mode asked = askedMode();
+    const int fps = getSavedValue(QStringLiteral("fps")).toInt();
+    return PcScreenModes::ratesFor(asked.width, asked.height).contains(fps) ? QString::number(fps)
+                                                                           : kCustom;
 }
 
 bool SettingsBridge::setFrameRatePreset(const QString& preset)
 {
-    for (int fps : kFrameRatePresets) {
-        if (preset == QString::number(fps) + QStringLiteral(" FPS")) {
-            return setValue(QStringLiteral("fps"), fps);
+    if (preset == kCustom) {
+        if (!m_streaming && QSettings().value(kMatchScreenRate).toBool()) {
+            QSettings().remove(kMatchScreenRate);
+            emit valueChanged(QStringLiteral("fps"));
+            return true;
+        }
+        return frameRatePreset() == kCustom;
+    }
+    if (preset == kMatchScreen) {
+        if (!setValue(QStringLiteral("fps"), screenMode().fps)) {
+            return false;
+        }
+        QSettings().setValue(kMatchScreenRate, true);
+        emit valueChanged(QStringLiteral("fps"));
+        return true;
+    }
+
+    bool number = false;
+    const int fps = preset.toInt(&number);
+    const PcScreenModes::Mode asked = askedMode();
+    return number && PcScreenModes::ratesFor(asked.width, asked.height).contains(fps)
+        && setValue(QStringLiteral("fps"), fps);
+}
+
+// ------------------------------------------------------------------ the asked pair (D-20)
+
+QVariantMap SettingsBridge::modeNotice() const
+{
+    const PcScreenModes::Mode chosen = chosenMode();
+    const PcScreenModes::Mode asked = askedMode();
+    const bool sameSize = chosen.width == asked.width && chosen.height == asked.height;
+    if (sameSize && chosen.fps == asked.fps) {
+        return {};
+    }
+
+    // H.264 is the reason when another codec would give the chosen size.
+    const PcScreenModes::Mode anyCodec = PcScreenModes::nearestMode(chosen, false);
+    const bool codecLimit = savedCodec() == StreamingPreferences::VCC_FORCE_H264
+        && PcScreenModes::aboveH264Limit(chosen.width, chosen.height)
+        && anyCodec.width == chosen.width && anyCodec.height == chosen.height;
+    const QString text = codecLimit
+        ? QStringLiteral("%1 needs HEVC or AV1, so you'll get %2. Set Video codec to Automatic, "
+                         "or pick another resolution.")
+        : QStringLiteral("Our PC can't show %1, so you'll get %2. To choose yourself, pick "
+                         "another resolution or frame rate.");
+    return { { QStringLiteral("key"),
+               sameSize ? QStringLiteral("fps") : QStringLiteral("width") },
+             { QStringLiteral("text"), text.arg(describeMode(chosen), describeMode(asked)) } };
+}
+
+QString SettingsBridge::rateNote() const
+{
+    return m_rateNote;
+}
+
+void SettingsBridge::setScreenForTests(const PcScreenModes::Mode& mode)
+{
+    m_hasTestScreen = true;
+    m_testScreen = mode;
+}
+
+PcScreenModes::Mode SettingsBridge::screenMode() const
+{
+    PcScreenModes::Mode screen = m_hasTestScreen ? m_testScreen : windowsScreenMode();
+    // Windows reports 59 or 143 for some 60 and 144 Hz screens.
+    for (const PcScreenModes::Size& size : PcScreenModes::sizes()) {
+        if (size.rates.contains(screen.fps + 1)) {
+            screen.fps += 1;
+            break;
         }
     }
-    return preset == QLatin1String("Custom") && frameRatePreset() == QLatin1String("Custom");
+    return screen;
+}
+
+PcScreenModes::Mode SettingsBridge::chosenMode() const
+{
+    PcScreenModes::Mode chosen = { getSavedValue(QStringLiteral("width")).toInt(),
+                                   getSavedValue(QStringLiteral("height")).toInt(),
+                                   getSavedValue(QStringLiteral("fps")).toInt() };
+    const QSettings settings;
+    const bool matchSize = settings.value(kMatchScreenSize).toBool();
+    const bool matchRate = settings.value(kMatchScreenRate).toBool();
+    if (matchSize || matchRate) {
+        const PcScreenModes::Mode screen = screenMode();
+        if (matchSize) {
+            chosen.width = screen.width;
+            chosen.height = screen.height;
+        }
+        if (matchRate) {
+            chosen.fps = screen.fps;
+        }
+    }
+    return chosen;
+}
+
+PcScreenModes::Mode SettingsBridge::askedMode() const
+{
+    return PcScreenModes::nearestMode(chosenMode(),
+                                      savedCodec() == StreamingPreferences::VCC_FORCE_H264);
+}
+
+int SettingsBridge::savedCodec() const
+{
+    return m_hasKept ? m_keptCodec : int(m_preferences->videoCodecConfig);
+}
+
+void SettingsBridge::setEnginePair(const PcScreenModes::Mode& mode, int codec)
+{
+    m_preferences->width = mode.width;
+    m_preferences->height = mode.height;
+    m_preferences->fps = mode.fps;
+    m_preferences->videoCodecConfig = StreamingPreferences::VideoCodecConfig(codec);
+}
+
+void SettingsBridge::releaseKept()
+{
+    if (m_hasKept) {
+        setEnginePair(m_keptMode, m_keptCodec);
+        m_hasKept = false;
+    }
+}
+
+void SettingsBridge::save()
+{
+    const PcScreenModes::Mode asked = { m_preferences->width, m_preferences->height,
+                                        m_preferences->fps };
+    const int askedCodec = int(m_preferences->videoCodecConfig);
+    if (m_hasKept) {
+        setEnginePair(m_keptMode, m_keptCodec);
+    }
+    m_preferences->save();
+    if (m_hasKept) {
+        setEnginePair(asked, askedCodec);
+    }
 }
 
 QStringList SettingsBridge::displayModes() const
@@ -1010,6 +1250,7 @@ bool SettingsBridge::setStatsToggle(const QString& statsKey, bool value)
     settings.sync();
 
     recomputeShowPerfOverlay();
+    m_rateNote.clear();
     emit valueChanged(statsKey);
     return true;
 }
@@ -1040,7 +1281,7 @@ void SettingsBridge::recomputeShowPerfOverlay()
     }
     if (m_preferences->showPerformanceOverlay != anyOn) {
         m_preferences->showPerformanceOverlay = anyOn;
-        m_preferences->save();
+        save();
         emit valueChanged(QStringLiteral("showperfoverlay"));
     }
 }
@@ -1143,6 +1384,23 @@ void SettingsBridge::prepareForSession()
     recomputeShowPerfOverlay();
     // Keep the producer alive without changing or persisting the customer's visible rows.
     m_preferences->showPerformanceOverlay = true;
+
+    // D-20: the engine reads the pair the rented PC can show; the customer's choice stays. After
+    // an earlier start the preference object already holds an asked pair, so the customer's is
+    // taken from it only while nothing is kept.
+    if (!m_hasKept) {
+        m_keptMode = { m_preferences->width, m_preferences->height, m_preferences->fps };
+        m_keptCodec = int(m_preferences->videoCodecConfig);
+        m_hasKept = true;
+    }
+    const PcScreenModes::Mode asked = askedMode();
+    int codec = m_keptCodec;
+    // Automatic may pick H.264 on a computer without an HEVC chip, and H.264 cannot carry it.
+    if (codec == StreamingPreferences::VCC_AUTO
+        && PcScreenModes::aboveH264Limit(asked.width, asked.height)) {
+        codec = StreamingPreferences::VCC_FORCE_HEVC;
+    }
+    setEnginePair(asked, codec);
 }
 
 void SettingsBridge::noteConnectionStarted()
@@ -1209,7 +1467,8 @@ void SettingsBridge::applySeatHubDefaults()
         changed = true;
     }
 
-    if (!settings.contains(QStringLiteral("fps"))) {
+    // Also a saved rate under 60: the rented PC has none (D-20).
+    if (!settings.contains(QStringLiteral("fps")) || m_preferences->fps < 60) {
         m_preferences->fps = 60;
         changed = true;
     }
@@ -1226,14 +1485,16 @@ void SettingsBridge::applySeatHubDefaults()
     }
 
     if (changed) {
-        m_preferences->save();
+        save();
     }
 }
 
 void SettingsBridge::recalculateDefaultBitrate()
 {
     m_preferences->bitrateKbps = StreamingPreferences::getDefaultBitrate(
-        m_preferences->width, m_preferences->height, m_preferences->fps, m_preferences->enableYUV444);
+        getSavedValue(QStringLiteral("width")).toInt(),
+        getSavedValue(QStringLiteral("height")).toInt(),
+        getSavedValue(QStringLiteral("fps")).toInt(), m_preferences->enableYUV444);
     emit valueChanged(QStringLiteral("bitrate"));
 }
 
@@ -1277,7 +1538,7 @@ void SettingsBridge::applyForcedValues()
     }
 
     if (changed) {
-        m_preferences->save();
+        save();
         qCInfo(seathubSettings) << "corrected forced settings back to their fixed value (D-25)";
     }
 }

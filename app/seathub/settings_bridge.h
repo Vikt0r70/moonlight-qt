@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pc_screen_modes.h"
+
 #include <QHash>
 #include <QObject>
 #include <QString>
@@ -15,7 +17,9 @@ class StreamingPreferences;
 // The rules this class exists to enforce, and the decision each one comes from:
 //
 //   * There is exactly ONE preference store. Every read and every write goes to the upstream
-//     `StreamingPreferences` object; this class caches nothing (D-12, STREAM-02).
+//     `StreamingPreferences` object (D-12, STREAM-02). One thing is kept here: from a start on,
+//     that object holds the size, rate and codec ASKED for, so the customer's saved ones stay in
+//     this class, are what `getSavedValue()` answers and are what every save writes (D-20).
 //   * Nothing is written while a stream is running. `setValue()` returns false and the stored
 //     value is untouched (Pitfall 6, T-03-15). Settings changes apply to the NEXT stream (D-13).
 //   * The control plane never dictates a stream's quality (A-68, D-06 reversal). There is no
@@ -88,27 +92,38 @@ public:
     /// The value in force right now: always the saved value (A-68, D-06 reversal - there is no
     /// session override mechanism any more).
     Q_INVOKABLE QVariant getValue(const QString& key) const;
-    /// The value persisted in `StreamingPreferences`. Identical to `getValue()` now that there is
-    /// no override to distinguish it from; kept as its own accessor since callers already name it.
+    /// The customer's saved value - the one in the store, also after a start has put the asked
+    /// pair into `StreamingPreferences`.
     Q_INVOKABLE QVariant getSavedValue(const QString& key) const;
     /// Write-through. Returns false - and writes nothing - while a stream is active, for an
     /// unknown key, or for a value the setting does not accept.
     Q_INVOKABLE bool setValue(const QString& key, const QVariant& value);
+    /// The saved values, except `width`, `height` and `fps`: the pair the app asks for (D-20).
     Q_INVOKABLE QVariantMap effectiveValues() const;
 
     // --------------------------------------------------------------- merged controls (D-11)
 
-    /// Resolution is one control over `width` + `height`; "custom" means the pair is neither
-    /// of the four upstream presets (1280x720, 1920x1080, 2560x1440, 3840x2160).
+    /// Resolution is one control over `width` + `height`: "Match my screen", the sizes the rented
+    /// PC has (`pc_screen_modes.h`), or "Custom" for any other pair.
     Q_INVOKABLE QString resolutionPreset() const;
     Q_INVOKABLE bool setResolutionPreset(const QString& preset);
     Q_INVOKABLE QStringList resolutionPresets() const;
+    /// The same list with what the page draws: `value`, `label` and `group`.
+    Q_INVOKABLE QVariantList resolutionOptions() const;
 
-    /// Frame rate is one control over `fps`; "Custom" means the value is neither of the two
-    /// upstream-fixed presets (30, 60), matching upstream's own "30 FPS / 60 FPS / Custom" set.
+    /// Frame rate is one control over `fps`: "Match my screen", the rates the rented PC has at the
+    /// asked size, or "Custom".
     Q_INVOKABLE QString frameRatePreset() const;
     Q_INVOKABLE bool setFrameRatePreset(const QString& preset);
     Q_INVOKABLE QStringList frameRatePresets() const;
+
+    /// Empty when the rented PC can show the chosen pair; else `key` (`width` or `fps`, the row
+    /// it belongs to) and `text`, which names what the customer gets instead.
+    Q_INVOKABLE QVariantMap modeNotice() const;
+    /// Says that choosing a size moved the rate. Empty again after the next choice.
+    Q_INVOKABLE QString rateNote() const;
+    /// Replaces the screen this computer reports, for "Match my screen".
+    void setScreenForTests(const PcScreenModes::Mode& mode);
 
     /// Display mode is one control over `windowmode` + its legacy predecessor `fullscreen`.
     Q_INVOKABLE QString displayMode() const;
@@ -211,8 +226,29 @@ private:
     void recomputeShowPerfOverlay();
     /// The setting an engine warning is about, or an empty string when it cannot be attributed.
     static QString warningKeyFor(const QString& engineText);
+    /// The only save of the preference object: it always writes the customer's own pair.
+    void save();
+    /// Puts a size, rate and codec into the preference object, without saving.
+    void setEnginePair(const PcScreenModes::Mode& mode, int codec);
+    /// Gives the preference object the customer's pair back, before they change it.
+    void releaseKept();
+    int savedCodec() const;
+    PcScreenModes::Mode screenMode() const;
+    /// What the customer chose: the saved pair, or the screen's where "Match my screen" is on.
+    PcScreenModes::Mode chosenMode() const;
+    /// What the app asks the rented PC for.
+    PcScreenModes::Mode askedMode() const;
 
     StreamingPreferences* m_preferences = nullptr;
+
+    // The customer's size, rate and codec while the preference object holds the asked ones.
+    bool m_hasKept = false;
+    PcScreenModes::Mode m_keptMode{};
+    int m_keptCodec = 0;
+
+    bool m_hasTestScreen = false;
+    PcScreenModes::Mode m_testScreen{};
+    QString m_rateNote;
 
     bool m_streaming = false;
     bool m_connectionStarted = false;
