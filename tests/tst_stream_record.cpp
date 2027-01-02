@@ -84,9 +84,15 @@ void MoonlightEngineSession::setTextRasterizer(Overlay::OverlayManager::TextRast
 // this suite links the facade but not the adapter, so they need link-only definitions here. Both
 // answer the fail-closed way the non-Windows adapter does: no question opens, nothing to dismiss.
 namespace seathub {
-bool showEndChoiceOnQtOwner(QWindow*, bool, const std::function<void(const EndChoiceAnswer&)>&)
+bool showEndChoiceOnQtOwner(QWindow*, bool, const std::function<void(const EndChoiceAnswer&)>&,
+                            const EndChoiceAnswer&)
 {
     return false;
+}
+
+int endChoiceNumber()
+{
+    return 0;
 }
 
 void dismissEndChoice()

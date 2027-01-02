@@ -336,8 +336,10 @@ namespace seathub {
 
 #ifdef _WIN32
 bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
-                            const std::function<void(const EndChoiceAnswer&)>& answered)
+                            const std::function<void(const EndChoiceAnswer&)>& answered,
+                            const EndChoiceAnswer& first)
 {
+    Q_UNUSED(first);
     if (owner == nullptr) {
         return false;
     }
@@ -358,11 +360,17 @@ bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
 }
 #else
 // ADR-0176 decision 7: the question is Windows-only; elsewhere there is nothing to open.
-bool showEndChoiceOnQtOwner(QWindow*, bool, const std::function<void(const EndChoiceAnswer&)>&)
+bool showEndChoiceOnQtOwner(QWindow*, bool, const std::function<void(const EndChoiceAnswer&)>&,
+                            const EndChoiceAnswer&)
 {
     return false;
 }
 #endif
+
+int endChoiceNumber()
+{
+    return 0;
+}
 
 void dismissEndChoice()
 {

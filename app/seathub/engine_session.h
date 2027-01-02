@@ -101,6 +101,16 @@ public:
         return requestEndChoice(owner);
     }
 
+    /// The same question asked a second time, after the server refused the customer's first End.
+    /// `first` is that first answer, and a newly opened question starts with it ticked; a question
+    /// already open keeps its own ticks. The server has said the session is ACTIVE by then, so the
+    /// default takes the confirmed-active route and fakes keep their counts.
+    virtual bool requestEndChoiceAgain(QWindow* owner, const EndChoiceAnswer& first)
+    {
+        Q_UNUSED(first);
+        return requestEndChoiceConfirmedActive(owner);
+    }
+
     /// CUST-22 / ADR-0176: stop the local stream once its End has been persisted and the first
     /// POST dispatched. The adapter retries a refused quit event on its own next SDL event.
     virtual void stopAfterEndDispatched() {}
@@ -193,9 +203,16 @@ inline char specialComboLetterForCommand(const QString& kind)
 /// facade never includes it. Returns true when the question is open; `answered` runs once, on the
 /// Qt thread, only for a real answer (never a dismissal). 08-09 (H11): `activeStream` is the
 /// caller's confirmed-stream context, and it selects the cost line the question draws. The answer
-/// carries that context back immutably (H13).
+/// carries that context back immutably (H13). `first` is what a newly opened question starts with
+/// ticked: `Hold my seat, 10 minutes`, unless the customer is asked the same thing a second time.
 bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
-                            const std::function<void(const EndChoiceAnswer&)>& answered);
+                            const std::function<void(const EndChoiceAnswer&)>& answered,
+                            const EndChoiceAnswer& first = EndChoiceAnswer{true, 10, false});
+
+/// The number of the End question on screen, counted from 1, one per question, so a caller can tell
+/// whether the question it opened is still the one showing. 0 when none is open and on non-Windows
+/// builds.
+int endChoiceNumber();
 
 /// Close any open question without an answer (CUST-22 / ADR-0176, R4 F13). Inert when none is open
 /// and on non-Windows builds. Called when an attempt ends or a new one starts, so a stale question

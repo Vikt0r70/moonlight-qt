@@ -141,10 +141,15 @@ public:
     /// Show the one question. `owner` is the Qt window before a stream, or the SDL stream window
     /// during one; `sdlWindow` is null on the Qt path (no stream capture exists yet). Returns false
     /// when nothing could be created; an already-open question is brought to the front and reported
-    /// true. `result` runs once, on this window's thread, in `WM_DESTROY`.
-    static bool show(HWND owner, SDL_Window* sdlWindow, const EndChoiceLabels& labels, Result result);
+    /// true. `result` runs once, on this window's thread, in `WM_DESTROY`. `first` is what a newly
+    /// opened question starts with ticked; an already-open question keeps its own ticks.
+    static bool show(HWND owner, SDL_Window* sdlWindow, const EndChoiceLabels& labels, Result result,
+                     const EndChoiceAnswer& first = EndChoiceAnswer{true, 10, false});
 
     static bool isOpen();
+    /// The number of the question on screen: 1 for the first, then one higher for each new
+    /// question. 0 when none is open.
+    static int openQuestionNumber();
     /// True if the last run's owner window was destroyed while an unanswered question was still
     /// open on it (CR-06). Reset at `beginRun` and `endRun`.
     static bool questionWasTornDownOpen();
@@ -172,7 +177,8 @@ public:
     /// the free pre-stream line during an active stream. The context is not defaulted: a caller that
     /// holds the fact itself states it with the `bool` overload.
     static EndRequest requestOverStream();
-    static EndRequest requestOverStream(bool activeStream);
+    static EndRequest requestOverStream(bool activeStream,
+                                        const EndChoiceAnswer& first = EndChoiceAnswer{true, 10, false});
 
     /// One engine run: binds the answer recipient the whole run shares, binds the fact that says
     /// whether this run's stream has started (`Session::connectionStarted`), and clears the previous
@@ -1358,10 +1364,16 @@ inline void EndChoiceDialog::bringToFront()
     end_choice_detail::activateWindow(st->hwnd, st->hold);
 }
 
+inline int EndChoiceDialog::openQuestionNumber()
+{
+    return 0;
+}
+
 inline bool EndChoiceDialog::show(HWND owner, SDL_Window* sdlWindow, const EndChoiceLabels& labels,
-                                  Result result)
+                                  Result result, const EndChoiceAnswer& first)
 {
     using namespace end_choice_detail;
+    Q_UNUSED(first);
     if (g_state) {
         // H13: `WM_DESTROY` runs the answer sink before `WM_NCDESTROY` clears `g_state`. A State
         // already marked closed is not a usable question: report failure so the caller can defer
@@ -1597,9 +1609,10 @@ inline EndRequest EndChoiceDialog::requestOverStream()
     return requestOverStream(activeStream);
 }
 
-inline EndRequest EndChoiceDialog::requestOverStream(bool activeStream)
+inline EndRequest EndChoiceDialog::requestOverStream(bool activeStream, const EndChoiceAnswer& first)
 {
     using namespace end_choice_detail;
+    Q_UNUSED(first);
 #ifdef SEATHUB_DIALOG_TEST_ACCESS
     g_lastRequest = EndRequest::Failed;
 #endif
@@ -1770,15 +1783,24 @@ public:
     static bool chosenHoldDisclosed() { return false; }
     static bool chosenAnswerActiveStream() { return false; }
     static void forgetLastAnswer() {}
-    static bool show(void*, void*, const EndChoiceLabels&, Result) { return false; }
+    static bool show(void*, void*, const EndChoiceLabels&, Result,
+                     const EndChoiceAnswer& = EndChoiceAnswer{true, 10, false})
+    {
+        return false;
+    }
     static bool isOpen() { return false; }
+    static int openQuestionNumber() { return 0; }
     static bool questionWasTornDownOpen() { return false; }
     static void bringToFront() {}
     static void dismissWithoutAnswer() {}
     static void attachStreamWindow(void*, void*, unsigned long) {}
     static void detachStreamWindow() {}
     static EndRequest requestOverStream() { return EndRequest::NoStream; }
-    static EndRequest requestOverStream(bool) { return EndRequest::NoStream; }
+    static EndRequest requestOverStream(bool,
+                                        const EndChoiceAnswer& = EndChoiceAnswer{true, 10, false})
+    {
+        return EndRequest::NoStream;
+    }
     static void beginRun(AnswerSink, StreamConfirmedFn) {}
     static void noteStreamConfirmed() {}
     static void endRun() {}

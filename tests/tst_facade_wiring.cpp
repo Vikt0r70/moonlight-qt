@@ -183,12 +183,22 @@ bool g_showEndChoiceActive = false;
 /// 04-29 T2: the last answer a route handed the (stubbed) End question, so a test can answer it the
 /// way the dialog does after the customer has chosen.
 std::function<void(const EndChoiceAnswer&)> g_endChoiceAnswer;
-bool showEndChoiceOnQtOwner(QWindow*, bool activeStream, const std::function<void(const EndChoiceAnswer&)>& answer)
+/// 06-07: what the last route asked the (stubbed) question to start with ticked, and the number the
+/// (stubbed) question on screen carries.
+EndChoiceAnswer g_showEndChoiceFirst{true, 10, false};
+int g_endChoiceNumber = 0;
+bool showEndChoiceOnQtOwner(QWindow*, bool activeStream, const std::function<void(const EndChoiceAnswer&)>& answer,
+                            const EndChoiceAnswer& first)
 {
     ++g_showEndChoiceCalls;
     g_showEndChoiceActive = activeStream;
+    g_showEndChoiceFirst = first;
     g_endChoiceAnswer = answer;
     return !g_showEndChoiceRefuse;
+}
+int endChoiceNumber()
+{
+    return g_endChoiceNumber;
 }
 void dismissEndChoice()
 {
@@ -2312,6 +2322,8 @@ private:
         seathub::g_showEndChoiceActive = false;
         seathub::g_endChoiceOpen = false;
         seathub::g_endChoiceAnswer = nullptr;
+        seathub::g_showEndChoiceFirst = EndChoiceAnswer{true, 10, false};
+        seathub::g_endChoiceNumber = 0;
         HeldRigTrust::clear();
     }
 
@@ -12832,6 +12844,8 @@ private slots:
         isolateStore(client);
         beginStagedSession(client);
         QVERIFY(!QTest::currentTestFailed());
+        // A server that refuses this End still has the rental running.
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("READY"));
 
         m_fake->queueEnd(200, QByteArrayLiteral("{\"id\":\"s-stages\",\"state\":\"READY\"}"));
         m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
@@ -21464,6 +21478,148 @@ private slots:
                                                        QStringLiteral("CUSTOMER_ENDED"));
                              }
                          });
+    }
+
+    void theSecondQuestionCarriesTheFirstAnswer()
+    {
+        auto row = [&](const char* rowName, const EndChoiceAnswer& given) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            reachTheGap(client, rig, false);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                                   QStringLiteral("SH-4K2XQ1")));
+            m_fake->answerEnd(200);
+            const int questionsBefore = seathub::g_showEndChoiceCalls;
+            const bool asked = client.requestEndChoice(nullptr);
+            const bool firstQuestion = seathub::g_endChoiceAnswer != nullptr
+                && seathub::g_showEndChoiceCalls == questionsBefore + 1;
+            if (firstQuestion) {
+                seathub::g_endChoiceAnswer(given);
+                // The 409 reopens the question; it stays open, unanswered.
+                seathub::g_endChoiceOpen = true;
+            }
+            const bool askedAgain = waitWithEvents([&]() {
+                return seathub::g_showEndChoiceCalls > questionsBefore + 1;
+            }, 10000);
+            const EndChoiceAnswer second = seathub::g_showEndChoiceFirst;
+            client.session()->attachSession(nullptr);
+            QVERIFY2(asked, rowName);
+            QVERIFY2(firstQuestion, rowName);
+            QVERIFY2(askedAgain, rowName);
+            QVERIFY2(second.hold == given.hold, rowName);
+            QVERIFY2(second.holdMinutes == given.holdMinutes, rowName);
+        };
+        row("Cancel my session", EndChoiceAnswer{false, -1, false});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        row("Hold my seat, 30 minutes", EndChoiceAnswer{true, 30, false});
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        row("Hold my seat, no limit", EndChoiceAnswer{true, 0, false});
+    }
+
+    /// N2: the rental can be over by the time the refusal arrives; there is then nothing to ask.
+    void aLateRefusalAsksNothingWhenTheRentalIsOver()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        reachTheGap(client, rig, false);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+        m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                               QStringLiteral("SH-4K2XQ1")));
+        const int questionsBefore = seathub::g_showEndChoiceCalls;
+        const bool asked = client.requestEndChoice(nullptr);
+        const bool answered = answerTheGapQuestion(seathub::g_showEndChoiceActive);
+        seathub::g_endChoiceOpen = true;
+        const bool held = waitWithEvents([&]() { return m_fake->heldEndCount() == 1; }, 5000);
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("COMPLETED"),
+                              QStringLiteral("BALANCE_EXHAUSTED"));
+        SessionInfo over = sessionIn(QStringLiteral("COMPLETED"), QStringLiteral("s-live"));
+        over.endReason = QStringLiteral("BALANCE_EXHAUSTED");
+        report(client, over);
+        const bool overOnScreen = client.connectFailed();
+        if (held) {
+            m_fake->releaseHeldEndAt(0);
+        }
+        QTest::qWait(300);
+        const int questions = seathub::g_showEndChoiceCalls;
+        client.session()->attachSession(nullptr);
+        QVERIFY(asked);
+        QVERIFY(answered);
+        QVERIFY(held);
+        QVERIFY(overOnScreen);
+        QCOMPARE(questions, questionsBefore + 1);
+    }
+
+    /// A failed start on this PC also marks the session ended, and that is not the server's word:
+    /// the refusal that follows still asks, over the failure screen, and the answer is sent.
+    void aRefusalAfterAFailedStartStillAsks()
+    {
+        auto engine = std::make_unique<FakeEngineSession>();
+        SeatHubClient client;
+        client.session()->attachSession(engine.get());
+        beginStagedSession(client);
+        QVERIFY(!QTest::currentTestFailed());
+        emit engine->stageStarting(QStringLiteral("RTSP handshake"));
+        // The server still has the rental running, which is why it refuses the free End.
+        m_fake->answerSession(QStringLiteral("s-stages"), QStringLiteral("READY"));
+        m_fake->holdEndOccurrence(m_fake->endRequestCount() + 1);
+        m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                               QStringLiteral("SH-4K2XQ1")));
+        m_fake->answerEnd(200);
+        const QString guardedEnd = QStringLiteral("/api/sessions/s-stages/end-before-stream");
+        const QString end = QStringLiteral("/api/sessions/s-stages/end");
+        const auto questions = [&]() {
+            return engine->endChoiceRequests.load() + engine->confirmedActiveRequests.load()
+                + seathub::g_showEndChoiceCalls;
+        };
+        const int before = questions();
+
+        const bool asked = client.requestEndChoice(nullptr);
+        emit engine->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
+        const bool held = waitWithEvents([&]() { return m_fake->heldEndCount() == 1; }, 5000);
+        emit engine->stageFailed(QStringLiteral("RTSP handshake"), -1, QString());
+        const bool failedOnScreen = client.connectFailed();
+        const int dismissals = seathub::g_dismissEndChoiceCalls;
+        if (held) {
+            m_fake->releaseHeldEndAt(0);
+        }
+        const bool askedAgain = waitWithEvents([&]() { return questions() > before + 1; }, 5000);
+        QTest::qWait(300);
+        const int total = questions();
+        const bool stands = client.appState() == QLatin1String("connecting")
+            && client.connectFailed() && seathub::g_dismissEndChoiceCalls == dismissals;
+
+        emit engine->endChoiceAnswered(EndChoiceAnswer{true, 30, true});
+        const bool sent = waitWithEvents([&]() { return countPath(m_fake, end) == 1; }, 5000);
+        QTest::qWait(300);
+        const int guardedEnds = countPath(m_fake, guardedEnd);
+        const int ends = countPath(m_fake, end);
+        const QJsonObject body = endBodyFor(m_fake, end);
+        client.session()->attachSession(nullptr);
+
+        QVERIFY(asked);
+        QVERIFY(held);
+        QVERIFY(failedOnScreen);
+        QVERIFY(askedAgain);
+        QCOMPARE(total, before + 2);
+        QVERIFY(stands);
+        QVERIFY(sent);
+        QCOMPARE(guardedEnds, 1);
+        QCOMPARE(ends, 1);
+        QCOMPARE(body.value(QStringLiteral("hold")), QJsonValue(true));
+        QCOMPARE(body.value(QStringLiteral("hold_minutes")).toInt(), 30);
     }
 
     void aRefusedEndInTheGapThenAnsweredEndsOnce()

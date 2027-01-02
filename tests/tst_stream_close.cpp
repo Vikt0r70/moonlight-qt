@@ -235,6 +235,49 @@ private slots:
         DestroyWindow(qtOwner);
     }
 
+    /// 06-07: the second time the customer is asked, the question starts with their first answer.
+    void theQuestionOpensWithTheGivenAnswer()
+    {
+        HWND qtOwner = CreateWindowExW(0, L"STATIC", L"RentaPC", WS_OVERLAPPEDWINDOW, 40, 40, 420,
+                                       320, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        QVERIFY(qtOwner);
+        QCOMPARE(EndChoiceDialog::openQuestionNumber(), 0);
+        const auto ticked = [](HWND button) {
+            return SendMessageW(button, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        };
+        const auto result = [](seathub::EndChoice) {};
+
+        QVERIFY(EndChoiceDialog::show(qtOwner, nullptr, EndChoiceLabels::approved(true), result,
+                                      EndChoiceAnswer{false, -1, false}));
+        EndChoiceDialog::TestHandles handles = EndChoiceDialog::testHandles();
+        QVERIFY(handles.hold && handles.stop);
+        QVERIFY(ticked(handles.stop));
+        QVERIFY(!ticked(handles.hold));
+        const int firstNumber = EndChoiceDialog::openQuestionNumber();
+        QVERIFY(firstNumber > 0);
+        EndChoiceDialog::dismissWithoutAnswer();
+        QCOMPARE(EndChoiceDialog::openQuestionNumber(), 0);
+
+        QVERIFY(EndChoiceDialog::show(qtOwner, nullptr, EndChoiceLabels::approved(true), result,
+                                      EndChoiceAnswer{true, 30, false}));
+        handles = EndChoiceDialog::testHandles();
+        QVERIFY(ticked(handles.hold));
+        QVERIFY(!ticked(handles.stop));
+        QVERIFY(ticked(handles.length30));
+        QVERIFY(!ticked(handles.length10));
+        const int secondNumber = EndChoiceDialog::openQuestionNumber();
+        QVERIFY(secondNumber > firstNumber);
+        EndChoiceDialog::dismissWithoutAnswer();
+
+        QVERIFY(EndChoiceDialog::show(qtOwner, nullptr, EndChoiceLabels::approved(true), result));
+        handles = EndChoiceDialog::testHandles();
+        QVERIFY(ticked(handles.hold));
+        QVERIFY(ticked(handles.length10));
+        QVERIFY(EndChoiceDialog::openQuestionNumber() > secondNumber);
+        EndChoiceDialog::dismissWithoutAnswer();
+        DestroyWindow(qtOwner);
+    }
+
     /// The upgrade is monotone: a question already drawn as active - the server confirmed ACTIVE
     /// before this client saw a stream - is never rewritten to the free deck.
     void anActiveQuestionIsNeverDowngraded()
