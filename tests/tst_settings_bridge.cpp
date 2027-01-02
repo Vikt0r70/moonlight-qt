@@ -97,6 +97,11 @@ private slots:
     void aSavedRateUnder60Becomes60();
     void theModeNoticeNamesWhatTheCustomerGets();
 
+    void aRefusedSettingIsStillNamedAfterTheSession();
+    void theWarningGoesWithTheNextStartOrAChange();
+    void aSettingTheRentedPcRefusedDoesNotBlameTheCustomersCard();
+    void anEngineTextNeverNamesAChoiceNobodyMade();
+
 private:
     QTemporaryDir m_settingsDir;
     SettingsBridge* m_bridge = nullptr;
@@ -586,10 +591,16 @@ void TstSettingsBridge::negotiatedResultsAreExposedOnlyAfterConnectionStarted()
 
     // An engine sentence the catalogue cannot attribute is still not shown to anybody.
     m_bridge->noteLaunchWarning(QStringLiteral("Some other engine message entirely."));
-    QVERIFY(!m_bridge->negotiationWarnings().isEmpty());
+    QCOMPARE(m_bridge->negotiationWarnings().size(), 1);
 
+    // F45: the negotiated values go with the connection; the refused setting stays named until the
+    // next start.
     m_bridge->noteSessionFinished();
     QVERIFY(!m_bridge->hasNegotiatedResults());
+    QVERIFY(m_bridge->getNegotiatedValues().isEmpty());
+    QVERIFY(m_bridge->hasNegotiationWarning(QStringLiteral("hdr")));
+
+    m_bridge->prepareForSession();
     QVERIFY(!m_bridge->hasNegotiationWarning(QStringLiteral("hdr")));
     QCOMPARE(m_bridge->negotiationWarnings().size(), 0);
 }
@@ -944,6 +955,156 @@ void TstSettingsBridge::theModeNoticeNamesWhatTheCustomerGets()
 
     QVERIFY(choose(m_bridge, 1920, 1080, 60));
     QCOMPARE(notice(), QString());
+}
+
+void TstSettingsBridge::aRefusedSettingIsStillNamedAfterTheSession()
+{
+    m_bridge->noteConnectionStarted();
+    m_bridge->noteLaunchWarning(QStringLiteral(
+        "This PC's GPU doesn't support HEVC Main10 decoding for HDR streaming."));
+    m_bridge->noteSessionFinished();
+
+    QCOMPARE(m_bridge->negotiationWarning(QStringLiteral("hdr")),
+             QStringLiteral("Your graphics card can't use HDR, so pick another value."));
+}
+
+void TstSettingsBridge::theWarningGoesWithTheNextStartOrAChange()
+{
+    m_bridge->noteLaunchWarning(QStringLiteral("Your host PC doesn't support HDR streaming."));
+    m_bridge->noteLaunchWarning(QStringLiteral(
+        "GeForce Experience 3.0 or higher is required for 4K streaming."));
+    m_bridge->noteLaunchWarning(QStringLiteral(
+        "Failed to open audio device. Audio will be unavailable during this session."));
+    m_bridge->noteSessionFinished();
+
+    QVERIFY(m_bridge->setValue(QStringLiteral("hdr"), false));
+    QVERIFY(!m_bridge->hasNegotiationWarning(QStringLiteral("hdr")));
+    QVERIFY(m_bridge->hasNegotiationWarning(QStringLiteral("width")));
+    QVERIFY(m_bridge->setValue(QStringLiteral("height"), 1080));
+    QVERIFY(!m_bridge->hasNegotiationWarning(QStringLiteral("width")));
+    QVERIFY(m_bridge->hasNegotiationWarning(QStringLiteral("audiocfg")));
+
+    QSignalSpy changed(m_bridge, &SettingsBridge::negotiationChanged);
+    m_bridge->prepareForSession();
+    QVERIFY(m_bridge->negotiationWarnings().isEmpty());
+    QCOMPARE(changed.count(), 1);
+}
+
+void TstSettingsBridge::aSettingTheRentedPcRefusedDoesNotBlameTheCustomersCard()
+{
+    QVERIFY(choose(m_bridge, 1920, 1080, 60, QStringLiteral("AV1 (Experimental)")));
+    m_bridge->noteLaunchWarning(
+        QStringLiteral("Your host software or GPU doesn't support encoding AV1."));
+
+    QCOMPARE(m_bridge->negotiationWarning(QStringLiteral("videocfg")),
+             QStringLiteral("The PC can't use AV1, so pick another value."));
+}
+
+void TstSettingsBridge::anEngineTextNeverNamesAChoiceNobodyMade()
+{
+    const QString automatic = QStringLiteral("Automatic (Recommended)");
+    const QString h264 = QStringLiteral("H.264");
+    const QString hevc = QStringLiteral("HEVC (H.265)");
+    const QString av1 = QStringLiteral("AV1 (Experimental)");
+
+    // Every warning on screen after one start says this engine text, as "key | sentence".
+    const auto shown = [this](const QString& engineText) {
+        m_bridge->prepareForSession();
+        m_bridge->noteLaunchWarning(engineText);
+        const QVariantMap map = m_bridge->negotiationWarnings();
+        QStringList out;
+        for (auto it = map.cbegin(); it != map.cend(); ++it) {
+            out << it.key() + QLatin1String(" | ") + it.value().toString();
+        }
+        return out.join(QLatin1Char('\n'));
+    };
+    const auto yours = [](const char* key, const char* setting) {
+        return QStringLiteral("%1 | Your graphics card can't use %2, so pick another value.")
+            .arg(QLatin1String(key), QLatin1String(setting));
+    };
+    const auto pcs = [](const char* key, const char* setting) {
+        return QStringLiteral("%1 | The PC can't use %2, so pick another value.")
+            .arg(QLatin1String(key), QLatin1String(setting));
+    };
+    const auto forced = [](const char* what) {
+        return QStringLiteral("Using software decoding due to your selection to force %1 without "
+                              "GPU support. This may cause poor streaming performance.")
+            .arg(QLatin1String(what));
+    };
+    const QString encodingHevc = QStringLiteral("Your host PC doesn't support encoding HEVC.");
+
+    // A size H.264 cannot carry makes this start HEVC, which the customer never chose.
+    QVERIFY(choose(m_bridge, 5120, 1440, 60));
+    QCOMPARE(shown(forced("HEVC")), yours("width", "5120x1440"));
+    QCOMPARE(shown(encodingHevc), pcs("width", "5120x1440"));
+    QCOMPARE(shown(QStringLiteral(
+                 "This PC's GPU doesn't support HEVC Main10 decoding for HDR streaming.")),
+             yours("hdr", "HDR"));
+    QVERIFY(m_bridge->setValue(QStringLiteral("videocfg"), hevc));
+    QCOMPARE(shown(forced("HEVC")), yours("videocfg", "HEVC"));
+
+    struct Case {
+        QString engineText;
+        QString codec;
+        QString onAutomatic;
+        QString onCodec;
+    };
+    const auto always = [&](const QString& engineText, const QString& expected) {
+        return Case{ engineText, hevc, expected, expected };
+    };
+    const QString hdrH264 = QStringLiteral("hdr | HDR doesn't work with H.264, so pick another value.");
+    const Case cases[] = {
+        { forced("AV1"), av1, QString(), yours("videocfg", "AV1") },
+        { forced("HEVC"), hevc, QString(), yours("videocfg", "HEVC") },
+        { forced("H.264"), h264, QString(), yours("videocfg", "H.264") },
+        { QStringLiteral("Your host software or GPU doesn't support encoding AV1."), av1,
+          QString(), pcs("videocfg", "AV1") },
+        { encodingHevc, hevc, QString(), pcs("videocfg", "HEVC") },
+        always(forced("HDR"), yours("hdr", "HDR")),
+        always(QStringLiteral("This PC's GPU doesn't support 10-bit HEVC or AV1 decoding for HDR "
+                              "streaming."), yours("hdr", "HDR")),
+        always(QStringLiteral("This PC's GPU doesn't support AV1 Main10 decoding for HDR "
+                              "streaming."), yours("hdr", "HDR")),
+        always(QStringLiteral("This PC's GPU doesn't support HEVC Main10 decoding for HDR "
+                              "streaming."), yours("hdr", "HDR")),
+        always(forced("YUV 4:4:4"), yours("yuv444", "YUV 4:4:4")),
+        always(QStringLiteral("This PC's GPU doesn't support YUV 4:4:4 decoding for selected video "
+                              "codec."), yours("yuv444", "YUV 4:4:4")),
+        always(QStringLiteral("Your host PC doesn't support HDR streaming."), pcs("hdr", "HDR")),
+        always(QStringLiteral("Your host PC and client PC don't support the same HDR video "
+                              "codecs."), pcs("hdr", "HDR")),
+        always(QStringLiteral("Your host PC doesn't support YUV 4:4:4 streaming."),
+               pcs("yuv444", "YUV 4:4:4")),
+        always(QStringLiteral("Your host PC doesn't support YUV 4:4:4 streaming for selected video "
+                              "codec."), pcs("yuv444", "YUV 4:4:4")),
+        always(QStringLiteral("HDR is not supported using the H.264 codec."), hdrH264),
+        always(QStringLiteral("Your host PC and client PC don't support the same video codecs. "
+                              "This may cause poor streaming performance."), QString()),
+        { QStringLiteral("Your client GPU doesn't support H.264 decoding. This may cause poor "
+                         "streaming performance."), h264, QString(), QString() },
+        always(QStringLiteral("Your settings selection to force software decoding may cause poor "
+                              "streaming performance."), QString()),
+    };
+    QVERIFY(choose(m_bridge, 1920, 1080, 60));
+    for (const Case& c : cases) {
+        QVERIFY(m_bridge->setValue(QStringLiteral("videocfg"), automatic));
+        QCOMPARE(shown(c.engineText), c.onAutomatic);
+        QVERIFY(m_bridge->setValue(QStringLiteral("videocfg"), c.codec));
+        QCOMPARE(shown(c.engineText), c.onCodec);
+    }
+
+    QVERIFY(choose(m_bridge, 3840, 2160, 60));
+    QCOMPARE(shown(QStringLiteral(
+                 "GeForce Experience 3.0 or higher is required for 4K streaming.")),
+             pcs("width", "3840x2160"));
+
+    // The engine falls from one codec to the next: a text on another codec changes nothing.
+    QVERIFY(choose(m_bridge, 1920, 1080, 60, av1));
+    QCOMPARE(shown(forced("AV1")), yours("videocfg", "AV1"));
+    m_bridge->noteLaunchWarning(encodingHevc);
+    QCOMPARE(m_bridge->negotiationWarning(QStringLiteral("videocfg")),
+             QStringLiteral("Your graphics card can't use AV1, so pick another value."));
+    QCOMPARE(m_bridge->negotiationWarnings().size(), 1);
 }
 
 QTEST_MAIN(TstSettingsBridge)

@@ -307,80 +307,50 @@ int optionIndex(const Setting& s, const QString& value)
     return -1;
 }
 
-// SeatHub's sentences for a setting the engine could not honour as saved. Composed in
-// `copy.md`'s voice (plain, factual); the engine's own sentence never reaches a screen
-// (D-51, T-03-05) and is kept in `m_warningDiagnostics` for the support bundle only.
-QString warningSentenceFor(const QString& key, const QString& label)
-{
-    if (key == QLatin1String("width") || key == QLatin1String("height")
-        || key == QLatin1String("resolutionPreset")) {
-        return QStringLiteral("This host can't use the resolution you saved, so the stream is "
-                              "running at a different one. Your saved resolution is unchanged.");
-    }
-    if (key == QLatin1String("hdr")) {
-        return QStringLiteral("HDR isn't available for this session, so the stream is running "
-                              "without it. Your saved setting is unchanged.");
-    }
-    if (key == QLatin1String("yuv444")) {
-        return QStringLiteral("YUV 4:4:4 isn't available for this session, so the stream is "
-                              "running without it. Your saved setting is unchanged.");
-    }
-    if (key == QLatin1String("videocfg")) {
-        return QStringLiteral("This host can't encode the video codec you saved, so the stream "
-                              "is using another one. Your saved codec is unchanged.");
-    }
-    if (key == QLatin1String("videodec")) {
-        return QStringLiteral("This PC can't decode with the option you saved, so the stream is "
-                              "using another decoder. Your saved choice is unchanged.");
-    }
-    if (key == QLatin1String("audiocfg")) {
-        return QStringLiteral("This audio configuration isn't available for this session. Your "
-                              "saved setting is unchanged.");
-    }
-    if (key == QLatin1String("mouseacceleration")) {
-        return QStringLiteral("Remote desktop mouse mode can cause problems in games. Your saved "
-                              "setting is unchanged.");
-    }
-    if (key == QLatin1String("multicontroller")) {
-        return QStringLiteral("A connected gamepad has no mapping, so it won't work this "
-                              "session. Your saved setting is unchanged.");
-    }
-    return QStringLiteral("This host couldn't use your saved %1 setting for this session, so the "
-                          "stream is using something else. Your saved value is unchanged.")
-        .arg(label.toLower());
-}
+// What an engine warning is about and what SeatHub says for it. The engine's own sentence never
+// reaches a screen (D-51, T-03-05) and is kept in `m_warningDiagnostics` for the support bundle
+// only.
+enum WarningKind {
+    kYourCard,  // the customer's computer refused it
+    kRentedPc,  // the rented PC refused it
+    kSentence,  // `subject` is the whole sentence
+};
 
-// Longest, most specific phrases first: "…YUV 4:4:4 streaming for selected video codec" must
-// not be caught by the shorter YUV phrase's key before its own is tested.
 struct WarningPattern {
     const char* needle;
     const char* key;
+    WarningKind kind;
+    const char* subject;  // the refused choice; nullptr for the size this start asked for
 };
 
+// Matched in this order. A text that is not here names no setting the customer chose.
 const WarningPattern kWarningPatterns[] = {
-    { "doesn't support yuv 4:4:4 streaming for selected video codec", "yuv444" },
-    { "yuv 4:4:4 decoding for selected video codec", "yuv444" },
-    { "doesn't support yuv 4:4:4 streaming", "yuv444" },
-    { "force yuv 4:4:4 without gpu support", "videodec" },
-    { "geforce experience 3.0 or higher is required for 4k streaming", "width" },
-    { "10-bit hevc or av1 decoding for hdr", "hdr" },
-    { "av1 main10 decoding for hdr", "hdr" },
-    { "hevc main10 decoding for hdr", "hdr" },
-    { "hdr is not supported using the h.264 codec", "hdr" },
-    { "force hdr without gpu support", "videodec" },
-    { "doesn't support hdr streaming", "hdr" },
-    { "don't support the same hdr video codecs", "hdr" },
-    { "force av1 without gpu support", "videodec" },
-    { "force hevc without gpu support", "videodec" },
-    { "force software decoding", "videodec" },
-    { "doesn't support encoding av1", "videocfg" },
-    { "doesn't support encoding hevc", "videocfg" },
-    { "don't support the same video codecs", "videocfg" },
-    { "doesn't support h.264 decoding", "videodec" },
-    { "surround sound setting is not supported", "audiocfg" },
-    { "failed to open audio device", "audiocfg" },
-    { "gamepad has no mapping", "multicontroller" },
-    { "remote desktop mouse mode", "mouseacceleration" },
+    { "force av1 without gpu support", "videocfg", kYourCard, "AV1" },
+    { "force hevc without gpu support", "videocfg", kYourCard, "HEVC" },
+    { "force h.264 without gpu support", "videocfg", kYourCard, "H.264" },
+    { "force hdr without gpu support", "hdr", kYourCard, "HDR" },
+    { "decoding for hdr", "hdr", kYourCard, "HDR" },
+    { "force yuv 4:4:4 without gpu support", "yuv444", kYourCard, "YUV 4:4:4" },
+    { "yuv 4:4:4 decoding", "yuv444", kYourCard, "YUV 4:4:4" },
+    { "doesn't support encoding av1", "videocfg", kRentedPc, "AV1" },
+    { "doesn't support encoding hevc", "videocfg", kRentedPc, "HEVC" },
+    { "doesn't support hdr streaming", "hdr", kRentedPc, "HDR" },
+    { "the same hdr video codecs", "hdr", kRentedPc, "HDR" },
+    { "doesn't support yuv 4:4:4 streaming", "yuv444", kRentedPc, "YUV 4:4:4" },
+    { "hdr is not supported using the h.264 codec", "hdr", kSentence,
+      "HDR doesn't work with H.264, so pick another value." },
+    { "required for 4k streaming", "width", kRentedPc, nullptr },
+    { "surround sound setting is not supported", "audiocfg", kSentence,
+      "This audio configuration isn't available for this session. Your saved setting is "
+      "unchanged." },
+    { "failed to open audio device", "audiocfg", kSentence,
+      "This audio configuration isn't available for this session. Your saved setting is "
+      "unchanged." },
+    { "gamepad has no mapping", "multicontroller", kSentence,
+      "A connected gamepad has no mapping, so it won't work this session. Your saved setting is "
+      "unchanged." },
+    { "remote desktop mouse mode", "mouseacceleration", kSentence,
+      "Remote desktop mouse mode can cause problems in games. Your saved setting is unchanged." },
 };
 
 } // namespace
@@ -876,6 +846,13 @@ bool SettingsBridge::writeThrough(const QString& key, const QVariant& value)
         return false;
     }
 
+    // A warning is about the value the customer has just replaced.
+    const QString warned = key == QLatin1String("height") ? QStringLiteral("width") : key;
+    if (m_warningSentences.remove(warned)) {
+        m_warningDiagnostics.remove(warned);
+        emit negotiationChanged();
+    }
+
     save();
     m_rateNote.clear();
     emit valueChanged(key);
@@ -1336,17 +1313,6 @@ QString SettingsBridge::negotiationWarning(const QString& key) const
     return m_warningSentences.value(key);
 }
 
-QString SettingsBridge::warningKeyFor(const QString& engineText)
-{
-    const QString haystack = engineText.toLower();
-    for (const WarningPattern& p : kWarningPatterns) {
-        if (haystack.contains(QLatin1String(p.needle))) {
-            return QString::fromLatin1(p.key);
-        }
-    }
-    return {};
-}
-
 // ------------------------------------------------------------------ lifecycle hooks
 
 bool SettingsBridge::statsOverlayShownAtStart() const
@@ -1382,6 +1348,12 @@ void SettingsBridge::prepareForSession()
     // that reads `StreamingPreferences` (T-05-45).
     applyForcedValues();
     recomputeShowPerfOverlay();
+    // F45: a refused setting stays named until this next start.
+    if (!m_warningSentences.isEmpty()) {
+        m_warningSentences.clear();
+        m_warningDiagnostics.clear();
+        emit negotiationChanged();
+    }
     // Keep the producer alive without changing or persisting the customer's visible rows.
     m_preferences->showPerformanceOverlay = true;
 
@@ -1396,8 +1368,9 @@ void SettingsBridge::prepareForSession()
     const PcScreenModes::Mode asked = askedMode();
     int codec = m_keptCodec;
     // Automatic may pick H.264 on a computer without an HEVC chip, and H.264 cannot carry it.
-    if (codec == StreamingPreferences::VCC_AUTO
-        && PcScreenModes::aboveH264Limit(asked.width, asked.height)) {
+    m_codecForcedForSize = codec == StreamingPreferences::VCC_AUTO
+        && PcScreenModes::aboveH264Limit(asked.width, asked.height);
+    if (m_codecForcedForSize) {
         codec = StreamingPreferences::VCC_FORCE_HEVC;
     }
     setEnginePair(asked, codec);
@@ -1414,29 +1387,58 @@ void SettingsBridge::noteConnectionStarted()
 
 void SettingsBridge::noteSessionFinished()
 {
-    // A-68 / D-06 reversal: there is no session override to clear any more.
-    if (m_connectionStarted || !m_warningSentences.isEmpty()) {
+    // The negotiated values go with the connection. A refused setting stays named until the next
+    // start (F45).
+    if (m_connectionStarted) {
         m_connectionStarted = false;
-        m_warningSentences.clear();
-        m_warningDiagnostics.clear();
         emit negotiationChanged();
     }
 }
 
 void SettingsBridge::noteLaunchWarning(const QString& engineText)
 {
-    const QString key = warningKeyFor(engineText);
-    if (key.isEmpty() || !findSetting(key)) {
-        // Not attributable to a setting we expose; nothing to show the customer. The sentence
-        // is still engine text, so it never becomes customer-facing copy (D-51).
-        qCInfo(seathubSettings) << "engine launch warning (not attributable to an exposed setting)";
+    const QString haystack = engineText.toLower();
+    const WarningPattern* pattern = nullptr;
+    for (const WarningPattern& p : kWarningPatterns) {
+        if (haystack.contains(QLatin1String(p.needle))) {
+            pattern = &p;
+            break;
+        }
+    }
+    if (pattern == nullptr) {
+        // Not attributable to a choice the customer made; nothing to show. The sentence is still
+        // engine text, so it never becomes customer-facing copy (D-51).
+        qCInfo(seathubSettings) << "engine launch warning (not attributable to a choice)";
         return;
+    }
+
+    QString key = QString::fromLatin1(pattern->key);
+    const QString askedSize = sizeName(m_preferences->width, m_preferences->height);
+    QString subject = pattern->subject ? QString::fromLatin1(pattern->subject) : askedSize;
+    if (key == QLatin1String("videocfg")) {
+        if (m_codecForcedForSize && subject == QLatin1String("HEVC")) {
+            // The size made this start HEVC, so the size is what the customer chose.
+            key = QStringLiteral("width");
+            subject = askedSize;
+        } else if (!getSavedValue(key).toString().startsWith(subject)) {
+            // The engine falls from one codec to the next; only the saved one is the customer's.
+            qCInfo(seathubSettings) << "engine launch warning about a codec nobody chose";
+            return;
+        }
+    }
+
+    QString sentence = subject;
+    if (pattern->kind == kYourCard) {
+        sentence = QStringLiteral("Your graphics card can't use %1, so pick another value.")
+                       .arg(subject);
+    } else if (pattern->kind == kRentedPc) {
+        sentence = QStringLiteral("The PC can't use %1, so pick another value.").arg(subject);
     }
 
     if (!m_warningDiagnostics.contains(key)) {
         m_warningDiagnostics.insert(key, engineText);
     }
-    m_warningSentences.insert(key, warningSentenceFor(key, labelOf(key)));
+    m_warningSentences.insert(key, sentence);
 
     // D-14: the saved preference is never rewritten by a fallback.
     qCInfo(seathubSettings) << "engine reported a fallback for" << key

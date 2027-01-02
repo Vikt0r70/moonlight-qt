@@ -189,11 +189,12 @@ public:
     void prepareForSession();
     /// D-14: from here on a negotiated value can be reported.
     void noteConnectionStarted();
-    /// D-14/D-37: the session is over - negotiated results go stale and overrides are dropped.
+    /// D-14: the session is over - negotiated results go stale. A refused setting stays named
+    /// until the next `prepareForSession()` or a change of that setting.
     void noteSessionFinished();
     /// The engine's public `displayLaunchWarning(QString)` seam. The text is matched to the
-    /// setting it concerns and kept for diagnostics only; what the customer reads is SeatHub's
-    /// own sentence.
+    /// choice of the customer's it concerns, if any, and kept for diagnostics only; what the
+    /// customer reads is SeatHub's own sentence.
     void noteLaunchWarning(const QString& engineText);
 
     bool writable() const;
@@ -224,8 +225,6 @@ private:
     /// D-23/CUST-17: `showperfoverlay` follows the eleven stats toggles - on when any is on, off
     /// when none is - recomputed on every load and on every toggle write.
     void recomputeShowPerfOverlay();
-    /// The setting an engine warning is about, or an empty string when it cannot be attributed.
-    static QString warningKeyFor(const QString& engineText);
     /// The only save of the preference object: it always writes the customer's own pair.
     void save();
     /// Puts a size, rate and codec into the preference object, without saving.
@@ -245,6 +244,8 @@ private:
     bool m_hasKept = false;
     PcScreenModes::Mode m_keptMode{};
     int m_keptCodec = 0;
+    // The last start asked for HEVC only because of its size.
+    bool m_codecForcedForSize = false;
 
     bool m_hasTestScreen = false;
     PcScreenModes::Mode m_testScreen{};
