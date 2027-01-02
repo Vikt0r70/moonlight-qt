@@ -1373,6 +1373,7 @@ void SeatHubClient::beginSession(const QString& sessionId)
     m_activeTermsLatched = false;
     m_endDelivery = EndDelivery::Legacy;
     m_endReaskScheduled = false;
+    ++m_endReaskToken;
     m_hasSentEndEntry = false;
     m_sentEndSessionId.clear();
     m_sentEndAccountId.clear();
@@ -1605,6 +1606,7 @@ void SeatHubClient::setSignedIn(bool signedIn)
         // H13: an ACTIVE latch belongs to the account and attempt whose server word set it.
         m_activeTermsLatched = false;
         m_endReaskScheduled = false;
+        ++m_endReaskToken;
     }
     emit signedInChanged();
     updateDiagnosticsNotice();
@@ -1652,6 +1654,7 @@ void SeatHubClient::setAttachedSession(const QString& sessionId)
         // H13: the ACTIVE terms belonged to that attached attempt.
         m_activeTermsLatched = false;
         m_endReaskScheduled = false;
+        ++m_endReaskToken;
     }
 }
 
@@ -1786,6 +1789,7 @@ void SeatHubClient::handleEndChoiceAnswered(const EndChoiceAnswer& answer)
         return;
     }
     adoptEndChoice(answer);
+    ++m_endReaskToken; // 06-07: answered, so no running time may end the rental.
     dispatchCustomerEnd();
     if (streamLost) {
         // The chosen End replaces the one saved when the connection dropped.
@@ -4257,6 +4261,8 @@ void SeatHubClient::interrupt()
         finishPlay(QStringLiteral("cancelled"), QStringLiteral("cancelled"), m_lastFailedStep);
         m_liveness->stop();
         endAttachedSessionBeforeStream(false);
+        // 06-07: an engine kept for a question between two starts must not stay attached.
+        releaseEngineSession();
         m_sessionChannel->close();
         resetConnecting();
         setHomeStatus(QString::fromLatin1(kHomeReady));
@@ -4278,10 +4284,43 @@ bool SeatHubClient::requestEndChoice(QWindow* owner)
 
 void SeatHubClient::askEndAgain(QWindow* owner, const EndChoiceAnswer& first)
 {
+    // Raised first, so no earlier time can end what this question stands for.
+    const quint64 token = ++m_endReaskToken;
     m_endReaskFirst = first;
     askEndChoice(owner, true, &first);
     // Which question this opened; 0 when none could open.
     m_endReaskNumber = seathub::endChoiceNumber();
+
+    // 06-07: nobody answering ends the rental. This thread's Qt timers may stand still while the
+    // picture runs, so the time is counted on the control plane's thread. The pointer is captured
+    // by value: the destructor nulls the member (WR-11).
+    ControlPlaneClient* controlPlane = m_controlPlane;
+    const QString sessionId = m_sessionId;
+    const int milliseconds = m_endQuestionAnswerMs;
+    QMetaObject::invokeMethod(controlPlane, [this, controlPlane, token, sessionId, milliseconds]() {
+        QTimer::singleShot(milliseconds, controlPlane, [this, token, sessionId]() {
+            onClientThread(this, [this, token, sessionId]() {
+                // The number covers a question that never opened, a closed one and a newer one.
+                const int question = seathub::endChoiceNumber();
+                if (token != m_endReaskToken || m_sessionId != sessionId || m_rentalOverByServer
+                    || m_endChoiceHas || m_endDispatchedForAttempt || m_endStopRequested
+                    || question == 0 || question != m_endReaskNumber) {
+                    return;
+                }
+                endWithoutAnswer();
+            });
+        });
+    });
+}
+
+void SeatHubClient::endWithoutAnswer()
+{
+    qCInfo(seathubClient) << "no answer to the End question, ending the rental:" << m_sessionId;
+    seathub::dismissEndChoice();
+    // An engine a Cancel had stopped would otherwise be released without an End.
+    m_cancelStopRequested = false;
+    m_endDelivery = EndDelivery::Legacy;
+    interrupt();
 }
 
 bool SeatHubClient::askEndChoice(QWindow* owner, bool serverConfirmedActive,
@@ -7640,6 +7679,7 @@ void SeatHubClient::handleSessionState(const SessionInfo& session)
         // H13: the ACTIVE latch belongs to a live attempt; a terminal answer clears it.
         m_activeTermsLatched = false;
         m_endReaskScheduled = false;
+        ++m_endReaskToken;
         const bool wasAlreadyEnded = m_sessionEnded;
         // D-18 (08-04): a window that was still waiting and is ended by the customer's own newer Play
         // (`REPLACED_BY_PLAY`) or converted into a return hold (`SEAT_HELD`) goes Home quietly - no
@@ -8269,7 +8309,10 @@ SeatHubClient::SecondStartVerdict SeatHubClient::secondStartVerdict() const
     if (!m_secondStartSessionId.isEmpty() && m_sessionId != m_secondStartSessionId) {
         return SecondStartVerdict::Stop;
     }
+    // `m_customerQuit` without a sent End: the rental is being ended without an answer, so no second
+    // start; an answered End keeps its own rule below.
     if (m_connectFailed || m_streamStarted || m_cancelRequested || m_endStopRequested
+        || (m_customerQuit && !m_endDispatchedForAttempt)
         || m_sessionEnded || m_horizonExpired || m_pendingSignedOutNotice || m_signedOutNotice) {
         return SecondStartVerdict::Stop;
     }
@@ -8300,6 +8343,8 @@ void SeatHubClient::resetSecondStart()
     m_secondStartPhase = SecondStartPhase::None;
     m_secondStartFacts = SecondStartFacts();
     m_secondStartSessionId.clear();
+    m_gapQuestionNumber = 0;
+    m_gapQuestionClock.invalidate();
     if (m_secondStartTimer) {
         m_secondStartTimer->stop();
     }
@@ -8320,9 +8365,24 @@ void SeatHubClient::onSecondStartTimer()
             cancelPairingBeforeJournalClose(m_pairing);
         }
         m_secondStartPhase = SecondStartPhase::Waiting;
+        // 06-07: the first question, open between two starts, has its time counted here: no
+        // picture runs. A question asked again is timed by `askEndAgain()`.
+        const int question = seathub::endChoiceNumber();
+        if (question == 0 || question == m_endReaskNumber || m_endChoiceHas) {
+            m_gapQuestionNumber = 0;
+            m_gapQuestionClock.invalidate();
+        } else if (question != m_gapQuestionNumber) {
+            m_gapQuestionNumber = question;
+            m_gapQuestionClock.start();
+        } else if (m_gapQuestionClock.hasExpired(m_endQuestionAnswerMs)) {
+            endWithoutAnswer();
+            return;
+        }
         startSecondStartTimer(kReconnectQuestionRecheckMs);
         return;
     }
+    m_gapQuestionNumber = 0;
+    m_gapQuestionClock.invalidate();
     if (m_secondStartPhase == SecondStartPhase::Waiting) {
         // The engine kept while the End question was open is no longer needed.
         releaseEngineSession();

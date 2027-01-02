@@ -1331,6 +1331,8 @@ private:
     /// start's search (`timing.md`: the existing 30 s pairing clock).
     static constexpr int kSecondStartWaitMs = 3000;
     static constexpr int kSecondStartBoundMs = 30000;
+    /// 06-07: an End question nobody answers ends the rental after this time.
+    static constexpr int kEndQuestionAnswerMs = 60000;
     void handleReconnectPairingCompleted(quint64 tag, const QString& clientUuid);
     void handleReconnectPairingFailed(quint64 tag, const SeatHubFailure& failure);
 
@@ -1499,6 +1501,8 @@ private:
     void startSecondStartTimer(int milliseconds);
     void stopSecondStartTimer();
     void resetSecondStart();
+    /// Ends the rental because nobody answered the End question.
+    void endWithoutAnswer();
     void showPreStreamStageFailure(const QString& stage, int errorCode, const QString& failingPorts,
                                    const PortTestResult& portTest, int attempt);
     void showSecondStartFailure(bool cancelSearch = true);
@@ -1915,7 +1919,12 @@ private:
     /// none).
     EndChoiceAnswer m_endReaskFirst{true, 10, false};
     int m_endReaskNumber = 0;
-    int m_endQuestionAnswerMs = 0;
+    int m_endQuestionAnswerMs = kEndQuestionAnswerMs;
+    /// Only the newest question's time may end the rental.
+    quint64 m_endReaskToken = 0;
+    /// The first question between two starts, and how long it has been open there.
+    int m_gapQuestionNumber = 0;
+    QElapsedTimer m_gapQuestionClock;
     /// The exact intent handed to the current teardown, read back from disk after its durable
     /// write. A delayed answer retires only these bytes, so a newer confirmed record survives.
     EndOutbox::Entry m_sentEndEntry;
