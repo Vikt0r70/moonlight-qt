@@ -17,7 +17,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, seathub/v3.0-phase1]
+    branches: [main, seathub/v3.0-phase1, seathub/v3.1-look]
 
 permissions:
   contents: read
@@ -306,11 +306,24 @@ jobs:
       # sentry-native 0.17.1 install the build above produced; prints ALL_SUITES_PASSED only when all pass.
       - name: Run all suites
         shell: pwsh
+        env:
+          # tests/ui_fixture.h's savePicture writes <state>@<width>.png here and creates the folder
+          # itself (QDir::mkpath), so it need not exist beforehand. The upload below runs even when
+          # a suite fails, so partial pictures are kept.
+          SEATHUB_LOOK_DIR: ${{ runner.temp }}\seathub-look-pictures
         run: |
           $ErrorActionPreference = 'Stop'
           $out = (& cmd.exe /d /s /c 'tests\run-all-suites.cmd' 2>&1 | Out-String)
           Write-Host $out
           if ($out -notmatch 'ALL_SUITES_PASSED') { throw "run-all-suites did not pass." }
+
+      - name: Upload look pictures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SeatHub-look-pictures
+          path: ${{ runner.temp }}\seathub-look-pictures
+          if-no-files-found: warn
 
       # ADR-0063, D-01/SC-10, D-12: runs for every build. No DSN may ever be compiled into what
       # ships (a DSN can only submit events, but D-45 still forbids shipping one), and no PDB may
@@ -372,6 +385,9 @@ jobs:
       # (main repo commit de6217c) for the identical "Project not found" failure mode. The token
       # is read only through env, never placed on a command line or echoed.
       - name: Upload SeatHub's symbols to Sentry
+        # Hard condition: no secret is reachable from a run of seathub/v3.1-look (push or PR head);
+        # main and seathub/main keep this step exactly as before.
+        if: github.ref != 'refs/heads/seathub/v3.1-look' && github.head_ref != 'seathub/v3.1-look'
         shell: pwsh
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}  # zizmor: ignore[secrets-outside-env] -- the fork build keeps symbol upload until plan 01-09 Task 3 deletes this secret; giving the build job an environment would make every work-branch push wait on production rules
@@ -531,7 +547,9 @@ jobs:
     # The condition must stay non-constant: actionlint rejects `if: false` [if-cond], and a
     # rejected static-checks gate would stop every push before build and test (REL-01). The
     # repository variable RENTAPC_FORK_PUBLISH is unset on this fork, so the job stays skipped.
-    if: vars.RENTAPC_FORK_PUBLISH == 'true'
+    # seathub/v3.1-look is excluded outright (push or PR head), so no secret, deploy key or
+    # publish step is reachable from a run on that branch whatever the variable says.
+    if: vars.RENTAPC_FORK_PUBLISH == 'true' && github.ref != 'refs/heads/seathub/v3.1-look' && github.head_ref != 'seathub/v3.1-look'
     timeout-minutes: 30
     environment: production
     # `contents: write` is only for the GitHub Release at the end (owner decision A-22).
