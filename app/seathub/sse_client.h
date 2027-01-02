@@ -32,6 +32,19 @@ class QNetworkReply;
 class QTimer;
 class ControlPlaneClient;
 
+/// `Account1.return_hold` (ADR-0187 AD-3): the customer's held PC as the account frame carries it.
+/// Absent/null reads as no hold; the struct never carries a host id.
+struct ReturnHoldInfo
+{
+    QString holdId;
+    QString kind;
+    QString expiresAt;
+    bool paused = false;
+    /// 3.67.0/ADR-0211 item 4b: true when the customer's End of this converted hold qualifies
+    /// for the 5-minute Cancel minimum. Optional; absent reads false.
+    bool cancelMinimumApplies = false;
+};
+
 /// `AccountStateEvent.account` (`docs/spec/openapi.yaml`): the `account:{user_id}` topic's
 /// snapshot and `GET /api/account-state`'s body. Defensive like `SessionInfo::parse` - a
 /// malformed or absent field reads empty/zero, never a crash (T-06.4-46).
@@ -47,11 +60,38 @@ struct AccountStateInfo
     QString openTopupNoticeId;
     /// `SignupStage`: `email_pending` | `phone_pending` | `complete`.
     QString signupStage;
+    /// `access_status` (`pending` for a waiting account), empty when the server sent none.
+    QString accessStatus;
+    /// The held PC, or an empty `holdId` when the account has none.
+    ReturnHoldInfo returnHold;
 
     static bool parse(const QJsonObject& account, AccountStateInfo* out);
 };
 // Crosses a QSignalSpy/queued-connection boundary the same way `SessionInfo` already does.
 Q_DECLARE_METATYPE(AccountStateInfo)
+
+/// `session.command` (ADR-0190 AD-2): one customer control RentaHub sent, as the control plane
+/// re-emits it on this customer's own live `session:{id}` topic. The frame is
+/// `{"command":{"id","kind","issued_at"},"session_id"}`; `kind` is one of the five frozen values and
+/// is left unvalidated here, because "which kinds this build acts on" belongs with the action, not
+/// the wire parser. `session_id` is what lets the facade drop a command aimed at another attempt
+/// (finding 5), so a frame without it is nothing to act on. Defensive like `SessionInfo::parse`: a
+/// command with no id, no kind or no session reads as nothing to act on, never a crash.
+struct SessionCommandInfo
+{
+    /// The server's own row id. RentaPC acts on one id once (ADR-0190 AD-3).
+    QString id;
+    /// `end_question` | `toggle_stats` | `toggle_fullscreen` | `minimize` | `release_input`.
+    QString kind;
+    /// The session the command was issued for, from the frame's `session_id` beside `command`.
+    QString sessionId;
+    /// The server's `issued_at`, evidence only; the client never compares it to its own clock.
+    QString issuedAt;
+
+    static bool parse(const QJsonObject& command, const QString& sessionId,
+                      SessionCommandInfo* out);
+};
+Q_DECLARE_METATYPE(SessionCommandInfo)
 
 /// One connection's frame reader and the connection's own state machine (Task 2: L3-L5,
 /// ADR-0067). Owns no `QNetworkAccessManager` of its own - `openAccountStream()` on the
@@ -92,6 +132,12 @@ public:
 
     QString state() const { return m_state; }
 
+    /// ADR-0187 AD-3/B5: a counter incremented for every `account.state` frame this connection
+    /// dispatches. The facade records it before an account GET and drops the answer if it moved, so
+    /// a slower read can never restore a hold a newer frame already cleared. Monotonic for the life
+    /// of the object, across reconnects.
+    quint64 accountFrameSequence() const { return m_accountFrameSeq; }
+
     /// V-COUNTDOWN (ADR-0083 decision 7): whole seconds until this client's own scheduled
     /// reconnect fires, or -1 when no retry is armed (an attempt is in flight, or it is live or
     /// stopped). The facade takes the sooner of this and its own 10 s fallback read.
@@ -109,6 +155,10 @@ public:
     /// existing connect timeout). `stream.alive` is not a substitute - only `stream.hello` stops
     /// this timer.
     void setHelloTimeoutMs(int ms);
+    /// ADR-0179 (`docs/spec/timing.md` L4): 2 000 ms by default. Armed when 2xx response metadata
+    /// arrives on an attempt; the first dispatched frame stops it (a comment line is not a frame).
+    /// On expiry the connection is aborted and retried through the ordinary loss path.
+    void setFirstFrameTimeoutMs(int ms);
     /// L5: 10 000 ms by default (`docs/spec/timing.md` L5) - not live this long starts the fallback
     /// read (`pausedChanged`); with no hello this long the live-updates indicator shows
     /// (`liveUpdatesLostChanged`, R7).
@@ -172,6 +222,9 @@ signals:
     /// `session.state`, parsed by the same `SessionInfo::parse` the REST routes use - one parser,
     /// so the two can never disagree.
     void sessionState(const SessionInfo& session);
+    /// `session.command` (ADR-0190 AD-2, HUB-03/HUB-04): one customer control, emitted once per
+    /// frame the server sends. The facade owns the session guard and the act-once rule.
+    void sessionCommand(const SessionCommandInfo& command);
 
 private:
     void processLine(const QByteArray& line);
@@ -192,6 +245,7 @@ private:
     double jitterValue() const;
 
     void handleReadyRead();
+    void handleMetaDataChanged();
     void handleFinished();
     void onHello(int aliveMs);
     void onAlive();
@@ -216,6 +270,16 @@ private:
     /// R7: true once the current attempt has received any `stream.hello`; clears at the start of every
     /// new attempt. A close of a connection with this set starts the loss clock.
     bool m_connectionHelloed = false;
+    /// ADR-0179: true once 2xx metadata has armed this attempt's first-frame deadline, so later
+    /// metadata signals (redirects, a second header block) cannot re-arm it.
+    bool m_firstFrameArmed = false;
+    /// ADR-0179: true once this attempt has dispatched a frame; a frame stops the deadline and no
+    /// later metadata signal may arm it again.
+    bool m_firstFrameSeen = false;
+    /// ADR-0179: elapsed ms at 2xx metadata and at the first body bytes of this attempt, `-1` when
+    /// absent; the loss line logs both as durations only.
+    int m_headersMs = -1;
+    int m_firstByteMs = -1;
     /// R7: the indicator is showing (`liveUpdatesLostChanged(true)` was the last one emitted).
     bool m_updatesLost = false;
     /// The `reason` from the most recent `stream.closing` frame on the current attempt, consumed
@@ -232,6 +296,11 @@ private:
     /// V-L4: single-shot, `m_helloTimeoutMs`; armed on every attempt, stopped by `stream.hello`.
     /// A connection that never hellos this long is aborted and retried.
     QTimer* m_helloTimer = nullptr;
+    /// ADR-0179: single-shot, `m_firstFrameTimeoutMs`; armed once per attempt when 2xx response
+    /// metadata arrives, stopped by the first dispatched frame. A headered connection that stays
+    /// silent is aborted and retried through the ordinary loss path.
+    QTimer* m_firstFrameTimer = nullptr;
+    quint64 m_accountFrameSeq = 0;
     /// R7: single-shot, `m_pausedDelayMs` (L5's 10 s - the only duration); see `liveUpdatesLostChanged`.
     QTimer* m_lostTimer = nullptr;
     QTimer* m_reconnectTimer = nullptr;
@@ -246,6 +315,7 @@ private:
     int m_pausedDelayMs = 10000;
     int m_reconnectCapMs = 30000;
     int m_helloTimeoutMs = 15000;
+    int m_firstFrameTimeoutMs = 2000;
     std::function<double()> m_jitterProvider;
 
     static const int kLiveResetMs = 60000;

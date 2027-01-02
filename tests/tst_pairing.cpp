@@ -206,10 +206,22 @@ public:
     QList<int> statuses;
     QList<QByteArray> bodies;
     int calls = 0;
+    // CR-02: after the PC check the controller reads the rental again. Reconnect tests opt in so
+    // that fresh read gets a real ACTIVE session document instead of the authorization JSON.
+    bool answerSessionAsActive = false;
 
 protected:
-    QNetworkReply* createRequest(Operation, const QNetworkRequest&, QIODevice*) override
+    QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
     {
+        if (answerSessionAsActive && !request.url().path().endsWith(QLatin1String("/pairing"))) {
+            QJsonObject session;
+            session.insert(QStringLiteral("id"), QLatin1String(kSessionId));
+            session.insert(QStringLiteral("state"), QStringLiteral("ACTIVE"));
+            session.insert(QStringLiteral("quality_profile"), QStringLiteral("1080p60"));
+            session.insert(QStringLiteral("minutes_billed"), 0);
+            session.insert(QStringLiteral("reconnect_count"), 0);
+            return new FakeReply(200, QJsonDocument(session).toJson(QJsonDocument::Compact), this);
+        }
         const int index = qMin(calls, statuses.size() - 1);
         const int status = statuses.isEmpty() ? 200 : statuses.at(qMax(0, index));
         const QByteArray body = bodies.isEmpty() ? QByteArray() : bodies.at(qMax(0, index));
@@ -229,6 +241,7 @@ public:
     QString sessionState = QStringLiteral("PREPARING");
     QString sessionId = QLatin1String(kSessionId);
     int sessionReads = 0;
+    int failSessionReadNumber = 0;
     int pairingPolls = 0;
     /// Answers for the first `/pairing` requests, one each and in order. Once they are used up the
     /// documented 409 below answers, as it always did.
@@ -252,6 +265,9 @@ protected:
             return new FakeReply(409, QJsonDocument(object).toJson(QJsonDocument::Compact), this);
         }
         ++sessionReads;
+        if (failSessionReadNumber > 0 && sessionReads == failSessionReadNumber) {
+            return new FakeReply(0, QByteArray(), this);
+        }
         QJsonObject session;
         session.insert(QStringLiteral("id"), sessionId);
         session.insert(QStringLiteral("state"), sessionState);
@@ -270,6 +286,31 @@ QByteArray conflictBody()
     object.insert(QStringLiteral("status"), false);
     object.insert(QStringLiteral("error"), QStringLiteral("The session isn't ready yet."));
     object.insert(QStringLiteral("reference"), QStringLiteral("SH-3K2XQ1"));
+    return QJsonDocument(object).toJson(QJsonDocument::Compact);
+}
+
+// The canonical Error body for a non-2xx pairing answer.
+QByteArray authorizationErrorBody(int statusCode, const QString& reference)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("status_code"), statusCode);
+    object.insert(QStringLiteral("status"), false);
+    object.insert(QStringLiteral("error"), QStringLiteral("Not now."));
+    object.insert(QStringLiteral("reference"), reference);
+    return QJsonDocument(object).toJson(QJsonDocument::Compact);
+}
+
+// A 412 refusal of the `session.no_verified_path` kind with the given reason.
+QByteArray pathRefusalBody(const QString& reason)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("status_code"), 412);
+    object.insert(QStringLiteral("status"), false);
+    object.insert(QStringLiteral("error"), QStringLiteral("We could not verify a path."));
+    object.insert(QStringLiteral("reference"), QStringLiteral("SH-4K2XQ1"));
+    object.insert(QStringLiteral("kind"), QStringLiteral("session.no_verified_path"));
+    object.insert(QStringLiteral("refusal_reason"), reason);
+    object.insert(QStringLiteral("retryable"), true);
     return QJsonDocument(object).toJson(QJsonDocument::Compact);
 }
 
@@ -317,14 +358,39 @@ public:
     int clears = 0;
     PairingTarget lastClearedTarget;
     int responseDelayMs = 0;
+    // Reconnect: answer "nothing answered" this many times before the `ok`/`engineError` answer.
+    int notAnswered = 0;
+    // CR-10: hold the completion until the test explicitly delivers it while the controller lives.
+    bool holdResponse = false;
+    std::function<void(bool, const QString&, const QString&)> heldDone;
+
+    void deliverHeld()
+    {
+        auto done = std::move(heldDone);
+        heldDone = {};
+        if (done) {
+            done(ok, uuid, engineError);
+        }
+    }
 
     void pair(const PairingTarget& target,
               std::function<void(bool, const QString&, const QString&)> done) override
     {
         ++calls;
         lastTarget = target;
+        if (holdResponse) {
+            heldDone = std::move(done);
+            return;
+        }
         // Delivered asynchronously, like a real handshake.
-        QTimer::singleShot(responseDelayMs, [done, this]() { done(ok, uuid, engineError); });
+        QTimer::singleShot(responseDelayMs, [done, this]() {
+            if (notAnswered > 0) {
+                --notAnswered;
+                done(false, QString(), QString());
+                return;
+            }
+            done(ok, uuid, engineError);
+        });
     }
 
     void clearPendingPairing(const PairingTarget& target) override
@@ -470,6 +536,62 @@ protected:
     QNetworkReply* createRequest(Operation, const QNetworkRequest&, QIODevice*) override
     {
         ++calls;
+        return new StallingReply(this);
+    }
+};
+
+// 08-62: answers the first `/pairing` read with `firstStatus`/`firstBody`, then with `outageStatus`
+// (0 = nothing reached, 5xx = server error) until `ready` is set, and with a READY+PIN answer after.
+// Session reads always answer a PREPARING row.
+class OutageUntilReadyNetworkAccessManager : public QNetworkAccessManager
+{
+    Q_OBJECT
+
+public:
+    int firstStatus = 409;
+    QByteArray firstBody;
+    int outageStatus = 0;
+    bool ready = false;
+    int pairingPolls = 0;
+
+protected:
+    QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
+    {
+        if (request.url().path().endsWith(QLatin1String("/pairing"))) {
+            ++pairingPolls;
+            if (pairingPolls == 1) {
+                return new FakeReply(firstStatus, firstBody, this);
+            }
+            if (ready) {
+                return new FakeReply(200, authorizationBody(QString::fromLatin1(kPin),
+                                                            QStringLiteral("READY")), this);
+            }
+            return new FakeReply(outageStatus, QByteArray(), this);
+        }
+        QJsonObject session;
+        session.insert(QStringLiteral("id"), QLatin1String(kSessionId));
+        session.insert(QStringLiteral("state"), QStringLiteral("PREPARING"));
+        return new FakeReply(200, QJsonDocument(session).toJson(QJsonDocument::Compact), this);
+    }
+};
+
+// 08-62: answers the first `/pairing` read with READY and no PIN (which starts the pairing clock),
+// then stalls every request - the connection where the next read never returns.
+class ReadyThenStallNetworkAccessManager : public QNetworkAccessManager
+{
+    Q_OBJECT
+
+public:
+    int calls = 0;
+    int pairingCalls = 0;
+
+protected:
+    QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
+    {
+        ++calls;
+        if (request.url().path().endsWith(QLatin1String("/pairing")) && ++pairingCalls == 1) {
+            return new FakeReply(200, authorizationBody(QString(), QStringLiteral("READY")), this);
+        }
         return new StallingReply(this);
     }
 };
@@ -710,6 +832,327 @@ private slots:
         // Granted exactly once - for the READY answer, never for the waiting one.
         QCOMPARE(granted.count(), 1);
         QCOMPARE(seam->calls, 1);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // FIX-01: a lost or failed poll mid-wait is transient, never the end of the boot wait.
+    // -----------------------------------------------------------------------------------------
+
+    void aLostPollMidWaitDoesNotEndTheWait()
+    {
+        // A poll that never reached the control plane (status 0) is a lost poll, not a refusal:
+        // the wait keeps its running clock, the next poll is asked for, and a later READY answer
+        // still pairs. A first customer on a slow boot must not lose the session to one dropped
+        // request.
+        PairingController controller;
+        auto* fake = new PathNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+
+        fake->authorizations.append(
+            qMakePair(200, authorizationBody(QString(), QStringLiteral("PREPARING"))));
+        fake->authorizations.append(qMakePair(0, QByteArray()));
+        fake->authorizations.append(
+            qMakePair(200, authorizationBody(QString::fromLatin1(kPin), QStringLiteral("READY"))));
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy granted(&controller, &PairingController::authorizationGranted);
+        QSignalSpy records(&controller, &PairingController::attemptRecorded);
+
+        controller.start(QString::fromLatin1(kSessionId));
+
+        QTRY_COMPARE(completed.count(), 1);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(granted.count(), 1);
+        QCOMPARE(seam->calls, 1);
+        QCOMPARE(seam->lastTarget.pairingPin, QString::fromLatin1(kPin));
+        // Three polls: the waiting answer, the lost one, and the READY answer that paired.
+        QCOMPARE(fake->pairingPolls, 3);
+        for (const auto& record : records) {
+            QVERIFY2(record.first().value<AttemptRecord>().outcome != QLatin1String("refused"),
+                     "a lost poll must never be recorded as a refusal");
+        }
+    }
+
+    void aServerErrorMidWaitIsRetriedNotAFailure()
+    {
+        // FIX-01: a 5xx is the server failing to answer, not the customer's rig. It is retried on
+        // the normal interval, so one bad poll cannot end a boot wait that is otherwise fine.
+        PairingController controller;
+        auto* fake = new PathNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+
+        fake->authorizations.append(
+            qMakePair(200, authorizationBody(QString(), QStringLiteral("PREPARING"))));
+        fake->authorizations.append(qMakePair(503, QByteArray()));
+        fake->authorizations.append(
+            qMakePair(200, authorizationBody(QString::fromLatin1(kPin), QStringLiteral("READY"))));
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy records(&controller, &PairingController::attemptRecorded);
+
+        controller.start(QString::fromLatin1(kSessionId));
+
+        QTRY_COMPARE(completed.count(), 1);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(seam->calls, 1);
+        QCOMPARE(fake->pairingPolls, 3);
+        for (const auto& record : records) {
+            QVERIFY2(record.first().value<AttemptRecord>().outcome != QLatin1String("refused"),
+                     "a 5xx poll must never be recorded as a refusal");
+        }
+    }
+
+    void aContinuousOutageEndsAtTheClockAsUnreachable()
+    {
+        // FIX-01 does not make an outage endless, once the server has said READY: with every poll
+        // lost after a READY answer, the wait ends when its running clock expires, and the class
+        // says the control plane was unreachable - never a refusal, so nothing is blamed on the rig
+        // or on the customer's network.
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+        // The production clock is 30 s; shortened here the way the deadline tests already do.
+        QCOMPARE(controller.deadlineMs(), 30000);
+        controller.setDeadlineMs(100);
+
+        // 08-62: the first answer is READY without a PIN, which is what starts the clock; every
+        // poll after it is lost.
+        fake->statuses = { 200, 200, 0 };
+        fake->bodies = { authorizationBody(QString(), QStringLiteral("READY")),
+                         authorizationBody(QString(), QStringLiteral("READY")), QByteArray() };
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy steps(&controller, &PairingController::stepFailed);
+        QSignalSpy records(&controller, &PairingController::attemptRecorded);
+
+        controller.start(QString::fromLatin1(kSessionId));
+
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 2000);
+        const SeatHubFailure failure = failed.first().first().value<SeatHubFailure>();
+        QCOMPARE(failure.kind, FailureKind::Local);
+        QCOMPARE(failure.error, QStringLiteral("The rig didn't finish connecting. Try again."));
+        QCOMPARE(controller.state(), QStringLiteral("failed"));
+        QCOMPARE(steps.count(), 1);
+        QCOMPARE(steps.first().at(0).toString(), QStringLiteral("pair_authorize"));
+        QCOMPARE(steps.first().at(1).toString(), QStringLiteral("unreachable_deadline"));
+        QCOMPARE(records.count(), 0);
+        QCOMPARE(seam->calls, 0);
+    }
+
+    void anOutageAfterANotReadyAnswerKeepsWaitingAndPairs_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("409") << 409 << conflictBody();
+        QTest::newRow("200 waiting state")
+            << 200 << authorizationBody(QString(), QStringLiteral("PREPARING"));
+    }
+
+    void anOutageAfterANotReadyAnswerKeepsWaitingAndPairs()
+    {
+        // 08-62: the 30 s limit counts from the server's first READY answer. Before that, a "not
+        // ready" answer (409 or a 200 waiting state) followed by lost polls, for several times the
+        // clock, is still a wait: no failure, polling goes on, and READY with a PIN pairs.
+        QFETCH(int, status);
+        QFETCH(QByteArray, body);
+        PairingController controller;
+        auto* fake = new OutageUntilReadyNetworkAccessManager;
+        fake->firstStatus = status;
+        fake->firstBody = body;
+        fake->outageStatus = 0;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(5);
+        controller.setDeadlineMs(50);
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy steps(&controller, &PairingController::stepFailed);
+        controller.start(QString::fromLatin1(kSessionId));
+
+        QTRY_VERIFY_WITH_TIMEOUT(fake->pairingPolls >= 2, 2000);
+        const int pollsBefore = fake->pairingPolls;
+        QTest::qWait(180);
+        QVERIFY(failed.count() == 0);
+        QVERIFY(steps.count() == 0);
+        QCOMPARE(controller.state(), QStringLiteral("authorizing"));
+        QVERIFY2(fake->pairingPolls > pollsBefore, "polling must go on during the outage");
+        QCOMPARE(seam->calls, 0);
+
+        fake->ready = true;
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(steps.count(), 0);
+        QCOMPARE(seam->calls, 1);
+        QCOMPARE(seam->lastTarget.pairingPin, QString::fromLatin1(kPin));
+    }
+
+    void anOutageBeforeAnyReadyAnswerNeverSpendsThePairingClock_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::newRow("no answer") << 0;
+        QTest::newRow("5xx") << 503;
+    }
+
+    void anOutageBeforeAnyReadyAnswerNeverSpendsThePairingClock()
+    {
+        // 08-62: the clock does not run before the server's first READY answer. Lost first polls
+        // (no answer at all) and 5xx answers for several times the clock leave the wait running,
+        // polling going on, and a later READY with a PIN pairs.
+        QFETCH(int, status);
+        PairingController controller;
+        auto* fake = new OutageUntilReadyNetworkAccessManager;
+        fake->firstStatus = status;
+        fake->firstBody = QByteArray();
+        fake->outageStatus = status;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(5);
+        controller.setDeadlineMs(50);
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        controller.start(QString::fromLatin1(kSessionId));
+
+        QTRY_VERIFY_WITH_TIMEOUT(fake->pairingPolls >= 2, 2000);
+        const int pollsBefore = fake->pairingPolls;
+        QTest::qWait(180);
+        QVERIFY(failed.count() == 0);
+        QCOMPARE(controller.state(), QStringLiteral("authorizing"));
+        QVERIFY2(fake->pairingPolls > pollsBefore, "polling must go on during the outage");
+        QCOMPARE(seam->calls, 0);
+
+        fake->ready = true;
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(seam->calls, 1);
+        QCOMPARE(seam->lastTarget.pairingPin, QString::fromLatin1(kPin));
+    }
+
+    void aReadyWithoutAPinRunsOutAtTheClock()
+    {
+        // Pin: once the server answers READY (here with a null PIN), the clock runs and expiry is
+        // the ordinary `deadline` class; with lost polls after that READY it is
+        // `unreachable_deadline`.
+        {
+            PairingController controller;
+            auto* fake = new FakeNetworkAccessManager;
+            auto* seam = new RecordingSeam;
+            wire(controller, fake);
+            controller.setSeam(seam);
+            controller.setPollIntervalMs(1);
+            controller.setDeadlineMs(80);
+            fake->statuses = { 200 };
+            fake->bodies = { authorizationBody(QString(), QStringLiteral("READY")) };
+
+            QSignalSpy failed(&controller, &PairingController::pairingFailed);
+            QSignalSpy steps(&controller, &PairingController::stepFailed);
+            controller.start(QString::fromLatin1(kSessionId));
+            QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 2000);
+            QCOMPARE(steps.count(), 1);
+            QCOMPARE(steps.first().at(0).toString(), QStringLiteral("pair_authorize"));
+            QCOMPARE(steps.first().at(1).toString(), QStringLiteral("deadline"));
+            QCOMPARE(seam->calls, 0);
+        }
+        {
+            PairingController controller;
+            auto* fake = new OutageUntilReadyNetworkAccessManager;
+            fake->firstStatus = 200;
+            fake->firstBody = authorizationBody(QString(), QStringLiteral("READY"));
+            fake->outageStatus = 0;
+            auto* seam = new RecordingSeam;
+            wire(controller, fake);
+            controller.setSeam(seam);
+            controller.setPollIntervalMs(1);
+            // Room for a lost poll after the READY on a slow machine; without one, `deadline` would
+            // be the right answer.
+            controller.setDeadlineMs(500);
+
+            QSignalSpy failed(&controller, &PairingController::pairingFailed);
+            QSignalSpy steps(&controller, &PairingController::stepFailed);
+            controller.start(QString::fromLatin1(kSessionId));
+            QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 2000);
+            QCOMPARE(steps.count(), 1);
+            QCOMPARE(steps.first().at(0).toString(), QStringLiteral("pair_authorize"));
+            QCOMPARE(steps.first().at(1).toString(), QStringLiteral("unreachable_deadline"));
+            QCOMPARE(seam->calls, 0);
+        }
+    }
+
+    void repeatedReadyAnswersWithoutAPinDoNotRestartTheClock()
+    {
+        // Pin: the clock starts at the first READY answer and a later READY answer changes nothing
+        // while the limit applies - repeated READY answers without a PIN run out on the same clock.
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(10);
+        controller.setDeadlineMs(80);
+        fake->statuses = { 200 };
+        fake->bodies = { authorizationBody(QString(), QStringLiteral("READY")) };
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy steps(&controller, &PairingController::stepFailed);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        controller.start(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 2000);
+        QVERIFY2(elapsed.elapsed() < 1500,
+                 "repeated READY answers must not restart the clock and postpone expiry");
+        QCOMPARE(steps.count(), 1);
+        QCOMPARE(steps.first().at(1).toString(), QStringLiteral("deadline"));
+        QVERIFY2(fake->calls >= 3, "several READY answers arrived before the clock expired");
+    }
+
+    void aRefusalBeforeAnyReadyAnswerFailsAtOnceWithANonnegativeDuration()
+    {
+        // Pin: a 412 refusal before the server ever answered READY still fails at once, and the
+        // attempt record it emits carries a duration that is not negative (the clock still runs
+        // from start() for this record even though the deadline limit does not apply yet).
+        QJsonObject body;
+        body.insert(QStringLiteral("status_code"), 412);
+        body.insert(QStringLiteral("status"), false);
+        body.insert(QStringLiteral("error"), QStringLiteral("We could not verify a path."));
+        body.insert(QStringLiteral("reference"), QStringLiteral("SH-4K2XQ1"));
+        body.insert(QStringLiteral("kind"), QStringLiteral("session.no_verified_path"));
+        body.insert(QStringLiteral("refusal_reason"), QStringLiteral("no_external_path"));
+        body.insert(QStringLiteral("retryable"), false);
+        const QByteArray refusal = QJsonDocument(body).toJson(QJsonDocument::Compact);
+
+        PairingController controller;
+        auto* fake = new PathNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        fake->authorizations.append(qMakePair(412, refusal));
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy records(&controller, &PairingController::attemptRecorded);
+        controller.start(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 2000);
+        QCOMPARE(controller.state(), QStringLiteral("failed"));
+        QCOMPARE(seam->calls, 0);
+        QCOMPARE(records.count(), 1);
+        const AttemptRecord record = records.first().first().value<AttemptRecord>();
+        QCOMPARE(record.outcome, QStringLiteral("refused"));
+        QVERIFY2(record.durationMs >= 0, "the refusal record's duration must not be negative");
+        const SeatHubFailure failure = failed.first().first().value<SeatHubFailure>();
+        QVERIFY(failure.failure.startsWith(QLatin1String("session_refused.")));
     }
 
     void aReadyAnswerWithAPinPairs()
@@ -1247,13 +1690,11 @@ private slots:
     void theDeadlineBelongsToTheCurrentHandshake()
     {
         ProductionPairingSeam seam;
-        // 500 ms rather than the 150 ms this test once used: the machine-load assumption baked
-        // into the old numbers - that `QTRY_COMPARE` + `qWait(100)` land inside A's window -
-        // flaked on a loaded machine (A's deadline could fire before B even superseded it,
-        // consuming A itself). The property under test is unchanged: B's deadline counts from
-        // B's own `pair()` call, and without the restart B's deadline never fires at all, which
-        // the `QTRY_VERIFY` below still catches.
-        seam.setDeadlineMs(500);
+        // Give A a deadline far longer than B's wait, then set 500 ms just before B's `pair()`
+        // call. If B inherited A's timer instead of starting its own, B would not report within
+        // the 5 s wait below. There is no fixed sleep before B; A is still well inside its window
+        // whatever the machine's speed.
+        seam.setDeadlineMs(90000);
 
         QSemaphore release;
         // Unconditional, for the same reason as `aSupersededHandshakeResultIsDropped` above: two
@@ -1278,18 +1719,19 @@ private slots:
         seam.pair(targetA, recordInto(&reportA));
         QTRY_COMPARE(handshakes, 1);
 
-        // A is still deep inside its own 500 ms window when B supersedes it.
-        QTest::qWait(100);
+        // A is still inside its long window when B supersedes it. B's own deadline is a fresh
+        // 500 ms counted from B's own `pair()` call, not whatever remained of A's.
+        seam.setDeadlineMs(500);
+        QElapsedTimer bDeadline;
+        bDeadline.start();
         seam.pair(targetB, recordInto(&reportB));
         QTRY_COMPARE(handshakes, 2);
-
-        // If the deadline still belonged to A, it could not have carried B: B's own deadline is
-        // a fresh 500 ms counted from B's own `pair()` call, not from whatever remained of A's.
-        // Nothing may have fired for B yet.
-        QCOMPARE(reportB.count(), 0);
-
-        // B's own full deadline does still apply.
         QTRY_VERIFY_WITH_TIMEOUT(reportB.count() == 1, 5000);
+        // B did not fire early: it got its own full 500 ms, less QTimer's coarse tolerance of 5%.
+        // A slow machine only makes this number larger.
+        QVERIFY2(bDeadline.elapsed() >= 450,
+                 qPrintable(QStringLiteral("B reported after %1 ms; it must not fire before its 500 ms deadline")
+                                .arg(bDeadline.elapsed())));
         QCOMPARE(reportB.outcomes.first(), false);
 
         // Neither blocked handshake gets a word after this: both are stale by the time they
@@ -1716,8 +2158,8 @@ private slots:
         QSignalSpy failed(&controller, &PairingController::pairingFailed);
 
         controller.start(QString::fromLatin1(kSessionId));
-        QTest::qWait(30);
-        QCOMPARE(seam->calls, 1); // the handshake is in flight
+        QTRY_COMPARE(seam->calls, 1); // the handshake is in flight
+        QCOMPARE(completed.count(), 0);
 
         // Push frames wake the poll twice while it runs. Neither may start a second handshake
         // for the same session.
@@ -1745,8 +2187,7 @@ private slots:
                                            QStringLiteral("READY")) };
 
         controller.start(QString::fromLatin1(kSessionId));
-        QTest::qWait(30);
-        QCOMPARE(seam->calls, 1);
+        QTRY_COMPARE(seam->calls, 1);
 
         controller.cancel();
         QCOMPARE(seam->clears, 1);
@@ -2428,7 +2869,7 @@ private slots:
         // timer. It must expire even when the request it is waiting on never answers - it is not a
         // check that only runs when a poll tick returns.
         PairingController controller;
-        auto* fake = new StallingNetworkAccessManager;
+        auto* fake = new ReadyThenStallNetworkAccessManager;
         auto* seam = new RecordingSeam;
         wire(controller, fake);
         controller.setSeam(seam);
@@ -2439,8 +2880,11 @@ private slots:
         QSignalSpy failed(&controller, &PairingController::pairingFailed);
         controller.start(QString::fromLatin1(kSessionId));
 
-        // The first poll went out and stalled; nothing else can happen unless the timer fires.
-        QVERIFY(fake->calls >= 1);
+        // 08-62: the first authorization answer is READY without a PIN, which starts the clock; the
+        // session read beside it, and anything after, stalls. Nothing else can happen unless the
+        // timer fires.
+        QTRY_VERIFY_WITH_TIMEOUT(fake->pairingCalls >= 1, 2000);
+        QVERIFY(fake->calls >= 2);
         QCOMPARE(failed.count(), 0);
 
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 2000);
@@ -3720,6 +4164,423 @@ private slots:
         const int before = rawCapture.count();
         seathub::derivePairingKey(saltedPin, QCryptographicHash::Sha256);
         QCOMPARE(rawCapture.count(), before);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 261228-gny: looking for the same PC again after a lost stream (`startReconnect`).
+    // -----------------------------------------------------------------------------------------
+
+    void reconnect_requiresAnActiveSessionWithNoPin()
+    {
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(5);
+
+        // The server's ACTIVE answer carries no PIN: the check uses the certificate this run holds.
+        fake->answerSessionAsActive = true;
+        fake->statuses = { 200 };
+        fake->bodies = { authorizationBody(QString(), QStringLiteral("ACTIVE")) };
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy granted(&controller, &PairingController::authorizationGranted);
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(granted.count(), 0);
+        QCOMPARE(seam->calls, 1);
+        QVERIFY(seam->lastTarget.samePcOnly);
+        QVERIFY(seam->lastTarget.reconnecting);
+        QVERIFY(seam->lastTarget.pairingPin.isEmpty());
+        QCOMPARE(completed.at(0).at(0).toString(), QString::fromLatin1(kClientUuid));
+    }
+
+    void reconnect_endsTheTryOnANonActiveSession_data()
+    {
+        QTest::addColumn<QString>("state");
+        QTest::newRow("READY") << QStringLiteral("READY");
+        QTest::newRow("PREPARING") << QStringLiteral("PREPARING");
+        QTest::newRow("REQUESTED") << QStringLiteral("REQUESTED");
+        QTest::newRow("ALLOCATED") << QStringLiteral("ALLOCATED");
+        QTest::newRow("absent") << QString();
+    }
+
+    void reconnect_endsTheTryOnANonActiveSession()
+    {
+        QFETCH(QString, state);
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(5);
+        fake->statuses = { 200 };
+        fake->bodies = { authorizationBody(QString(), state) };
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 5000);
+        QCOMPARE(completed.count(), 0);
+        QCOMPARE(seam->calls, 0);
+        QCOMPARE(controller.state(), QStringLiteral("failed"));
+    }
+
+    void reconnect_endsTheTryAtOnceOnAServerRefusal_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("409") << 409 << conflictBody();
+        QTest::newRow("400") << 400
+                             << authorizationErrorBody(400, QStringLiteral("SH-3K2XQ1"));
+        QTest::newRow("401") << 401
+                             << authorizationErrorBody(401, QStringLiteral("SH-3K2XQ1"));
+        QTest::newRow("403") << 403
+                             << authorizationErrorBody(403, QStringLiteral("SH-3K2XQ1"));
+        QTest::newRow("404") << 404
+                             << authorizationErrorBody(404, QStringLiteral("SH-3K2XQ1"));
+        QTest::newRow("412 other reason")
+            << 412 << pathRefusalBody(QStringLiteral("no_external_path"));
+    }
+
+    void reconnect_endsTheTryAtOnceOnAServerRefusal()
+    {
+        QFETCH(int, status);
+        QFETCH(QByteArray, body);
+        PairingController controller;
+        auto* fake = new PathNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+        fake->authorizations.append(qMakePair(status, body));
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 5000);
+        QCOMPARE(controller.state(), QStringLiteral("failed"));
+        QCOMPARE(completed.count(), 0);
+        QCOMPARE(seam->calls, 0);
+        const int polls = fake->pairingPolls;
+        QTest::qWait(15);
+        QCOMPARE(fake->pairingPolls, polls);
+    }
+
+    void reconnect_asksAgainOnPortUnverifiedAndServerErrors()
+    {
+        PairingController controller;
+        auto* fake = new PathNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+        controller.setRetryJitter([](int baseMs) { return baseMs; });
+        // CR-02: after the PC answers, the replacement waits for a fresh ACTIVE session read.
+        fake->sessionState = QStringLiteral("ACTIVE");
+        fake->authorizations = {
+            qMakePair(412, pathRefusalBody(QStringLiteral("port_unverified"))),
+            qMakePair(500, authorizationErrorBody(500, QStringLiteral("SH-3K2XQ1"))),
+            qMakePair(0, QByteArray()),
+            qMakePair(200, authorizationBody(QString(), QStringLiteral("ACTIVE"))),
+        };
+
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QVERIFY2(fake->pairingPolls >= 4,
+                 "412 port_unverified, a 5xx and a lost poll are asked again");
+        QCOMPARE(seam->calls, 1);
+    }
+
+    void reconnect_retriesAFailedFreshReadAfterThePcAnswers()
+    {
+        PairingController controller;
+        auto* fake = new PathNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+        controller.setRetryJitter([](int baseMs) { return baseMs; });
+        fake->sessionState = QStringLiteral("ACTIVE");
+        // First read rides with the authorization poll; the second is the fresh post-PC read and
+        // fails at transport. The retry must ask again inside the same window and then complete.
+        fake->failSessionReadNumber = 2;
+        fake->authorizations = {
+            qMakePair(200, authorizationBody(QString(), QStringLiteral("ACTIVE"))),
+        };
+
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(seam->calls, 1);
+        QVERIFY2(fake->sessionReads >= 3,
+                 "a failed fresh read after PC success must be retried, not end the try");
+    }
+
+    void reconnect_asksAgainWhenNothingAnsweredAtTheSeam()
+    {
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        seam->notAnswered = 2;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+        controller.setRetryJitter([](int baseMs) { return baseMs; });
+        fake->answerSessionAsActive = true;
+        fake->statuses = { 200 };
+        fake->bodies = { authorizationBody(QString(), QStringLiteral("ACTIVE")) };
+
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(seam->calls, 3);
+    }
+
+    void reconnect_endsTheTryWhenItIsNotTheSamePc()
+    {
+        PairingController controller;
+        auto* fake = new PathNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        seam->ok = false;
+        seam->uuid.clear();
+        seam->engineError = QStringLiteral("not the same PC");
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+        fake->authorizations.append(qMakePair(200, authorizationBody(QString(), QStringLiteral("ACTIVE"))));
+
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 5000);
+        QCOMPARE(completed.count(), 0);
+        QCOMPARE(seam->calls, 1);
+        const int polls = fake->pairingPolls;
+        QTest::qWait(15);
+        QCOMPARE(fake->pairingPolls, polls);
+    }
+
+    void reconnect_hasNoPairingDeadlineAndGrowsItsDelayToFiveSeconds()
+    {
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        seam->notAnswered = 6;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1000);
+        fake->answerSessionAsActive = true;
+        // Would expire at once if the pairing limit still applied during the wait.
+        controller.setDeadlineMs(1);
+        QList<int> bases;
+        controller.setRetryJitter([&bases](int baseMs) {
+            bases.append(baseMs);
+            return 1; // the shot follows at once; only the base sequence is pinned
+        });
+        fake->statuses = { 200 };
+        fake->bodies = { authorizationBody(QString(), QStringLiteral("ACTIVE")) };
+
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(bases, QList<int>({ 1000, 1600, 2560, 4096, 5000, 5000 }));
+        QCOMPARE(seam->calls, 7);
+        QVERIFY(!controller.deadlineExceeded());
+    }
+
+    void reconnect_jitterNeverPushesTheLastRetryPastFiveSeconds()
+    {
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        seam->notAnswered = 5;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1000);
+        // WR-03: the worst jitter at the 5 s cap must still schedule no later than 5 s. Earlier
+        // steps are shortened to 1 ms so only the capped step is inspected.
+        controller.setRetryJitter([](int baseMs) { return baseMs == 5000 ? 6000 : 1; });
+        fake->statuses = { 200 };
+        fake->bodies = { authorizationBody(QString(), QStringLiteral("ACTIVE")) };
+
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE_WITH_TIMEOUT(seam->calls, 5, 2000);
+        int scheduled = 0;
+        for (QTimer* timer : controller.findChildren<QTimer*>()) {
+            if (timer->isActive() && timer->interval() > 0) {
+                scheduled = qMax(scheduled, timer->interval());
+            }
+        }
+        QCOMPARE(scheduled, 5000);
+        controller.cancel();
+    }
+
+    void reconnect_cancelSendsNoRigClear()
+    {
+        PairingController controller;
+        auto* fake = new FakeNetworkAccessManager;
+        auto* seam = new RecordingSeam;
+        seam->holdResponse = true;
+        wire(controller, fake);
+        controller.setSeam(seam);
+        controller.setPollIntervalMs(1);
+        fake->statuses = { 200 };
+        fake->bodies = { authorizationBody(QString(), QStringLiteral("ACTIVE")) };
+
+        QSignalSpy completed(&controller, &PairingController::pairingCompleted);
+        QSignalSpy failed(&controller, &PairingController::pairingFailed);
+        controller.startReconnect(QString::fromLatin1(kSessionId));
+        QTRY_COMPARE(seam->calls, 1);
+        controller.cancel();
+        // CR-10: deliver the completion explicitly while the controller is alive; cancellation must
+        // make it inert.
+        seam->deliverHeld();
+        QTest::qWait(30);
+
+        // A reconnect never ran a PIN handshake, so there is no half-open pending session to clear.
+        QCOMPARE(seam->clears, 0);
+        QCOMPARE(completed.count(), 0);
+        QCOMPARE(failed.count(), 0);
+    }
+
+    void seam_samePcOnly_usesTheHeldCertificateAndNeverThePinHandshake()
+    {
+        const auto cleanup = qScopeGuard([]() { HeldRigTrust::clear(); });
+        HeldRigTrust::clear();
+        HeldRigTrust::remember(QByteArrayLiteral("-----BEGIN CERTIFICATE-----\nHELD\n-----END CERTIFICATE-----\n"));
+
+        std::atomic<int> warmChecks{0};
+        std::atomic<int> handshakes{0};
+        QByteArray heldSeen;
+        bool sawSamePcTarget = false;
+        ProductionPairingSeam seam;
+        seam.setHandshake([&](const PairingTarget&) {
+            ++handshakes;
+            return handshakeResult(true, QStringLiteral("pin-identity"));
+        });
+        seam.setWarmReturnCheck([&](const PairingTarget& target, const QByteArray& held) {
+            ++warmChecks;
+            heldSeen = held;
+            sawSamePcTarget = target.samePcOnly && target.pairingPin.isEmpty();
+            PairingHandshakeResult result;
+            result.ok = true;
+            result.clientIdentity = QStringLiteral("warm-identity");
+            result.host = std::make_shared<PairedHost>();
+            return result;
+        });
+        QSignalSpy resolved(&seam, &ProductionPairingSeam::hostResolved);
+        QSignalSpy classified(&seam, &ProductionPairingSeam::handshakeClassified);
+
+        PairingTarget target = pairingTarget();
+        target.pairingPin.clear();
+        target.samePcOnly = true;
+        SeamReport report;
+        seam.pair(target, recordInto(&report));
+        QTRY_COMPARE_WITH_TIMEOUT(report.count(), 1, 5000);
+
+        QCOMPARE(report.outcomes.first(), true);
+        QCOMPARE(report.identities.first(), QStringLiteral("warm-identity"));
+        QVERIFY(report.diagnostics.first().isEmpty());
+        QCOMPARE(warmChecks.load(), 1);
+        QCOMPARE(handshakes.load(), 0);
+        QVERIFY(heldSeen.contains("HELD"));
+        QVERIFY(sawSamePcTarget);
+        QCOMPARE(resolved.count(), 1);
+        QCOMPARE(classified.count(), 0);
+    }
+
+    void seam_samePcOnly_withoutAHeldCertificate_isNotTheSamePc()
+    {
+        // The app restarted since the stream dropped: nothing is held, no read is made.
+        const auto cleanup = qScopeGuard([]() { HeldRigTrust::clear(); });
+        HeldRigTrust::clear();
+        std::atomic<int> warmChecks{0};
+        std::atomic<int> handshakes{0};
+        ProductionPairingSeam seam;
+        seam.setHandshake([&](const PairingTarget&) {
+            ++handshakes;
+            return handshakeResult(true, QStringLiteral("pin-identity"));
+        });
+        seam.setWarmReturnCheck([&](const PairingTarget&, const QByteArray&) {
+            ++warmChecks;
+            return handshakeResult(true, QStringLiteral("warm-identity"));
+        });
+
+        PairingTarget target = pairingTarget();
+        target.pairingPin.clear();
+        target.samePcOnly = true;
+        SeamReport report;
+        seam.pair(target, recordInto(&report));
+        QTRY_COMPARE_WITH_TIMEOUT(report.count(), 1, 5000);
+
+        QCOMPARE(report.outcomes.first(), false);
+        QCOMPARE(report.diagnostics.first(), QStringLiteral("not the same PC"));
+        QCOMPARE(warmChecks.load(), 0);
+        QCOMPARE(handshakes.load(), 0);
+    }
+
+    void seam_samePcOnly_answersNotTheSamePcOrNothingAnswered()
+    {
+        const auto cleanup = qScopeGuard([]() { HeldRigTrust::clear(); });
+        HeldRigTrust::clear();
+        HeldRigTrust::remember(QByteArrayLiteral("held-cert"));
+
+        // mode 0: another certificate or no pairing on the rig -> "not the same PC" (end the try)
+        // mode 1: nothing answered at all -> empty text (ask again)
+        // mode 2: paired answer without a host record -> "not the same PC" (cannot stream)
+        for (int mode = 0; mode < 3; ++mode) {
+            std::atomic<int> handshakes{0};
+            ProductionPairingSeam seam;
+            seam.setHandshake([&](const PairingTarget&) {
+                ++handshakes;
+                return handshakeResult(true, QStringLiteral("pin-identity"));
+            });
+            seam.setWarmReturnCheck([mode](const PairingTarget&, const QByteArray&) {
+                PairingHandshakeResult result;
+                if (mode == 0) {
+                    result.ok = false;
+                    result.unreachable = false;
+                } else if (mode == 1) {
+                    result.ok = false;
+                    result.unreachable = true;
+                } else {
+                    result.ok = true;
+                    result.clientIdentity = QStringLiteral("warm-identity");
+                    // no host
+                }
+                return result;
+            });
+
+            PairingTarget target = pairingTarget();
+            target.pairingPin.clear();
+            target.samePcOnly = true;
+            SeamReport report;
+            seam.pair(target, recordInto(&report));
+            QTRY_COMPARE_WITH_TIMEOUT(report.count(), 1, 5000);
+
+            QCOMPARE(handshakes.load(), 0);
+            QCOMPARE(report.outcomes.first(), false);
+            QVERIFY(report.identities.first().isEmpty());
+            if (mode == 1) {
+                QVERIFY2(report.diagnostics.first().isEmpty(),
+                         "nothing answered must ask again, not end the try");
+            } else {
+                QCOMPARE(report.diagnostics.first(), QStringLiteral("not the same PC"));
+            }
+        }
     }
 };
 

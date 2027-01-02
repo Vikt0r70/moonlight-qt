@@ -14,6 +14,7 @@
 
 #include <QtTest>
 #include <QBuffer>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -109,6 +110,9 @@ public:
 
     void setHttpStatus(int status) { setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status); }
 
+    // ADR-0179: the 2xx response metadata arrives, exactly like a real reply's header block.
+    void sendHeaders() { emit metaDataChanged(); }
+
     // Surfaces as readyRead(), exactly like a real streaming response's next chunk.
     void pushBytes(const QByteArray& bytes)
     {
@@ -158,12 +162,13 @@ class StreamNetworkAccessManager : public QNetworkAccessManager
 
 public:
     QList<StreamReply*> replies;
+    QList<QNetworkRequest> requests;
 
 protected:
     QNetworkReply* createRequest(Operation, const QNetworkRequest& request,
                                  QIODevice* = nullptr) override
     {
-        Q_UNUSED(request);
+        requests.append(request);
         auto* reply = new StreamReply(this);
         replies.append(reply);
         return reply;
@@ -317,6 +322,44 @@ private slots:
         }
     }
 
+    void parsesASessionCommandAndIgnoresACommandlessFrame()
+    {
+        // ADR-0190 AD-2/AD-3: the exact wire shape Node Agent's command arrives in - one `command`
+        // object with `id`, `kind` and `issued_at`, and the session it belongs to beside it, so a
+        // re-delivery can be checked against the attempt this client actually has (finding 5).
+        SseClient client;
+        QSignalSpy spy(&client, &SseClient::sessionCommand);
+
+        QJsonObject command;
+        command.insert(QStringLiteral("id"), QStringLiteral("c-1"));
+        command.insert(QStringLiteral("kind"), QStringLiteral("minimize"));
+        command.insert(QStringLiteral("issued_at"), QStringLiteral("2026-12-07T10:00:00Z"));
+        QJsonObject data;
+        data.insert(QStringLiteral("command"), command);
+        data.insert(QStringLiteral("session_id"), QStringLiteral("s-live"));
+        client.feed(sseFrame(QStringLiteral("session.command"), data));
+
+        QCOMPARE(spy.count(), 1);
+        const SessionCommandInfo parsed = spy.at(0).at(0).value<SessionCommandInfo>();
+        QCOMPARE(parsed.id, QStringLiteral("c-1"));
+        QCOMPARE(parsed.kind, QStringLiteral("minimize"));
+        QCOMPARE(parsed.issuedAt, QStringLiteral("2026-12-07T10:00:00Z"));
+        QCOMPARE(parsed.sessionId, QStringLiteral("s-live"));
+
+        // A frame with no `session_id` is ignored: a command that names no session cannot be
+        // checked against the attempt this client has, so it is dropped rather than applied.
+        QJsonObject noSession;
+        noSession.insert(QStringLiteral("command"), command);
+        client.feed(sseFrame(QStringLiteral("session.command"), noSession));
+        QCOMPARE(spy.count(), 1);
+
+        // A frame whose payload has no `command` object is ignored, never emitted empty: the facade
+        // would otherwise act on an empty kind.
+        client.feed(sseFrame(QStringLiteral("session.command"),
+                             QJsonObject{{QStringLiteral("other"), 1}}));
+        QCOMPARE(spy.count(), 1);
+    }
+
     void splitsFramesAtAnyByte()
     {
         const QByteArray frame = sseFrameFromFixture(QStringLiteral("account-state"));
@@ -339,6 +382,7 @@ private slots:
         QSignalSpy closing(&client, &SseClient::closing);
         QSignalSpy accountState(&client, &SseClient::accountState);
         QSignalSpy sessionState(&client, &SseClient::sessionState);
+        QSignalSpy sessionCommand(&client, &SseClient::sessionCommand);
 
         // The transport keep-alive: a comment line, never an event of its own.
         client.feed(QByteArrayLiteral(": ping\n\n"));
@@ -360,6 +404,7 @@ private slots:
         QCOMPARE(closing.count(), 0);
         QCOMPARE(accountState.count(), 0);
         QCOMPARE(sessionState.count(), 0);
+        QCOMPARE(sessionCommand.count(), 0);
     }
 
     // ADR-0105: the hello's `server_time` is exposed for the clock-skew bucket and nothing else.
@@ -443,10 +488,16 @@ private slots:
 
         const AccountStateInfo info = spy.at(0).at(0).value<AccountStateInfo>();
         QCOMPARE(info.balanceMinutes, qint64(294));
-        QCOMPARE(info.liveSessionId, QStringLiteral("11111111-1111-4111-8111-111111111111"));
+        QCOMPARE(info.liveSessionId, QString());
         // The fixture's open_topup_notice is null.
         QCOMPARE(info.openTopupNoticeId, QString());
         QCOMPARE(info.signupStage, QStringLiteral("complete"));
+        QCOMPARE(info.returnHold.holdId,
+                 QStringLiteral("33333333-3333-4333-8333-333333333333"));
+        QCOMPARE(info.returnHold.kind, QStringLiteral("free"));
+        QCOMPARE(info.returnHold.expiresAt, QStringLiteral("2026-09-27T10:03:00Z"));
+        QCOMPARE(info.returnHold.paused, false);
+        QCOMPARE(client.accountFrameSequence(), quint64(1));
 
         // A malformed/empty account object never crashes and reads empty/zero throughout.
         AccountStateInfo malformed;
@@ -455,6 +506,26 @@ private slots:
         QCOMPARE(malformed.liveSessionId, QString());
         QCOMPARE(malformed.openTopupNoticeId, QString());
         QCOMPARE(malformed.signupStage, QString());
+        QVERIFY(malformed.returnHold.holdId.isEmpty());
+    }
+
+    void accountFrameSequenceCountsEveryAccountFrame()
+    {
+        // ADR-0187 AD-3/B5: the facade uses this to discard a GET that started before a newer push.
+        SseClient client;
+        QSignalSpy spy(&client, &SseClient::accountState);
+        const QByteArray frame = QByteArrayLiteral(
+            "event: account.state\n"
+            "data: {\"topic\":\"account:acc-1\",\"at\":\"2026-09-27T00:00:00Z\","
+            "\"account\":{\"wallet\":{\"balance_minutes\":5},\"live_session_id\":\"\","
+            "\"open_topup_notice\":null,\"signup_stage\":\"complete\"}}\n"
+            "\n");
+        client.feed(frame);
+        QCOMPARE(client.accountFrameSequence(), quint64(1));
+        client.feed(frame);
+        QCOMPARE(client.accountFrameSequence(), quint64(2));
+        QCOMPARE(spy.count(), 2);
+        QVERIFY(spy.at(0).at(0).value<AccountStateInfo>().returnHold.holdId.isEmpty());
     }
 
     void accountStateCarriesANegativeBalanceUnclamped()
@@ -471,6 +542,34 @@ private slots:
             "\n"));
         QCOMPARE(spy.count(), 1);
         QCOMPARE(spy.at(0).at(0).value<AccountStateInfo>().balanceMinutes, qint64(-3));
+    }
+
+    void theAccountFrameCarriesTheAccessStatus_data()
+    {
+        QTest::addColumn<QByteArray>("member");
+        QTest::addColumn<QString>("expected");
+        QTest::newRow("pending") << QByteArray(",\"access_status\":\"pending\"")
+                                 << QStringLiteral("pending");
+        QTest::newRow("approved") << QByteArray(",\"access_status\":\"approved\"")
+                                  << QStringLiteral("approved");
+        QTest::newRow("missing") << QByteArray() << QString();
+    }
+
+    void theAccountFrameCarriesTheAccessStatus()
+    {
+        // Phase 6 Task 10: empty means the server sent none.
+        QFETCH(QByteArray, member);
+        QFETCH(QString, expected);
+
+        SseClient client;
+        QSignalSpy spy(&client, &SseClient::accountState);
+        client.feed(QByteArray("event: account.state\n"
+                               "data: {\"topic\":\"account:acc-1\",\"at\":\"2027-01-01T00:00:00Z\","
+                               "\"account\":{\"wallet\":{\"balance_minutes\":0},\"live_session_id\":\"\","
+                               "\"open_topup_notice\":null,\"signup_stage\":\"phone_pending\"")
+                    + member + QByteArray("}}\n\n"));
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.at(0).at(0).value<AccountStateInfo>().accessStatus, expected);
     }
 
     // --- Task 2: the connection --------------------------------------------------------------
@@ -540,7 +639,8 @@ private slots:
         helloData.insert(QStringLiteral("alive_ms"), 20000);
         net.replies.first()->pushBytes(sseFrame(QStringLiteral("stream.hello"), helloData));
 
-        QTest::qWait(150);
+        QTRY_VERIFY_WITH_TIMEOUT(client.state() == QStringLiteral("paused") && pausedSpy.count() == 1,
+                                 5000);
         QCOMPARE(client.state(), QStringLiteral("paused"));
         QCOMPARE(pausedSpy.count(), 1);
         QCOMPARE(pausedSpy.at(0).at(0).toBool(), true);
@@ -592,13 +692,18 @@ private slots:
     {
         for (int attempt = 0; attempt <= 6; ++attempt) {
             const int base = SessionWebSocket::reconnectDelayMs(attempt);
-            QCOMPARE(SseClient::reconnectDelayMs(attempt, 0.0), base);
-            QCOMPARE(SseClient::reconnectDelayMs(attempt, 0.2), static_cast<int>(base * 1.2));
+            // ADR-0179: the account stream's first three delays are capped at 1000 ms after jitter;
+            // attempt 3 and beyond keep V15's schedule unchanged.
+            const int capped = attempt < 3 ? std::min(base, 1000) : base;
+            QCOMPARE(SseClient::reconnectDelayMs(attempt, 0.0), capped);
+            const int jittered = static_cast<int>(base * 1.2);
+            QCOMPARE(SseClient::reconnectDelayMs(attempt, 0.2),
+                     attempt < 3 ? std::min(jittered, 1000) : jittered);
         }
         // A jitter above 0.2 is clamped to 0.2, never applied unclamped.
         const int base = SessionWebSocket::reconnectDelayMs(2);
-        QCOMPARE(SseClient::reconnectDelayMs(2, 0.5), static_cast<int>(base * 1.2));
-        QCOMPARE(SseClient::reconnectDelayMs(2, 1.0), static_cast<int>(base * 1.2));
+        QCOMPARE(SseClient::reconnectDelayMs(2, 0.5), std::min(static_cast<int>(base * 1.2), 1000));
+        QCOMPARE(SseClient::reconnectDelayMs(2, 1.0), std::min(static_cast<int>(base * 1.2), 1000));
     }
 
     void revokedStopsForGood()
@@ -671,7 +776,8 @@ private slots:
             "^sse event=(connect attempt=[0-9]+|reconnect attempt=[0-9]+ delay_ms=[0-9]+|"
             "hello alive_ms=[0-9]+ elapsed_ms=[0-9]+|"
             "loss reason=(transport|revoked|replaced|shutdown|other) http_status=[0-9]+ "
-            "helloed=(true|false) elapsed_ms=-?[0-9]+|stopped reason=revoked)$"));
+            "helloed=(true|false) elapsed_ms=-?[0-9]+ headers_ms=-?[0-9]+ first_byte_ms=-?[0-9]+|"
+            "stopped reason=revoked)$"));
         QVERIFY(!lines.isEmpty());
         for (const QString& line : lines) {
             QVERIFY2(closed.match(line).hasMatch(), qPrintable(line));
@@ -711,14 +817,25 @@ private slots:
         net.replies.first()->pushBytes(sseFrame(
             QStringLiteral("stream.closing"),
             QJsonObject{ { QStringLiteral("reason"), QStringLiteral("replaced") } }));
+        QElapsedTimer capDeadline;
+        capDeadline.start();
         net.replies.first()->finishStream();
 
-        // Not at the schedule's 1 s floor - the cap, deliberately slower, so as not to fight the
-        // connection that just replaced this one.
-        QTest::qWait(40);
+        // Not at the schedule's 1 s floor and not immediate - the armed reconnect wait is the 80 ms
+        // cap, deliberately slower, so as not to fight the connection that just replaced this one.
         QCOMPARE(net.replies.count(), 1);
-        QTest::qWait(150);
-        QCOMPARE(net.replies.count(), 2);
+        QTimer* reconnectTimer = nullptr;
+        for (QTimer* timer : client.findChildren<QTimer*>()) {
+            if (timer->isActive() && timer->interval() == 80) {
+                reconnectTimer = timer;
+                break;
+            }
+        }
+        QVERIFY2(reconnectTimer != nullptr, "the replaced close must arm the 80 ms reconnect cap");
+        QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 5000);
+        QVERIFY2(capDeadline.elapsed() >= 70,
+                 qPrintable(QStringLiteral("the replaced reconnect arrived after %1 ms; it must wait the 80 ms cap")
+                                .arg(capDeadline.elapsed())));
     }
 
     // F3 repair (wave 21 cycle 2): a network-back wake resets the ordinary attempt count before it
@@ -738,9 +855,10 @@ private slots:
         client.start();
         QCOMPARE(net.replies.count(), 1);
 
-        // Ordinary failures walk the schedule: the 1 s floor, then doubling. Each armed wait
-        // elapsing opens the next attempt, which the test then fails again.
-        const int waitsMs[] = { 1000, 2000, 4000, 8000, 16000 };
+        // Ordinary failures walk the schedule: the 1 s floor for the first three retries of the
+        // episode (ADR-0179), then V15's doubling. Each armed wait elapsing opens the next attempt,
+        // which the test then fails again.
+        const int waitsMs[] = { 1000, 1000, 1000, 8000, 16000 };
         for (int i = 0; i < 5; ++i) {
             net.replies.last()->finishStream();
             QTRY_COMPARE_WITH_TIMEOUT(client.nextRetrySeconds(), waitsMs[i] / 1000, 5000);
@@ -788,7 +906,7 @@ private slots:
         // The next connection gets its hello promptly, but its first `stream.alive` is held back for
         // longer than the whole window: the indicator must never show.
         net.replies.last()->pushBytes(helloFrame(20000));
-        QTest::qWait(800);
+        QTRY_COMPARE_WITH_TIMEOUT(pausedSpy.count(), 1, 5000);
         QCOMPARE(lostSpy.count(), 0);
 
         // The L5 fallback read keeps its own trigger: the connection was not live for the delay.
@@ -843,6 +961,14 @@ private slots:
         client.setJitterProvider([]() { return 0.0; });
         QSignalSpy lostSpy(&client, &SseClient::liveUpdatesLostChanged);
         QSignalSpy pausedSpy(&client, &SseClient::pausedChanged);
+        QElapsedTimer lossWindow;
+        qint64 thirdSignalAtMs = -1;
+        int trueLossSignals = 0;
+        QObject::connect(&client, &SseClient::liveUpdatesLostChanged, [&](bool lost) {
+            if (lost && ++trueLossSignals == 2 && lossWindow.isValid()) {
+                thirdSignalAtMs = lossWindow.elapsed();
+            }
+        });
         client.start();
 
         // From start-up: no hello within the window is a loss, and a hello hides it at once.
@@ -854,13 +980,18 @@ private slots:
 
         // A connection that had its hello closes; nothing is shown inside the window ...
         net.replies.first()->pushBytes(closingFrame(QStringLiteral("replaced")));
+        lossWindow.start();
         net.replies.first()->finishStream();
-        QTest::qWait(100);
         QCOMPARE(lostSpy.count(), 2);
 
         // ... and with no hello for the whole window after that close, the indicator shows.
         QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 3, 2000);
         QCOMPARE(lostSpy.at(2).at(0).toBool(), true);
+        // 150 ms leaves clear room below the coarse 200 ms timer's 5% early tolerance and whole-ms
+        // truncation, while still failing a wrongly short window (for example 50 ms).
+        QVERIFY2(thirdSignalAtMs >= 150,
+                 qPrintable(QStringLiteral("the loss indicator showed %1 ms after the close; it must wait almost the full 200 ms window")
+                                .arg(thirdSignalAtMs)));
 
         // The reconnect that follows without a hello changes nothing, and the L5 fallback trigger still
         // fires for that connection on its own clock.
@@ -900,7 +1031,7 @@ private slots:
             AccountStateInfo::parse(result.body.value(QStringLiteral("account")).toObject(),
                                      &fallbackInfo);
         });
-        QTest::qWait(50);
+        QTRY_VERIFY_WITH_TIMEOUT(fallbackOk, 5000);
         QVERIFY(fallbackOk);
         QCOMPARE(net.lastRequest.rawHeader("X-Stream-Fallback"), QByteArray("seathub"));
         QCOMPARE(net.lastRequest.rawHeader("Authorization"), QByteArray("Bearer test-token"));
@@ -910,7 +1041,7 @@ private slots:
         controlPlane.fetchAccountState(false, [&](const ControlPlaneResult& result) {
             plainOk = result.ok;
         });
-        QTest::qWait(50);
+        QTRY_VERIFY_WITH_TIMEOUT(plainOk, 5000);
         QVERIFY(plainOk);
         QVERIFY(!net.lastRequest.hasRawHeader("X-Stream-Fallback"));
     }
@@ -972,6 +1103,215 @@ private slots:
         QCOMPARE(helloSpy.count(), 0);
     }
 
+    // DEP-08 re-measure 2026-11-29: attempt 3 was answered by the restarted API (server hello
+    // 96 ms after the request) but the client saw only headers and ended at the V-L4 deadline
+    // (15189 ms, http_status=200, helloed=false). V39 (docs/spec/timing.md:201) already requires
+    // a fresh connection after a transport failure; the push stream must never inherit a pooled
+    // one, on the first attempt or a retry.
+    void theAccountStreamIsNeverOpenedOnAPooledConnection()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        SseClient client;
+        client.setControlPlane(&controlPlane);
+        client.setJitterProvider([]() { return 0.0; });
+        client.start();
+
+        QCOMPARE(net.requests.count(), 1);
+        QCOMPARE(net.requests.first().attribute(
+                     QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute), QVariant(-1));
+
+        // The real stall happened on a reconnect, so the retry must carry the same exclusion.
+        net.replies.first()->finishStream();
+        QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 5000);
+        QCOMPARE(net.requests.count(), 2);
+        QCOMPARE(net.requests.last().attribute(
+                     QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute), QVariant(-1));
+    }
+
+    // ADR-0179 / DEP-08: the server answered with 2xx headers and then the body stayed silent for
+    // the whole V-L4 hello bound. A headered connection that never dispatches a frame must be
+    // retried at the first-frame deadline instead, well inside the hello bound.
+    void aSilentHeaderedConnectionIsAbortedWithinTheFirstFrameBound()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        sseLogLines().clear();
+        const QtMessageHandler previous = qInstallMessageHandler(captureSseLog);
+        {
+            SseClient client;
+            client.setControlPlane(&controlPlane);
+            client.setHelloTimeoutMs(5000);       // the V-L4 bound, deliberately far above
+            client.setFirstFrameTimeoutMs(100);   // stands for the 2 s first-frame deadline
+            client.setJitterProvider([]() { return 0.0; });
+            client.start();
+            QCOMPARE(net.replies.count(), 1);
+
+            // Headers, then no bytes at all: the deadline aborts and the ordinary path reconnects.
+            net.replies.first()->sendHeaders();
+            QTRY_VERIFY_WITH_TIMEOUT(net.replies.first()->wasAborted(), 2000);
+            QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 2000);
+
+            // A comment line is not a frame: it must not stop the deadline.
+            net.replies.last()->sendHeaders();
+            net.replies.last()->pushBytes(QByteArrayLiteral(": ping\n\n"));
+            QVERIFY(!net.replies.last()->wasAborted());
+            QTRY_VERIFY_WITH_TIMEOUT(net.replies.last()->wasAborted(), 2000);
+
+            // A real frame inside the bound stops it; the connection stays open. The wait below is
+            // a negative check against a one-shot product timer: four times the 100 ms bound.
+            QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 3, 2000);
+            auto* framed = net.replies.last();
+            QSignalSpy helloSpy(&client, &SseClient::hello);
+            framed->sendHeaders();
+            framed->pushBytes(helloFrame(20000));
+            QCOMPARE(helloSpy.count(), 1);
+            QTest::qWait(400);
+            QVERIFY(!framed->wasAborted());
+            QCOMPARE(net.replies.count(), 3);
+            client.stop();
+        }
+        qInstallMessageHandler(previous);
+
+        const QStringList lines = sseLogLines();
+        const QRegularExpression loss(QStringLiteral(
+            "^sse event=loss reason=transport http_status=200 helloed=false elapsed_ms=-?[0-9]+ "
+            "headers_ms=-?[0-9]+ first_byte_ms=-?[0-9]+$"));
+        bool silentBodyLoss = false;
+        bool commentedBodyLoss = false;
+        for (const QString& line : lines) {
+            const QRegularExpressionMatch m = loss.match(line);
+            if (!m.hasMatch()) {
+                continue;
+            }
+            const QString headers = line.section(QStringLiteral("headers_ms="), 1).section(' ', 0, 0);
+            const QString bytes = line.section(QStringLiteral("first_byte_ms="), 1).section(' ', 0, 0);
+            const int headersMs = headers.toInt();
+            const int firstByteMs = bytes.toInt();
+            QVERIFY2(headersMs >= 0, qPrintable(line));
+            if (firstByteMs < 0) {
+                silentBodyLoss = true;
+            }
+            else {
+                commentedBodyLoss = true;
+            }
+        }
+        QVERIFY2(silentBodyLoss, "a silent body must log first_byte_ms=-1");
+        QVERIFY2(commentedBodyLoss, "a comment body must log its first_byte_ms");
+
+        // ADR-0179: the first three reconnect delays are capped at 1000 ms after jitter; attempt 4
+        // and beyond keep V15's doubling (covered by reconnectDelayUsesTheScheduleWithJitter).
+        const QRegularExpression reconnect(QStringLiteral(
+            "^sse event=reconnect attempt=([0-9]+) delay_ms=([0-9]+)$"));
+        bool sawEarlyReconnect = false;
+        for (const QString& line : lines) {
+            const QRegularExpressionMatch m = reconnect.match(line);
+            if (!m.hasMatch()) {
+                continue;
+            }
+            const int attempt = m.captured(1).toInt();
+            const int delay = m.captured(2).toInt();
+            if (attempt <= 3) {
+                QVERIFY2(delay <= 1000, qPrintable(line));
+                sawEarlyReconnect = true;
+            }
+        }
+        QVERIFY(sawEarlyReconnect);
+    }
+
+    // --- Review pins (04-20-T1 review, WR-01/WR-02/IN-01): the guard and the shipped defaults
+    // --- ADR-0179 relies on, each observable without waiting the shipped duration. ---------------
+
+    static QList<QTimer*> activeSingleShotTimers(QObject* owner, int intervalMs)
+    {
+        QList<QTimer*> matches;
+        const QList<QTimer*> timers = owner->findChildren<QTimer*>();
+        for (QTimer* timer : timers) {
+            if (timer->isSingleShot() && timer->isActive() && timer->interval() == intervalMs) {
+                matches.append(timer);
+            }
+        }
+        return matches;
+    }
+
+    // WR-01: `handleMetaDataChanged()` arms the deadline once per attempt. A later metadata signal
+    // (a redirect, a second header block) must not restart it, or a hop that re-sends headers just
+    // before each deadline could keep an otherwise silent connection alive indefinitely.
+    void aSecondMetaDataSignalDoesNotMoveTheFirstFrameDeadline()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        SseClient client;
+        client.setControlPlane(&controlPlane);
+        client.setHelloTimeoutMs(5000);      // far above, so only the first-frame deadline can abort
+        client.setFirstFrameTimeoutMs(800);  // stands for the 2,000 ms shipped bound
+        client.setJitterProvider([]() { return 0.0; });
+        client.start();
+        QCOMPARE(net.replies.count(), 1);
+
+        auto* first = net.replies.first();
+        first->sendHeaders();
+        // A second header block at half the bound. Guarded, the original 800 ms deadline still
+        // fires; a re-armed timer would instead fire at 400 + 800 = 1200 ms, past this window.
+        QTimer::singleShot(400, first, [first]() { first->sendHeaders(); });
+        QTRY_VERIFY_WITH_TIMEOUT(first->wasAborted(), 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(net.replies.count(), 2, 2000);
+        client.stop();
+    }
+
+    // WR-02: the shipped first-frame bound is 2,000 ms (`docs/spec/timing.md` L4, ADR-0179). A
+    // fresh client with no setter call must arm exactly that interval, observed on the live timer
+    // rather than by waiting it out.
+    void aFreshClientArmsTheFirstFrameDeadlineAtItsTwoSecondDefault()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        SseClient client;
+        client.setControlPlane(&controlPlane);
+        // Both bounds stay at their shipped defaults; only jitter is fixed so nothing else varies.
+        client.setJitterProvider([]() { return 0.0; });
+        client.start();
+        QCOMPARE(net.replies.count(), 1);
+
+        net.replies.first()->sendHeaders();
+        QTRY_VERIFY_WITH_TIMEOUT(activeSingleShotTimers(&client, 2000).count() == 1, 1000);
+        client.stop();
+    }
+
+    // IN-01: the replaced-connection cap default is 30,000 ms (V15's cap; the 04-20-T1 early cap
+    // applies to the ordinary schedule only). A fresh client's replaced close must arm exactly that
+    // interval, observed on the live reconnect timer.
+    void aReplacedConnectionWaitsTheThirtySecondCapByDefault()
+    {
+        ControlPlaneClient controlPlane;
+        StreamNetworkAccessManager net;
+        controlPlane.setStreamNetworkAccessManager(&net);
+        controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+        SseClient client;
+        client.setControlPlane(&controlPlane);
+        client.setJitterProvider([]() { return 0.0; });
+        client.start();
+        QCOMPARE(net.replies.count(), 1);
+
+        net.replies.first()->pushBytes(closingFrame(QStringLiteral("replaced")));
+        net.replies.first()->finishStream();
+        QTRY_VERIFY_WITH_TIMEOUT(activeSingleShotTimers(&client, 30000).count() == 1, 1000);
+        client.stop();
+    }
+
     // --- V-L5 (ADR-0083 decision 5): the loss clock runs from the close of the last connection
     // --- that received `stream.hello`, or from start-up - not from every attempt's start. --------
 
@@ -984,10 +1324,17 @@ private slots:
 
         SseClient client;
         client.setControlPlane(&controlPlane);
-        client.setPausedDelayMs(400);        // stands for L5's 10 s
-        client.setReconnectCapMs(800);
+        client.setPausedDelayMs(1500);       // stands for L5's 10 s
+        client.setReconnectCapMs(3000);
         client.setJitterProvider([]() { return 0.0; });
         QSignalSpy lostSpy(&client, &SseClient::liveUpdatesLostChanged);
+        QElapsedTimer closeClock;
+        qint64 shownAtMs = -1;
+        QObject::connect(&client, &SseClient::liveUpdatesLostChanged, [&](bool lost) {
+            if (lost && closeClock.isValid() && shownAtMs < 0) {
+                shownAtMs = closeClock.elapsed();
+            }
+        });
         client.start();
 
         // Start-up armed the clock. Hold the hello back so the close re-anchors it well after
@@ -997,16 +1344,18 @@ private slots:
 
         net.replies.first()->pushBytes(helloFrame(0));
         net.replies.first()->pushBytes(closingFrame(QStringLiteral("replaced")));
+        closeClock.start();
         net.replies.first()->finishStream();
-
-        // Past start-up's own window (~400 ms), but not the close's: nothing is shown yet. This is
-        // what tells the two anchors apart.
-        QTest::qWait(150);
         QCOMPARE(lostSpy.count(), 0);
 
-        // The clock fires from the helloed close.
-        QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 1, 800);
+        // The clock fires from the helloed close, nearly its whole 1500 ms window later. The 1350 ms
+        // floor leaves room for the coarse timer's 5% early tolerance and whole-ms truncation; a
+        // start-up anchor would have fired about 300 ms earlier, after only ~1200 ms since close.
+        QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 1, 3000);
         QCOMPARE(lostSpy.at(0).at(0).toBool(), true);
+        QVERIFY2(shownAtMs >= 1350,
+                 qPrintable(QStringLiteral("the loss indicator showed %1 ms after the close; it must run from that close (~1500 ms)")
+                                .arg(shownAtMs)));
     }
 };
 

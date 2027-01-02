@@ -68,6 +68,11 @@ struct PairingHandshakeResult
     /// loop (G-06.2-2, Plan 06.2-12 Task 1) - never rendered, never logged, never leaves this
     /// process on a signal (D-51).
     bool pairingConflict = false;
+    /// Set by the warm-return check when nothing answered at all, as opposed to an answer that did
+    /// not confirm the pairing. A reconnect asks again only in this case.
+    bool unreachable = false;
+    /// This result is a reconnect's check for the same PC, not a pairing.
+    bool samePcCheck = false;
     /// The frozen attempt step this failure belongs to (ADR-0072 item 1, `attempt_vocab.h`):
     /// `pair_server_info` for anything before `pair()`, `pair_handshake` for the five-phase
     /// handshake and its recovery. Empty until the handshake classifies it; never derived from
@@ -287,6 +292,7 @@ private:
     std::shared_ptr<PairingProgress> m_progress;
     QTimer* m_deadline = nullptr;
     int m_deadlineMs = kDeadlineMs;
+    bool m_currentSamePcOnly = false;
     /// Started by `pair()` beside the deadline: `handshakeMs` and the retry's remaining budget.
     QElapsedTimer m_clock;
     /// `PairingRetryBudget::pinShapeOk` of the current `pair()` target, so the deadline can speak

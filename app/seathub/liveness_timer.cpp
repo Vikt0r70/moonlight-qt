@@ -14,7 +14,8 @@ const char* kStateIdle = "idle";
 // without an engine edit (ADR-0044, ADR-0060 item 20), so this plan never sends it - `setStage`
 // still accepts it, since a later plan may.
 const char* const kSeatHubStages[] = { "preparing_rig", "pairing",      "connecting", "first_frame",
-                                       "streaming",     "ending",     "failed" };
+                                       "streaming",     "ending",     "failed",
+                                        "reconnecting" };
 const char* kStagePreparingRig = "preparing_rig";
 const char* kStageFailed = "failed";
 const char* kStageEnding = "ending";
@@ -362,6 +363,39 @@ void LivenessTimer::noteTermination(int code)
     reportNow();
 }
 
+void LivenessTimer::noteReconnecting()
+{
+    if (!onOwnThread()) {
+        QMetaObject::invokeMethod(this, [this]() { noteReconnecting(); }, Qt::QueuedConnection);
+        return;
+    }
+
+    // Said at once, like a termination: this is the report that opens the server's disconnect
+    // grace for a session it still holds as running.
+    m_stage = QStringLiteral("reconnecting");
+    setReportedState(QStringLiteral("reconnecting"));
+    emit payloadChanged();
+    reportNow();
+}
+
+void LivenessTimer::noteReconnected()
+{
+    if (!onOwnThread()) {
+        QMetaObject::invokeMethod(this, [this]() { noteReconnected(); }, Qt::QueuedConnection);
+        return;
+    }
+
+    // The drop is over: its code and port test must not ride any later report.
+    m_hasEngineError = false;
+    m_engineError = 0;
+    m_failingPorts.clear();
+    m_portTest = QJsonObject();
+    m_stage = QStringLiteral("streaming");
+    setReportedState(QStringLiteral("streaming"));
+    emit payloadChanged();
+    reportNow();
+}
+
 void LivenessTimer::handleWalletResult(const ControlPlaneResult& result)
 {
     // The tick was stopped while the read was on its way: the session it belonged to is over.
@@ -392,6 +426,10 @@ void LivenessTimer::handleResult(const ControlPlaneResult& result)
         m_consecutiveFailures = 0;
         m_warned = false;
         emit livenessReported();
+        SessionInfo session;
+        if (SessionInfo::parse(result.body, &session)) {
+            emit sessionAnswered(session);
+        }
         return;
     }
 

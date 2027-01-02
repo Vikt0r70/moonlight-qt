@@ -1127,16 +1127,99 @@ private slots:
         harness.hud().endSession();
     }
 
-    // D-12: the End-session shortcut hint is gone from the overlay, but the binding itself is
-    // untouched - `main.qml`'s own `Shortcut` still calls `interrupt()` on the same combination.
-    void theEngineQuitBindingIsUntouched()
+    // CUST-22 (ADR-0176): the shortcut binding itself is untouched by the hint's removal from the
+    // HUD - `main.qml`'s own `Shortcut` still owns `Ctrl+Alt+Shift+Q` and now routes it to the one
+    // end choice, never to a direct interrupt (D-03/ADR-0169). The greeting only documents it.
+    void theEngineQuitBindingRoutesToTheEndChoice()
     {
         const QString mainQml = readForkFile(QStringLiteral("app/gui/main.qml"));
         QVERIFY2(!mainQml.isEmpty(), "app/gui/main.qml could not be read - is FORK_ROOT right?");
         QVERIFY2(mainQml.contains(QStringLiteral("\"Ctrl+Alt+Shift+Q\"")),
                  "main.qml no longer binds the in-stream quit sequence");
-        QVERIFY2(mainQml.contains(QStringLiteral("seatHub.interrupt()")),
-                 "the quit shortcut no longer calls interrupt()");
+        QVERIFY2(mainQml.contains(QStringLiteral("seatHub.requestEndChoice(window)")),
+                 "the quit shortcut no longer opens the end choice");
+        QVERIFY2(!mainQml.contains(QStringLiteral("seatHub.interrupt()")),
+                 "the quit shortcut must not end the session directly");
+    }
+
+    // CUST-25 / ADR-0172 (D-07): the greeting carries the customer's known balance, a genuine zero
+    // as "0 min left", and nothing at all while the balance is unknown - never a fabricated zero,
+    // and never a value derived from the clock or fetched here.
+    void theGreetingShowsKnownMinutesAndNeverInventsAZero()
+    {
+        HudHarness harness;
+        harness.hud().beginSession();
+        OsdCompositor& compositor = harness.hud().compositor();
+        qint64 now = 5000;
+        compositor.setClock([&now]() { return now; });
+        compositor.showStartHint(true);
+
+        // Unknown - the state every session begins in: no minutes fragment at all.
+        QCOMPARE(compositor.startHintLines().at(0), QStringLiteral("Welcome."));
+        QVERIFY2(!compositor.startHintLines().join(QLatin1Char('\n')).contains(QStringLiteral("min")),
+                 "an unknown balance must not read as a number of minutes");
+
+        // A genuine zero is a known value and does show.
+        compositor.setStartHintMinutes(0);
+        QCOMPARE(compositor.startHintLines().at(0), QStringLiteral("Welcome. 0 min left."));
+
+        // A known positive balance from the session's own server read.
+        compositor.setStartHintMinutes(35);
+        QCOMPARE(compositor.startHintLines().at(0), QStringLiteral("Welcome. 35 min left."));
+
+        // Seeding the minutes is presentation only: the hint keeps the ten seconds it was given.
+        QVERIFY(compositor.isStartHintActive());
+        now += 9999;
+        QVERIFY(compositor.isStartHintActive());
+        now += 1;
+        QVERIFY(!compositor.isStartHintActive());
+
+        harness.hud().endSession();
+    }
+
+    // A reused HUD and a different sign-in must never carry the previous account's minutes into a
+    // new session: the greeting starts unknown at every session begin and is cleared at its end.
+    void aNewSessionClearsThePreviousGreetingMinutes()
+    {
+        HudHarness harness;
+        harness.hud().beginSession();
+        OsdCompositor& compositor = harness.hud().compositor();
+        compositor.showStartHint(true);
+        compositor.setStartHintMinutes(35);
+        QCOMPARE(compositor.startHintLines().at(0), QStringLiteral("Welcome. 35 min left."));
+
+        harness.hud().endSession();
+        QCOMPARE(compositor.startHintLines().at(0), QStringLiteral("Welcome."));
+
+        compositor.setStartHintMinutes(35);
+        harness.hud().beginSession();
+        QCOMPARE(compositor.startHintLines().at(0), QStringLiteral("Welcome."));
+
+        harness.hud().endSession();
+    }
+
+    // The drawn block still carries the four shortcut lines and the minutes line, and the engine's
+    // own status pixel stays in the same frame (nothing is hidden by the greeting).
+    void theGreetingBlockDrawsTheMinutesAndStillLeavesTheEngineLineVisible()
+    {
+        QVERIFY(registerOsdFonts());
+        OsdCompositor compositor;
+        compositor.setWindowSize(1920, 1080);
+        compositor.setStartHintMinutes(35);
+        compositor.showStartHint(true);
+
+        auto* surface = OsdCompositor::rasterize(Overlay::OverlayStatusUpdate,
+            "Poor connection to PC", true, SDL_Color{0xCC, 0, 0, 0xFF}, &compositor);
+        QVERIFY(surface != nullptr);
+        SDL_FreeSurface(surface);
+
+        const QImage composed = compositor.composedBottom();
+        QVERIFY(!composed.isNull());
+        // Five lines of 15 px text and their line spacing are taller than one line + the inset.
+        QVERIFY2(composed.height() > 5 * 15, "the greeting's five lines must be laid out in full");
+        QVERIFY2(countColour(composed, kOsdValue, 0) > 0, "the greeting text is drawn");
+        QVERIFY2(countColour(composed, qRgb(0xCC, 0x00, 0x00), 6) > 0,
+                 "Moonlight's own status line stays in the same frame");
     }
 };
 

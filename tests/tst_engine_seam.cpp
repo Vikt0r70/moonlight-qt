@@ -164,6 +164,7 @@ PairingTarget targetForFakeHandshake()
     target.sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
     target.hostAddress = QStringLiteral("203.0.113.7");
     target.httpsPort = 47984;
+    target.controlPort = 47989;
     target.pairingPin = QStringLiteral("4217");
     return target;
 }
@@ -273,6 +274,39 @@ private slots:
         // No line of the file hands the rig's own name to anything a customer could read.
         QVERIFY2(!source.contains(QStringLiteral("computer()->name")),
                  "nothing may read the rig's name back out of the record");
+    }
+
+    void theConfirmedActiveAnswerReachesAnAlreadyOpenQuestion()
+    {
+        // CR-02b (08-09 r3 repair): the adapter must not answer "a question is already open" from its
+        // own `isOpen()`/`bringToFront()` branch, because that bypasses the dialog seam which applies
+        // a newly confirmed ACTIVE context to the deck already on screen. The file is read as text
+        // for the same reason as the row above: it drags the engine in, and this binary cannot build
+        // it. `tst_stream_close` proves the seam itself upgrades an open question.
+        QDir dir(QCoreApplication::applicationDirPath());
+        QString source;
+        for (int depth = 0; depth < 8 && source.isEmpty(); ++depth) {
+            QFile file(dir.filePath(QStringLiteral("app/seathub/moonlight_engine_session.cpp")));
+            if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                source = QString::fromUtf8(file.readAll());
+            }
+            else if (!dir.cdUp()) {
+                break;
+            }
+        }
+        QVERIFY2(!source.isEmpty(), "moonlight_engine_session.cpp could not be located");
+
+        const int start = source.indexOf(
+            QStringLiteral("bool MoonlightEngineSession::requestEndChoiceWithContext("));
+        QVERIFY(start >= 0);
+        const int end = source.indexOf(
+            QStringLiteral("void MoonlightEngineSession::openEndChoiceOverStream("));
+        QVERIFY(end > start);
+        const QString body = source.mid(start, end - start);
+        QVERIFY2(body.contains(QStringLiteral("EndChoiceDialog::requestOverStream(activeStream)")),
+                 "an already-open question must be answered through the dialog seam");
+        QVERIFY2(!body.contains(QStringLiteral("bringToFront")),
+                 "the adapter must not return from its own isOpen() branch");
     }
 
     void initTestCase()
@@ -615,6 +649,30 @@ private slots:
         QCOMPARE(secondDestructions, 1);
         QCOMPARE(firstDestructions, 1);   // exactly once: no re-release, no double-free
         QVERIFY(secondGuard.isNull());
+    }
+    // --- ADR-0190: the five customer command kinds map onto the engine's own combos ----------
+
+    /// ADR-0190 AD-1: a customer command is the shortcut, so exactly these kinds send its letter.
+    /// End is not here: it opens the end question through the facade and sends no key at all.
+    void customerCommandKindsMapOntoTheEnginesOwnCombos_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<char>("letter");
+
+        QTest::newRow("minimize") << QStringLiteral("minimize") << 'D';
+        QTest::newRow("toggle_stats") << QStringLiteral("toggle_stats") << 'S';
+        QTest::newRow("toggle_fullscreen") << QStringLiteral("toggle_fullscreen") << 'X';
+        QTest::newRow("release_input") << QStringLiteral("release_input") << 'Z';
+        // ADR-0190 AD-3: only the five kinds exist; End asks the question and sends no key.
+        QTest::newRow("end_question sends no key") << QStringLiteral("end_question") << '\0';
+        QTest::newRow("an unknown kind sends no key") << QStringLiteral("reboot") << '\0';
+    }
+
+    void customerCommandKindsMapOntoTheEnginesOwnCombos()
+    {
+        QFETCH(QString, kind);
+        QFETCH(char, letter);
+        QCOMPARE(seathub::specialComboLetterForCommand(kind), letter);
     }
 };
 

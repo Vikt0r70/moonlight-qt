@@ -102,13 +102,17 @@ call :suite tst_ui_screens
 call :suite tst_update_feed
 call :suite tst_install_journal
 call :suite tst_update_retry
+call :suite tst_release_signature
 call :suite tst_facade_wiring
 call :suite tst_d28_boundary
 call :suite tst_osd_render
 call :suite tst_telemetry
 call :suite tst_single_instance
 call :suite tst_reporting_consent
+call :suite tst_end_choice
 call :suite tst_stream_record
+call :suite tst_stream_reconnect
+call :suite tst_stream_close
 
 if defined FAILED goto :failed
 
@@ -197,6 +201,8 @@ set "RC=!ERRORLEVEL!"
 findstr /r /c:"^Totals:.*, 0 failed" "%~1-out.txt" >nul 2>&1
 if errorlevel 1 (
     echo [SUITE FAILED] %~1 exit=!RC! - no ", 0 failed" line in %~1-out.txt
+    rem The file is deleted at the start of this suite's next run: print the failure now.
+    findstr /b /c:"FAIL!" "%~1-out.txt"
     set "FAILED=1"
     goto :eof
 )
@@ -205,6 +211,7 @@ findstr /r /c:"^Totals:" "%~1-out.txt"
 
 if !RC! neq 0 (
     echo [NONZERO EXIT] %~1 exited !RC!
+    findstr /b /c:"FAIL!" "%~1-out.txt"
     set "FAILED=1"
     goto :eof
 )

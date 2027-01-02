@@ -93,6 +93,7 @@ private slots:
     void ownSessionRefusal_showsTheServersSentenceVerbatim();
     void errorScreen_rendersReasonAndMonoReference();
     void mapEndBlame();
+    void chargedHoldWording_swapsOnlyTheNoChargeSentence();
     void searchableReference_isTheFormTheConsoleSearchResolves();
     void everyFailureKindCarriesOnlyASearchableReference();
     void errorScreen_neverDrawsAReferenceThatIsNotOne();
@@ -349,6 +350,32 @@ void TstErrorMap::mapEndBlame()
     QVERIFY(neither.reference.isEmpty());
 }
 
+void TstErrorMap::chargedHoldWording_swapsOnlyTheNoChargeSentence()
+{
+    // ADR-0223: a return to a charged hold is not free. The exact sentence `You were not charged.`
+    // becomes `Holding this PC uses your minutes.`; a free hold or an ordinary Play is untouched,
+    // and no other text is changed.
+    QCOMPARE(::chargedHoldWording(
+                 QStringLiteral("The stream didn't start. You were not charged."), true),
+             QStringLiteral("The stream didn't start. Holding this PC uses your minutes."));
+    QCOMPARE(::chargedHoldWording(QStringLiteral("The rig had a problem, so the stream didn't "
+                                                 "start. You were not charged."),
+                                  true),
+             QStringLiteral("The rig had a problem, so the stream didn't start. Holding this PC "
+                            "uses your minutes."));
+    QCOMPARE(::chargedHoldWording(
+                 QStringLiteral("The stream didn't start. You were not charged."), false),
+             QStringLiteral("The stream didn't start. You were not charged."));
+    QCOMPARE(::chargedHoldWording(QStringLiteral("You were not charged."), false),
+             QStringLiteral("You were not charged."));
+    QCOMPARE(::chargedHoldWording(QStringLiteral("Not charged here."), true),
+             QStringLiteral("Not charged here."));
+    QCOMPARE(::chargedHoldWording(QString(), true), QString());
+    const QString swapped = ::chargedHoldWording(
+        QStringLiteral("The stream didn't start. You were not charged."), true);
+    QVERIFY(!swapped.contains(QStringLiteral("You were not charged.")));
+}
+
 // SC13 "searchable plain-language errors" (screens.md §23 Error, the State coverage matrix's Error row,
 // ADR-0008 items 3 and 4). The operator finds a customer's failure by typing the code the customer
 // read out, so the code on screen must be exactly the form the console search resolves: `SH-` and six
@@ -463,6 +490,7 @@ void TstErrorMap::endPresentation_isConnectionLostOnlyForAStartedStreamWithANati
 {
     QTest::addColumn<int>("code");
     QTest::addColumn<QString>("expected");
+    QTest::newRow("control connection broke (-1)") << -1 << "connection_lost";
     QTest::newRow("no video traffic (-100)") << -100 << "connection_lost";
     QTest::newRow("no video frame (-101)") << -101 << "connection_lost";
     QTest::newRow("unexpected early termination (-102)") << -102 << "unknown";
@@ -514,7 +542,8 @@ void TstErrorMap::endPresentation_keepsAnActualFailedStartUnknown()
 // `test_absent_ambiguous_or_generic_evidence_is_unknown_never_manual` (seathub-control
 // tests/test_end_outcomes.py): a completed CUSTOMER_ENDED session, stage streaming, engine_error
 // -102 and no independent supported loss evidence is `unknown`. ADR-0096 and timeline.py limit
-// native loss to {-100, -101}; -102 alone must never become `connection_lost` in the client either.
+// native loss to {-1, -100, -101}; -102 alone must never become `connection_lost` in the client
+// either.
 void TstErrorMap::nativeMinus102MatchesServerUnknown()
 {
     EndEvidence evidence;
@@ -524,8 +553,8 @@ void TstErrorMap::nativeMinus102MatchesServerUnknown()
     evidence.nativeFaultCode = -102;
     QCOMPARE(deriveEndPresentation(evidence), QStringLiteral("unknown"));
 
-    // The approved native set is untouched: -100 and -101 still lose the connection.
-    for (const int supported : { -100, -101 }) {
+    // The approved native set: each of these loses the connection.
+    for (const int supported : { -1, -100, -101 }) {
         evidence.nativeFaultCode = supported;
         QCOMPARE(deriveEndPresentation(evidence), QStringLiteral("connection_lost"));
     }

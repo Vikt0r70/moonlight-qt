@@ -188,6 +188,27 @@ public:
         // changes. Nothing copies the target anywhere else, and nothing logs it.
         PairingHandshakeResult result;
 
+        // Reconnecting after a dropped stream: only ask whether the same PC still answers, with the
+        // certificate this run already holds. Never pairs, clears or retries.
+        if (m_target.samePcOnly) {
+            const QByteArray held = HeldRigTrust::held();
+            if (m_warmCheck && !held.isEmpty()) {
+                result = m_warmCheck(m_target, held);
+            }
+            result.ok = result.ok && !result.clientIdentity.isEmpty() && result.host;
+            if (!result.ok) {
+                // A failed check carries no identity. No text means nothing answered (ask again);
+                // text means not the same PC.
+                result.clientIdentity.clear();
+                result.engineError = result.unreachable ? QString()
+                                                        : QStringLiteral("not the same PC");
+            }
+            result.samePcCheck = true;
+            result.warm = true;
+            emit finished(m_generation, result);
+            return;
+        }
+
         // ADR-0074 W03 / L07, the warm return: the PIN handshake is skipped only when the control
         // plane said so (`warmReturn`: a NEW session on the caller's own free return hold, or an
         // ACTIVE session reconnecting inside its disconnect grace), this app run still holds the
@@ -420,8 +441,16 @@ ProductionPairingSeam::ProductionPairingSeam(QObject* parent)
         const PairingProgress::Snapshot progress = m_progress ? m_progress->snapshot()
                                                                : PairingProgress::Snapshot();
         PairingHandshakeResult timedOut = progressRecord(progress, m_pinShapeOk, m_clock.elapsed());
-        timedOut.engineError = QStringLiteral("the pairing handshake did not finish inside %1 ms")
-                                   .arg(m_deadlineMs);
+        timedOut.engineError = m_currentSamePcOnly
+            ? QString()
+            : QStringLiteral("the pairing handshake did not finish inside %1 ms").arg(m_deadlineMs);
+        timedOut.ok = false;
+        if (m_currentSamePcOnly) {
+            timedOut.unreachable = true;
+            timedOut.samePcCheck = true;
+            timedOut.clientIdentity.clear();
+            timedOut.host.reset();
+        }
         // 06.6-18/T-06.6-53: this timer is restarted by every `pair()` call, so whenever it fires
         // it is timing out whichever handshake is current - `m_generation` always names that one.
         finish(m_generation, timedOut);
@@ -458,7 +487,8 @@ void ProductionPairingSeam::setAttemptSink(AttemptSink sink)
 void ProductionPairingSeam::pair(const PairingTarget& target,
                                  std::function<void(bool, const QString&, const QString&)> done)
 {
-    if (target.hostAddress.isEmpty() || target.pairingPin.isEmpty() || target.controlPort <= 0) {
+    if (target.hostAddress.isEmpty() || (target.pairingPin.isEmpty() && !target.samePcOnly)
+        || target.controlPort <= 0) {
         // Nothing to pair against, or nothing to pair with. The controller already refuses an
         // empty PIN before it calls this seam, so this is a boundary check on a public entry
         // point, not a second copy of that rule.
@@ -483,6 +513,7 @@ void ProductionPairingSeam::pair(const PairingTarget& target,
     m_currentGeneration->store(generation);
 
     m_pending = true;
+    m_currentSamePcOnly = target.samePcOnly;
     // 06.6-18/T-06.6-52: recorded before the handshake starts, so a late `hostResolved` always
     // carries the session it actually paired for, whatever this object's caller does meanwhile.
     m_sessionId = target.sessionId;
@@ -588,6 +619,17 @@ void ProductionPairingSeam::finish(quint64 generation, const PairingHandshakeRes
 
     m_pending = false;
     m_deadline->stop();
+
+    // A reconnect's check for the same PC is not a pairing attempt: no record, no classification.
+    if (result.samePcCheck) {
+        std::function<void(bool, const QString&, const QString&)> reply = std::move(m_done);
+        m_done = nullptr;
+        if (result.ok) {
+            emit hostResolved(m_sessionId, result.host);
+        }
+        reply(result.ok, result.clientIdentity, result.engineError);
+        return;
+    }
 
     const bool effectiveSuccess = result.ok && !result.clientIdentity.isEmpty();
     QString record = QStringLiteral("pairing_instrumentation writer=client stage=result session_id=%1 client_attempt=%2 outcome=%3 warm=%4 attempts=%5")

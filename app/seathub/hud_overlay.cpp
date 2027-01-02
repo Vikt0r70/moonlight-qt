@@ -138,6 +138,10 @@ void HudOverlay::beginSession()
     // in-stream read handles that under the same rule (`applyTimeLeftReading()`). Reset here so a
     // reused `HudOverlay` cannot carry a previous session's Time left into this one.
     m_compositor.setTimeLeft({false, 0, false});
+    // ADR-0172: the greeting's minutes belong to one session and one account. Reset to unknown
+    // first; the facade seeds this session's own known balance right below (only the greeting
+    // reads it - Time left's D-16 seed rule is untouched).
+    m_compositor.setStartHintMinutes(-1);
     m_sessionActive.store(true);
 
     // The window-size event watch (D-14): a best-effort improvement over `tick()`'s own
@@ -192,6 +196,9 @@ void HudOverlay::endSession()
         m_prevReading = -1;
     }
     m_compositor.setTimeLeft({false, 0, false});
+    // ADR-0172: no session, no greeting balance - the next one starts unknown and is seeded with
+    // that session's own account's balance.
+    m_compositor.setStartHintMinutes(-1);
 }
 
 void HudOverlay::seedCreditMinutes(qint64 minutes)

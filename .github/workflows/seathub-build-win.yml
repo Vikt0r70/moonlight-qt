@@ -6,24 +6,33 @@ name: SeatHub build (Windows)
 # session.cpp's conntest server and port-test relay, ADR-0104).
 #
 # Exception pattern: `overlaymanager|session\.cpp` is the single source of truth for what may be
-# modified under app/streaming/. It is deliberately mirrored (not referenced) in three other
-# places — the verify commands of Plans 03-02, 03-05, and 03-06 — because those verify commands
-# run outside CI, in the executor's own shell, before a PR exists to run this workflow against.
-# Any future amendment to the exception set must update all four locations together.
+# modified under app/streaming/ outside the ADR-0169 input exception. It is deliberately mirrored
+# (not referenced) in three other places — the verify commands of Plans 03-02, 03-05, and 03-06 —
+# because those verify commands run outside CI, in the executor's own shell, before a PR exists to
+# run this workflow against. Any future amendment to that exception set must update all four
+# locations together. ADR-0169's `app/streaming/input/keyboard.cpp` is excluded by whole path and
+# checked line by line by its own step below, so it never widens that regex.
 
 on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, seathub/v3.0-phase1]
+
+permissions:
+  contents: read
 
 jobs:
   diff-gate:
     name: Engine-untouched diff gate (D-28, ADR-0046, ADR-0104)
     runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Fetch upstream tag baseline
@@ -42,15 +51,68 @@ jobs:
           fi
           echo "Changed app/streaming/ files:"
           echo "$CHANGED"
-          # The only two permitted exceptions (D-28's overlay compositor, ADR-0046's session.cpp
-          # title literal). This regex is the single source; see the header comment above.
-          DISALLOWED=$(echo "$CHANGED" | grep -Ev 'overlaymanager|session\.cpp' || true)
+          # The generic exceptions (D-28's overlay compositor, ADR-0046's session.cpp title
+          # literal). This regex is the single source; see the header comment above.
+          # ADR-0169's keyboard.cpp is excluded by whole path here and checked exactly by the next
+          # step: an unanchored name allowance is how the gate would be widened by accident.
+          DISALLOWED=$(echo "$CHANGED" | grep -vxF 'app/streaming/input/keyboard.cpp' | grep -Ev 'overlaymanager|session\.cpp' || true)
           if [ -n "$DISALLOWED" ]; then
             echo "::error::Disallowed engine file(s) modified outside the FORK-CHANGES.md exception list:"
             echo "$DISALLOWED"
             exit 1
           fi
           echo "Only exception-listed files changed under app/streaming/ — gate passes."
+
+      - name: Fail if keyboard.cpp differs from pinned upstream beyond the ADR-0169 quit hook
+        shell: bash
+        run: |
+          set -euo pipefail
+          # ADR-0169 grants exactly one include and one early handled branch in this one engine file,
+          # so the customer's Ctrl+Alt+Shift+Q can open the end dialog over the running stream.
+          # Path, added/removed line counts, exact content and placement are all pinned here: a copied
+          # marker, a moved hook or any other line in the same file fails. tests/tst_d28_boundary.cpp
+          # asserts the same line set independently.
+          FILE=app/streaming/input/keyboard.cpp
+          CHANGED=$(git diff --name-only v6.1.0..HEAD -- "$FILE")
+          if [ -z "$CHANGED" ]; then
+            echo "::error::$FILE is unmodified: the ADR-0169 quit hook is missing"
+            exit 1
+          fi
+          grep -qF "$FILE" FORK-CHANGES.md \
+            || { echo "::error::$FILE changed but has no FORK-CHANGES.md entry"; exit 1; }
+
+          # Line endings: the fork has no .gitattributes and this job's actions/checkout@v4.4.0 sets
+          # no autocrlf/eol, so a CR at end of line is not a repository rule. Ignore CR in the diff
+          # and strip it from the output, exactly as tests/tst_d28_boundary.cpp's diffTextNoContext
+          # does, so a granted file committed from a CRLF checkout cannot pass one check and fail
+          # the other.
+          EXPECTED_INCLUDE='+#include "seathub/quit_key_hook.h" // SeatHub: ADR-0169'
+          EXPECTED_BRANCH='+        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169'
+          DIFF=$(git diff --ignore-cr-at-eol -U0 v6.1.0..HEAD -- "$FILE" | tr -d '\r')
+          ADDED=$(echo "$DIFF" | grep -E '^\+' | grep -Ev '^\+\+\+' || true)
+          REMOVED=$(echo "$DIFF" | grep -E '^-' | grep -Ev '^---' || true)
+          HUNKS=$(echo "$DIFF" | grep -c '^@@' || true)
+          ADDED_COUNT=$(printf '%s\n' "$ADDED" | grep -c . || true)
+          REMOVED_COUNT=$(printf '%s\n' "$REMOVED" | grep -c . || true)
+          if [ "$HUNKS" != "2" ] || [ "$REMOVED_COUNT" != "0" ] || [ "$ADDED_COUNT" != "2" ]; then
+            echo "::error::keyboard.cpp must differ from v6.1.0 by exactly two added lines in two hunks and nothing else (ADR-0169); found $HUNKS hunk(s), $ADDED_COUNT added line(s), $REMOVED_COUNT removed line(s)."
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$ADDED" | grep -cF -x "$EXPECTED_INCLUDE" || true)" != "1" ] \
+             || [ "$(printf '%s\n' "$ADDED" | grep -cF -x "$EXPECTED_BRANCH" || true)" != "1" ]; then
+            echo "::error::keyboard.cpp's added lines are not exactly the ADR-0169 include and KeyComboQuit handoff; a marker copied onto another line does not pass:"
+            echo "$ADDED"
+            exit 1
+          fi
+
+          # Placement is part of the grant: the include sits immediately after session.h (the hook
+          # header includes no engine header and relies on it), and the handoff immediately after
+          # the case label. A CR from a Windows checkout is stripped before comparing.
+          awk '{ line=$0; sub(/\r$/, "", line) } prev=="#include \"streaming/session.h\"" && line=="#include \"seathub/quit_key_hook.h\" // SeatHub: ADR-0169" { ok=1 } { prev=line } END { exit !ok }' "$FILE" \
+            || { echo "::error::the ADR-0169 include must sit immediately after #include \"streaming/session.h\""; exit 1; }
+          awk '{ line=$0; sub(/\r$/, "", line) } prev=="    case KeyComboQuit:" && line=="        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169" { ok=1 } { prev=line } END { exit !ok }' "$FILE" \
+            || { echo "::error::the ADR-0169 handoff must sit immediately after the KeyComboQuit case label"; exit 1; }
+          echo "keyboard.cpp differs from v6.1.0 only by the ADR-0169 include and KeyComboQuit handoff."
 
       - name: Fail if a changed exception file has no FORK-CHANGES.md entry
         shell: bash
@@ -113,15 +175,57 @@ jobs:
             exit 1
           fi
 
+  checks:
+    name: Static checks (workflows, secret scan)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install the pinned checkers
+        run: |
+          set -euo pipefail
+          curl -sSfL -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          curl -sSfL -o zizmor.tar.gz https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          echo "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  zizmor.tar.gz" | sha256sum -c -
+          tar -xzf zizmor.tar.gz zizmor
+          curl -sSfL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          chmod +x gitleaks
+
+      - name: actionlint (every workflow)
+        # ShellCheck is disabled here: it is not installed on this runner image, and when it is,
+        # actionlint adopts it and fails on pre-existing style findings in old workflow scripts.
+        # The workspace repository runs ShellCheck as its own explicit step.
+        run: ./actionlint -shellcheck=
+
+      - name: zizmor (workflow security, medium and above)
+        run: ./zizmor --persona=auditor --min-severity medium .github/workflows
+
+      - name: gitleaks (every commit, redacted)
+        run: ./gitleaks git . --redact --no-banner
+
   seathub-windows-build:
     name: SeatHub Windows/Qt build
     runs-on: windows-latest
-    needs: diff-gate
+    permissions:
+      contents: read
+    timeout-minutes: 360
+    needs: [diff-gate, checks]
     steps:
       # Full history: tst_d28_boundary measures against the pinned upstream commit object itself
       # and fails closed by name when that object is absent (a shallow clone), so this must stay 0.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           submodules: recursive
           fetch-depth: 0
 
@@ -170,7 +274,7 @@ jobs:
       # vpk version. The Velopack C library (velopack_libc 1.2.161) is fetched and SHA-256 checked by
       # scripts/build-seathub.ps1 itself.
       - name: Install the .NET SDK 8.0.425 (for vpk)
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: '8.0.425'
 
@@ -188,7 +292,7 @@ jobs:
       # cmake configure line (or the pinned sentry-native version living inside it) invalidates the
       # cache instead of reusing a stale build.
       - name: Cache sentry-native 0.17.1 (crashpad)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: build/sentry-native-0.17.1/install
           key: sentry-native-0.17.1-${{ hashFiles('scripts/build-seathub.ps1') }}-msvc
@@ -197,17 +301,16 @@ jobs:
         shell: pwsh
         run: ./scripts/build-seathub.ps1
 
-      # SC15: suites that no earlier CI step ran. Named-suite mode builds each with the same
-      # Qt 6.11.2 and sentry-native 0.17.1 install the build above produced, and prints
-      # NAMED_SUITES_PASSED only when all pass. tst_pairing_key (ADR-0109) proves the pairing key
-      # keeps a zero byte inside the digest.
-      - name: Run the telemetry, engine-boundary and pairing-key suites
+      # Every suite, on a machine with a desktop: the release job may run where no window can be
+      # shown, and then relies on this run for the window suites. Built with the same Qt 6.11.2 and
+      # sentry-native 0.17.1 install the build above produced; prints ALL_SUITES_PASSED only when all pass.
+      - name: Run all suites
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $out = (& cmd.exe /d /s /c 'tests\run-all-suites.cmd tst_telemetry tst_d28_boundary tst_pairing_key' 2>&1 | Out-String)
+          $out = (& cmd.exe /d /s /c 'tests\run-all-suites.cmd' 2>&1 | Out-String)
           Write-Host $out
-          if ($out -notmatch 'NAMED_SUITES_PASSED') { throw "tst_telemetry / tst_d28_boundary / tst_pairing_key did not pass." }
+          if ($out -notmatch 'ALL_SUITES_PASSED') { throw "run-all-suites did not pass." }
 
       # ADR-0063, D-01/SC-10, D-12: runs for every build. No DSN may ever be compiled into what
       # ships (a DSN can only submit events, but D-45 still forbids shipping one), and no PDB may
@@ -271,7 +374,7 @@ jobs:
       - name: Upload SeatHub's symbols to Sentry
         shell: pwsh
         env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}  # zizmor: ignore[secrets-outside-env] -- the fork build keeps symbol upload until plan 01-09 Task 3 deletes this secret; giving the build job an environment would make every work-branch push wait on production rules
           SENTRY_ORG: space-desk
           SENTRY_PROJECT: seathub
           SENTRY_URL: https://de.sentry.io
@@ -279,11 +382,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           if (-not $env:SENTRY_AUTH_TOKEN) {
-            if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
-              Write-Host "::warning::Sentry symbol upload skipped: SENTRY_AUTH_TOKEN is not set; skipping the symbol upload on this pull request."
-              exit 0
-            }
-            throw "SENTRY_AUTH_TOKEN is empty on a push to main -- the owner's secret (A-44) is missing or was revoked (D-12)"
+            Write-Host "::warning::Sentry symbol upload skipped: SENTRY_AUTH_TOKEN is not set in this repository any more. Publishing and symbol uploads live in the workspace repository's release-client workflow (plan 01-09, 2026-11-27)."
+            exit 0
           }
 
           $sentryCliSha256 = '2257cf6805a616f5c3ee291a549ebbba021190048b646adc006beb4e8cdef7fd'
@@ -397,7 +497,7 @@ jobs:
           Write-Output "Publish with POST /api/admin/releases (D-40); see docs/runbooks/client-release.md in the monorepo."
 
       # The three release assets (ADR-0086): Setup.exe, the full package and releases.win.json.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: SeatHub-Velopack
           path: |
@@ -425,7 +525,15 @@ jobs:
     name: Publish client to the release feed
     needs: seathub-windows-build
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # DISABLED 2026-11-27 (plan 01-09): the workspace repository (Vikt0r70/seven-hills-alpha)
+    # builds and publishes RentaPC from this fork's pinned commit. This job is kept, body intact,
+    # for one release cycle as the rollback path; it must never publish from a branch push again.
+    # The condition must stay non-constant: actionlint rejects `if: false` [if-cond], and a
+    # rejected static-checks gate would stop every push before build and test (REL-01). The
+    # repository variable RENTAPC_FORK_PUBLISH is unset on this fork, so the job stays skipped.
+    if: vars.RENTAPC_FORK_PUBLISH == 'true'
+    timeout-minutes: 30
+    environment: production
     # `contents: write` is only for the GitHub Release at the end (owner decision A-22).
     permissions:
       contents: write
@@ -434,9 +542,11 @@ jobs:
       cancel-in-progress: false
     steps:
       # ADR-0077: the newest published release is the floor; the publish body carries none.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: SeatHub-Velopack
           path: dist

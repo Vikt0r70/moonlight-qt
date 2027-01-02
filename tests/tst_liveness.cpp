@@ -450,6 +450,83 @@ private slots:
         QCOMPARE(payload.value(QStringLiteral("engine_error")).toInt(), 0);
     }
 
+    // --- 261228-gny: the reconnect wait's liveness stage and its clear on return -------------
+
+    void reconnectStage_isOneOfTheSeatHubStages()
+    {
+        // Stage values outside kSeatHubStages are dropped silently. reconnecting must be one of
+        // them, or the server never sees the report that starts its disconnect grace.
+        LivenessTimer timer;
+        timer.setStage(QStringLiteral("reconnecting"));
+        QCOMPARE(timer.stage(), QStringLiteral("reconnecting"));
+    }
+
+    void noteReconnecting_reportsStageReconnectingAtOnce()
+    {
+        LivenessTimer timer;
+        auto* client = new ControlPlaneClient(&timer);
+        auto* fake = new FakeNetworkAccessManager;
+        fake->body = sessionBody();
+        client->setNetworkAccessManager(fake);
+        timer.setControlPlane(client);
+
+        timer.start(QString::fromLatin1(kSessionId));
+        QTRY_VERIFY(!fake->postedBodies.isEmpty());
+        timer.setReportedState(QStringLiteral("streaming"));
+        timer.setStage(QStringLiteral("streaming"));
+        const int callsBefore = fake->calls;
+
+        timer.noteReconnecting();
+        QTRY_VERIFY(fake->calls > callsBefore);
+        const QJsonObject payload = lastPostedObject(*fake);
+        QCOMPARE(payload.value(QStringLiteral("stage")).toString(), QStringLiteral("reconnecting"));
+        QCOMPARE(timer.stage(), QStringLiteral("reconnecting"));
+        QCOMPARE(timer.reportedState(), QStringLiteral("reconnecting"));
+    }
+
+    void noteReconnected_clearsTheDropsEngineErrorFromTheNextReport()
+    {
+        // Pin (ADR-0096): after a successful return the next liveness report carries no engine
+        // error, failing ports or port test left over from the drop, so the rental does not later
+        // read "connection lost".
+        LivenessTimer timer;
+        auto* client = new ControlPlaneClient(&timer);
+        auto* fake = new FakeNetworkAccessManager;
+        fake->body = sessionBody();
+        client->setNetworkAccessManager(fake);
+        timer.setControlPlane(client);
+
+        timer.start(QString::fromLatin1(kSessionId));
+        QTRY_VERIFY(!fake->postedBodies.isEmpty());
+        timer.setReportedState(QStringLiteral("streaming"));
+        timer.setStage(QStringLiteral("streaming"));
+
+        PortTestResult inconclusive;
+        inconclusive.outcome = PortTestResult::Outcome::Inconclusive;
+        timer.setFailingPorts(QStringLiteral("47989"));
+        timer.setPortTest(portTestJson(inconclusive));
+        timer.noteTermination(-1);
+        timer.noteReconnecting();
+        QTRY_VERIFY(lastPostedObject(*fake).value(QStringLiteral("stage")).toString()
+                    == QStringLiteral("reconnecting"));
+
+        const int callsBefore = fake->calls;
+        timer.noteReconnected();
+        QTRY_VERIFY(fake->calls > callsBefore);
+        const QJsonObject payload = lastPostedObject(*fake);
+        QCOMPARE(payload.value(QStringLiteral("stage")).toString(), QStringLiteral("streaming"));
+        QVERIFY2(!payload.contains(QStringLiteral("engine_error")),
+                 "a drop's engine_error must not ride the report after the return");
+        QVERIFY2(!payload.contains(QStringLiteral("failing_ports")),
+                 "a drop's failing_ports must not ride the report after the return");
+        QVERIFY2(!payload.contains(QStringLiteral("port_test")),
+                 "a drop's port_test must not ride the report after the return");
+        QVERIFY(!timer.hasEngineError());
+        QCOMPARE(timer.engineError(), 0);
+        QCOMPARE(timer.stage(), QStringLiteral("streaming"));
+        QCOMPARE(timer.reportedState(), QStringLiteral("streaming"));
+    }
+
     void stop_endsReporting()
     {
         LivenessTimer timer;
@@ -467,6 +544,64 @@ private slots:
         const int callsAtStop = fake->calls;
         QTest::qWait(20);
         QCOMPARE(fake->calls, callsAtStop);
+    }
+
+    // --- the answer to a report carries the session ------------------------------------------
+
+    void aGoodAnswerIsHandedOn()
+    {
+        LivenessTimer timer;
+        auto* client = new ControlPlaneClient(&timer);
+        auto* fake = new FakeNetworkAccessManager;
+        fake->body = sessionBody();
+        client->setNetworkAccessManager(fake);
+        timer.setControlPlane(client);
+        timer.setIntervalMs(100000);
+        QSignalSpy reported(&timer, &LivenessTimer::livenessReported);
+        QSignalSpy answered(&timer, &LivenessTimer::sessionAnswered);
+
+        timer.start(QString::fromLatin1(kSessionId));
+
+        QTRY_COMPARE(reported.count(), 1);
+        QCOMPARE(answered.count(), 1);
+        const SessionInfo session = qvariant_cast<SessionInfo>(answered.at(0).at(0));
+        QCOMPARE(session.id, QString::fromLatin1(kSessionId));
+        QCOMPARE(session.state, QStringLiteral("ACTIVE"));
+        QCOMPARE(session.authorizedThrough, QStringLiteral("2026-09-19T02:00:00Z"));
+    }
+
+    void anErrorOrUnreadableAnswerIsNotHandedOn_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        // The error rows carry a whole session, so only their status can keep it back.
+        QTest::newRow("404") << 404 << sessionBody();
+        QTest::newRow("500") << 500 << sessionBody();
+        QTest::newRow("no connection") << 0 << QByteArray();
+        QTest::newRow("200 with broken JSON") << 200 << QByteArrayLiteral("{\"id\":\"aaaa");
+        QTest::newRow("200 that is not a session") << 200 << QByteArrayLiteral("{\"state\":\"FAILED\"}");
+    }
+
+    void anErrorOrUnreadableAnswerIsNotHandedOn()
+    {
+        QFETCH(int, status);
+        QFETCH(QByteArray, body);
+        LivenessTimer timer;
+        auto* client = new ControlPlaneClient(&timer);
+        auto* fake = new FakeNetworkAccessManager;
+        fake->status = status;
+        fake->body = body;
+        client->setNetworkAccessManager(fake);
+        timer.setControlPlane(client);
+        timer.setIntervalMs(100000);
+        QSignalSpy reported(&timer, &LivenessTimer::livenessReported);
+        QSignalSpy failed(&timer, &LivenessTimer::livenessFailed);
+        QSignalSpy answered(&timer, &LivenessTimer::sessionAnswered);
+
+        timer.start(QString::fromLatin1(kSessionId));
+
+        QTRY_COMPARE(reported.count() + failed.count(), 1);
+        QCOMPARE(answered.count(), 0);
     }
 
     // --- D-33: a failed report is never a session end ---------------------------------------

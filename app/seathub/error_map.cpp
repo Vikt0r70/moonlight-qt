@@ -242,20 +242,34 @@ SeatHubFailure mapEndBlame(const QString& blame, const QString& reference)
     return f;
 }
 
+QString chargedHoldWording(const QString& text, bool chargedHold)
+{
+    if (!chargedHold) {
+        return text;
+    }
+    QString swapped = text;
+    swapped.replace(QStringLiteral("You were not charged."),
+                    QStringLiteral("Holding this PC uses your minutes."));
+    return swapped;
+}
+
 // ---------------------------------------------------------------------------
-// ADR-0096: the derived end presentation. The codes are moonlight-common-c's own
-// `ML_ERROR_NO_VIDEO_TRAFFIC` (-100), `ML_ERROR_NO_VIDEO_FRAME` (-101): the
-// connection stopped delivering. `ML_ERROR_UNEXPECTED_EARLY_TERMINATION` (-102) is deliberately
-// not in the set: ADR-0096 and the control plane's timeline.py limit native loss to {-100, -101},
-// so -102 alone stays `unknown` here exactly as it does on the server. Graceful (0), protected
-// content (-103), frame conversion (-104) and any other code name a host or local cause, not a lost
-// connection, so they stay `unknown`.
+// ADR-0096: the derived end presentation. The codes are moonlight-common-c's: -1, which has no
+// name there, is the control connection closing or timing out, and `ML_ERROR_NO_VIDEO_TRAFFIC`
+// (-100) and `ML_ERROR_NO_VIDEO_FRAME` (-101) are video that stopped arriving. The engine also
+// reports -1 for some failed starts; `streamStarted` excludes those.
+// `ML_ERROR_UNEXPECTED_EARLY_TERMINATION` (-102) is deliberately not in the set: ADR-0096 and the
+// control plane's timeline.py limit native loss to {-1, -100, -101}, so -102 alone stays `unknown`
+// here exactly as it does on the server. Graceful (0), protected content (-103), frame conversion
+// (-104) and any other code name a host or local cause, not a lost connection, so they stay
+// `unknown`.
 // ---------------------------------------------------------------------------
 
 QString deriveEndPresentation(const EndEvidence& evidence)
 {
+    const int code = evidence.nativeFaultCode;
     if (evidence.streamStarted && evidence.nativeFault
-        && evidence.nativeFaultCode >= -101 && evidence.nativeFaultCode <= -100) {
+        && (code == -1 || code == -100 || code == -101)) {
         return QStringLiteral("connection_lost");
     }
     if (!evidence.streamStarted && !evidence.engineFailed) {

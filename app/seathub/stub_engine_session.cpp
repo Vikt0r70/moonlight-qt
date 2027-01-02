@@ -50,6 +50,11 @@ bool StubEngineSession::publishOverlaySurface(SDL_Surface* surface)
     return false;
 }
 
+void StubEngineSession::sendSpecialCombo(char letter)
+{
+    m_sentCombos.append(QLatin1Char(letter));
+}
+
 void StubEngineSession::run(QWindow* window)
 {
     m_qtWindow = window;

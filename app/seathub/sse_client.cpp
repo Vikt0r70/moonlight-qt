@@ -39,6 +39,21 @@ bool AccountStateInfo::parse(const QJsonObject& account, AccountStateInfo* out)
     }
 
     info.signupStage = account.value(QStringLiteral("signup_stage")).toString();
+    info.accessStatus = account.value(QStringLiteral("access_status")).toString();
+
+    // ADR-0187 AD-3: the held PC, or nothing. Null, an object without a hold id and a non-object
+    // all read as "no hold"; a `host_id` is never read even if an old server sent one.
+    const QJsonValue hold = account.value(QStringLiteral("return_hold"));
+    if (hold.isObject()) {
+        const QJsonObject held = hold.toObject();
+        info.returnHold.holdId = held.value(QStringLiteral("hold_id")).toString();
+        info.returnHold.kind = held.value(QStringLiteral("kind")).toString();
+        info.returnHold.expiresAt = held.value(QStringLiteral("expires_at")).toString();
+        info.returnHold.paused = held.value(QStringLiteral("paused")).toBool();
+        // 3.67.0/ADR-0211 item 4b: optional; null or absent reads false.
+        info.returnHold.cancelMinimumApplies =
+            held.value(QStringLiteral("cancel_minimum_applies")).toBool(false);
+    }
 
     *out = info;
     return true;
@@ -73,6 +88,17 @@ SseClient::SseClient(QObject* parent) : QObject(parent)
     m_helloTimer = new QTimer(this);
     m_helloTimer->setSingleShot(true);
     connect(m_helloTimer, &QTimer::timeout, this, [this]() {
+        if (m_reply) {
+            m_reply->abort();
+        }
+    });
+
+    // ADR-0179: a 2xx response whose body stays silent is not a working push stream. The first
+    // dispatched frame stops this; expiry aborts, and the abort's own `finished()` reconnects through
+    // `handleFinished()` exactly like the hello deadline above.
+    m_firstFrameTimer = new QTimer(this);
+    m_firstFrameTimer->setSingleShot(true);
+    connect(m_firstFrameTimer, &QTimer::timeout, this, [this]() {
         if (m_reply) {
             m_reply->abort();
         }
@@ -135,6 +161,7 @@ void SseClient::stop()
     m_stopping = true;
     m_deadStreamTimer->stop();
     m_helloTimer->stop();
+    m_firstFrameTimer->stop();
     m_pausedTimer->stop();
     m_reconnectTimer->stop();
     m_retryTickTimer->stop();
@@ -163,6 +190,11 @@ void SseClient::setDeadStreamTimeoutMs(int ms)
 void SseClient::setHelloTimeoutMs(int ms)
 {
     m_helloTimeoutMs = ms;
+}
+
+void SseClient::setFirstFrameTimeoutMs(int ms)
+{
+    m_firstFrameTimeoutMs = ms;
 }
 
 int SseClient::nextRetrySeconds() const
@@ -225,7 +257,14 @@ int SseClient::reconnectDelayMs(int attempt, double jitter)
 {
     const double clampedJitter = std::min(std::max(jitter, 0.0), 0.2);
     const int base = SessionWebSocket::reconnectDelayMs(attempt);
-    return static_cast<int>(base * (1.0 + clampedJitter));
+    int delay = static_cast<int>(base * (1.0 + clampedJitter));
+    // ADR-0179: an episode's first three retries never wait longer than V15's 1 s floor. Applied
+    // after jitter, so a large jitter cannot push an early retry past it; attempt 3 and beyond keep
+    // V15's doubling unchanged. The `replaced` path uses `m_reconnectCapMs` and is untouched.
+    if (attempt < 3) {
+        delay = std::min(delay, 1000);
+    }
+    return delay;
 }
 
 double SseClient::jitterValue() const
@@ -246,6 +285,13 @@ void SseClient::beginConnection()
     m_live = false;
     m_lastCloseReason.clear();
     m_deadStreamTimer->stop();
+    // ADR-0179: every attempt starts with no metadata and no frame; the deadline is armed only when
+    // this attempt's 2xx metadata arrives.
+    m_firstFrameTimer->stop();
+    m_firstFrameArmed = false;
+    m_firstFrameSeen = false;
+    m_headersMs = -1;
+    m_firstByteMs = -1;
     m_connectionTimer.start();
     qCInfo(seathubSse).noquote()
         << QStringLiteral("sse event=connect attempt=%1").arg(m_attempt + 1);
@@ -268,6 +314,7 @@ void SseClient::openStream()
         previous->deleteLater();
     }
     m_reply = m_controlPlane->openAccountStream();
+    connect(m_reply, &QNetworkReply::metaDataChanged, this, &SseClient::handleMetaDataChanged);
     connect(m_reply, &QNetworkReply::readyRead, this, &SseClient::handleReadyRead);
     connect(m_reply, &QNetworkReply::finished, this, &SseClient::handleFinished);
 }
@@ -321,9 +368,32 @@ void SseClient::markLive()
 
 void SseClient::handleReadyRead()
 {
-    if (m_reply) {
-        feed(m_reply->readAll());
+    if (!m_reply) {
+        return;
     }
+    const QByteArray bytes = m_reply->readAll();
+    if (!bytes.isEmpty() && m_firstByteMs < 0) {
+        // ADR-0179: the first body bytes of this attempt, logged as a duration only.
+        m_firstByteMs = m_connectionTimer.isValid() ? m_connectionTimer.elapsed() : 0;
+    }
+    feed(bytes);
+}
+
+void SseClient::handleMetaDataChanged()
+{
+    if (!m_reply || m_firstFrameArmed || m_firstFrameSeen) {
+        return;
+    }
+    const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status < 200 || status >= 300) {
+        return;
+    }
+    // ADR-0179: a 2xx header block starts this attempt's first-frame deadline. Armed once per
+    // attempt; the first dispatched frame stops it, and `handleFinished()`/`beginConnection()`
+    // clear it.
+    m_firstFrameArmed = true;
+    m_headersMs = m_connectionTimer.isValid() ? m_connectionTimer.elapsed() : 0;
+    m_firstFrameTimer->start(m_firstFrameTimeoutMs);
 }
 
 void SseClient::handleFinished()
@@ -332,6 +402,7 @@ void SseClient::handleFinished()
     m_reply = nullptr;
     m_deadStreamTimer->stop();
     m_helloTimer->stop();
+    m_firstFrameTimer->stop();
     m_liveResetTimer->stop();
 
     int status = 0;
@@ -355,12 +426,15 @@ void SseClient::handleFinished()
     const bool knownReason = reason == QStringLiteral("revoked") || reason == QStringLiteral("replaced")
         || reason == QStringLiteral("shutdown");
     qCInfo(seathubSse).noquote()
-        << QStringLiteral("sse event=loss reason=%1 http_status=%2 helloed=%3 elapsed_ms=%4")
+        << QStringLiteral("sse event=loss reason=%1 http_status=%2 helloed=%3 elapsed_ms=%4"
+                          " headers_ms=%5 first_byte_ms=%6")
                .arg(reason.isEmpty() ? QStringLiteral("transport")
                                      : (knownReason ? reason : QStringLiteral("other")))
                .arg(status)
                .arg(m_connectionHelloed ? QStringLiteral("true") : QStringLiteral("false"))
-               .arg(m_connectionTimer.isValid() ? m_connectionTimer.elapsed() : 0);
+               .arg(m_connectionTimer.isValid() ? m_connectionTimer.elapsed() : 0)
+               .arg(m_headersMs)
+               .arg(m_firstByteMs);
 
     // `stream.closing {reason: "revoked"}`, or the transport itself answering 401/403 to the
     // stream request (no closing frame at all - e.g. the bearer was already revoked before this
@@ -405,6 +479,8 @@ void SseClient::onHello(int aliveMs)
 {
     // V-L4: a hello proves the connection is alive; stop the hello limit for this attempt.
     m_helloTimer->stop();
+    // ADR-0179: a hello is a dispatched frame and stops the first-frame deadline too.
+    m_firstFrameTimer->stop();
     qCInfo(seathubSse).noquote()
         << QStringLiteral("sse event=hello alive_ms=%1 elapsed_ms=%2")
                .arg(aliveMs)
@@ -541,6 +617,11 @@ void SseClient::dispatchFrame()
         return;
     }
 
+    // ADR-0179: a frame with data is the proof a headered connection is working; it stops the
+    // first-frame deadline for this attempt. A comment line never reaches here.
+    m_firstFrameSeen = true;
+    m_firstFrameTimer->stop();
+
     const QJsonDocument doc = QJsonDocument::fromJson(dataBytes);
     if (!doc.isObject()) {
         return;
@@ -569,6 +650,7 @@ void SseClient::dispatchFrame()
     else if (eventType == "account.state") {
         AccountStateInfo info;
         if (AccountStateInfo::parse(data.value(QStringLiteral("account")).toObject(), &info)) {
+            ++m_accountFrameSeq;
             emit accountState(info);
         }
     }
@@ -578,6 +660,36 @@ void SseClient::dispatchFrame()
             emit sessionState(info);
         }
     }
+    else if (eventType == "session.command") {
+        // ADR-0190 AD-2: one customer control, re-emitted on this customer's own live session
+        // topic. A frame with no command - or one with no id or kind - is ignored here; which
+        // kinds act, and whether an id was already acted on, belongs to the facade.
+        SessionCommandInfo command;
+        if (SessionCommandInfo::parse(data.value(QStringLiteral("command")).toObject(),
+                                      data.value(QStringLiteral("session_id")).toString(),
+                                      &command)) {
+            emit sessionCommand(command);
+        }
+    }
     // Anything else (`agent.wake`, `rig.state`, a future event type this build predates) is not
     // SeatHub's to act on - ignored, exactly like an unrecognised field name above.
+}
+
+bool SessionCommandInfo::parse(const QJsonObject& command, const QString& sessionId,
+                               SessionCommandInfo* out)
+{
+    // Defensive like `SessionInfo::parse`: a malformed or partial object reads as "nothing to act
+    // on". `issued_at` is evidence only and may be absent without making the command unusable; the
+    // session id may not, because a command that names no session cannot be checked against this
+    // client's attempt (finding 5).
+    const QString id = command.value(QStringLiteral("id")).toString();
+    const QString kind = command.value(QStringLiteral("kind")).toString();
+    if (id.isEmpty() || kind.isEmpty() || sessionId.isEmpty()) {
+        return false;
+    }
+    out->id = id;
+    out->kind = kind;
+    out->sessionId = sessionId;
+    out->issuedAt = command.value(QStringLiteral("issued_at")).toString();
+    return true;
 }

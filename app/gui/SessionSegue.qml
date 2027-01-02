@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 
 // SeatHub's view of the engine lifecycle. Replaces upstream `StreamSegue.qml`.
 //
@@ -25,6 +26,52 @@ Item {
 
     // The SeatHub lifecycle that owns the engine Session - `client.session`.
     property var lifecycle
+
+    // CR-01/CR-07: the facade state. A reconnect keeps its shell until real picture evidence
+    // moves the facade to `streaming`; a rejected late start never hides the shell.
+    property var client: null
+
+    // DEF-04: where the customer left the window. Saved on the hide, restored on the show.
+    property var savedGeometry: Qt.rect(0, 0, 0, 0)
+    property int savedVisibility: Window.Windowed
+
+    function saveWindowPlacement() {
+        if (!window) {
+            return
+        }
+        segue.savedVisibility = window.visibility
+        if (window.visibility === Window.Windowed) {
+            segue.savedGeometry = Qt.rect(window.x, window.y, window.width, window.height)
+        }
+    }
+
+    // WR-06: one hide path. Saving a hidden window overwrote the remembered maximized/fullscreen
+    // state with Hidden, so the second signal (state listener or connectionStarted) corrupted the
+    // placement. Only a visible window is saved and hidden.
+    function hideForStream() {
+        if (!window || !window.visible) {
+            return
+        }
+        saveWindowPlacement()
+        window.visible = false
+    }
+
+    function restoreWindowPlacement() {
+        if (!window) {
+            return
+        }
+        if (segue.savedGeometry.width > 0) {
+            window.x = segue.savedGeometry.x
+            window.y = segue.savedGeometry.y
+            window.width = segue.savedGeometry.width
+            window.height = segue.savedGeometry.height
+        }
+        if (segue.savedVisibility === Window.Maximized) {
+            window.showMaximized()
+        } else if (segue.savedVisibility === Window.FullScreen) {
+            window.showFullScreen()
+        }
+    }
 
     width: 0
     height: 0
@@ -74,11 +121,31 @@ Item {
         console.debug("RentaPC: stream stage failed -", stage, errorCode, failingPorts)
     }
 
+    Connections {
+        target: segue.client
+
+        function onAppStateChanged() {
+            // The reconnect return is proven by picture evidence (`streaming`), not by the
+            // engine's early connectionStarted.
+            if (segue.client && segue.client.appState === "streaming") {
+                hideForStream()
+            }
+        }
+    }
+
     function connectionStarted() {
         // D-01: hide the Qt window now. The engine creates its SDL window after this
         // signal, so the two are never visible together and nothing of the launcher is
-        // left behind the stream.
-        window.visible = false
+        // left behind the stream. During a reconnect try (state `reconnecting`), or after a
+        // late start that was stopped (home/error/signedout), keep the shell visible.
+        if (segue.client) {
+            const state = segue.client.appState
+            if (state === "reconnecting" || state === "home" || state === "error"
+                || state === "signed_out") {
+                return
+            }
+        }
+        hideForStream()
     }
 
     function displayLaunchError(text) {
@@ -101,6 +168,8 @@ Item {
     function sessionReadyForDeletion() {
         // D-03: SDL destruction is proven by the time this arrives, so the Qt window may
         // come back. This is the only place the window is restored.
+        restoreWindowPlacement()
         window.visible = true
+        window.requestActivate()
     }
 }

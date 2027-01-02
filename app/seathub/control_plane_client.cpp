@@ -44,11 +44,12 @@ const int kPairingBudgetMs = 1800;
 
 ControlPlaneResult pairingTransportFailure()
 {
-    ControlPlaneResult result;
-    result.error = QStringLiteral("We could not verify a usable connection from your network, "
-                                  "so we did not start your session. You were not charged.");
-    result.failure = QStringLiteral("session_refused.no_external_path");
-    return result;
+    // FIX-01: a pairing poll that never reached the control plane is a lost poll, not a refusal.
+    // It carries no sentence and no failure class of its own: the pairing controller treats it as
+    // transient and asks again on the normal interval, and a wait that never recovers is ended by
+    // its running 30 s clock as an unreachable deadline. `toFailure()` still maps a status-0 result
+    // to the deck's own offline sentence for every other caller.
+    return ControlPlaneResult();
 }
 
 void completePairing(const std::shared_ptr<PairingRequestState>& state, ControlPlaneResult result)
@@ -269,12 +270,46 @@ bool SessionInfo::parse(const QJsonObject& body, SessionInfo* out)
     info.connectDeadlineAt = body.value(QStringLiteral("connect_deadline_at")).toString();
     info.saveDeadlineAt = body.value(QStringLiteral("save_deadline_at")).toString();
     info.billingStartedAt = body.value(QStringLiteral("billing_started_at")).toString();
+    // CUST-21/T4: the assignment fact - stamped when a rig is attached, null while hostless.
+    info.startedAt = body.value(QStringLiteral("started_at")).toString();
     info.endReason = body.value(QStringLiteral("end_reason")).toString();
     // 06.1's ADR item 9/4: absent, present-and-null and present-and-empty all read the same
     // "not set" way `toString()` already gives every optional field on this struct.
     info.graceDeadlineAt = body.value(QStringLiteral("grace_deadline_at")).toString();
     info.endBlame = body.value(QStringLiteral("end_blame")).toString();
     info.endReference = body.value(QStringLiteral("end_reference")).toString();
+    // CUST-21/ADR-0171: `queue_place` is optional and null outside a live hostless wait. Only a
+    // JSON number of at least 1 is a place; an absent key, null, a string or 0/negative all leave
+    // `queuePlace` at 0, which the view never draws.
+    const QJsonValue queuePlace = body.value(QStringLiteral("queue_place"));
+    info.queuePlace = queuePlace.isDouble() && queuePlace.toInt() > 0 ? queuePlace.toInt() : 0;
+    // ADR-0187: absent, null and empty all mean "this session was not resumed from a hold".
+    info.returnHoldId = body.value(QStringLiteral("return_hold_id")).toString();
+    // ADR-0203 AD-8: `start_path` is the closed enum fast|boot|queue, null on a historical row. A
+    // value outside it reads empty, so the screen never offers a control on a guess.
+    const QString startPath = body.value(QStringLiteral("start_path")).toString();
+    info.startPath = startPath == QLatin1String("fast") || startPath == QLatin1String("boot")
+                             || startPath == QLatin1String("queue")
+                         ? startPath
+                         : QString();
+    // 3.68.0/ADR-0212 item 2: `cancel_minimum_applies` is an optional nullable boolean and the
+    // server's own per-Play fact. Only a JSON boolean is a known value; absent, null or any
+    // non-boolean leaves it unknown so the facade falls back to a `boot` start.
+    const QJsonValue cancelMinimum = body.value(QStringLiteral("cancel_minimum_applies"));
+    if (cancelMinimum.isBool()) {
+        info.hasCancelMinimumApplies = true;
+        info.cancelMinimumApplies = cancelMinimum.toBool();
+    }
+    // ADR-0203 AD-8: `seat_hold` is the seat this session keeps - an object with `minutes` (one of
+    // 10/30/60, or null under `no_limit`) and `billing_from` (the press, or null for a queue start
+    // that bills from READY). Absent, null or a non-object means no hold.
+    const QJsonObject seatHold = body.value(QStringLiteral("seat_hold")).toObject();
+    info.hasSeatHold = !seatHold.isEmpty();
+    if (info.hasSeatHold) {
+        info.seatHoldMinutes = seatHold.value(QStringLiteral("minutes")).toInt();
+        info.seatHoldNoLimit = seatHold.value(QStringLiteral("no_limit")).toBool();
+        info.seatHoldBillingFrom = seatHold.value(QStringLiteral("billing_from")).toString();
+    }
 
     *out = info;
     return true;
@@ -320,6 +355,7 @@ bool AccountInfo::parse(const QJsonObject& body, AccountInfo* out)
     account.email = body.value(QStringLiteral("email")).toString();
     account.phoneE164 = body.value(QStringLiteral("phone_e164")).toString();
     account.emailVerified = body.value(QStringLiteral("email_verified")).toBool(false);
+    account.accessStatus = body.value(QStringLiteral("access_status")).toString();
 
     *out = account;
     return true;
@@ -518,13 +554,101 @@ bool UsageInfo::parse(const QJsonObject& body, UsageInfo* out)
     return true;
 }
 
+namespace {
+
+// A `LocalizedText`: both strings required when the key is present, and empty strings allowed -
+// authored-empty is content, not absence. Anything else (a lone field, a wrong type, null) is a
+// broken frozen shape, never something to draw.
+bool parsePublicTextPair(const QJsonValue& value, PublicTextPair* out)
+{
+    if (!value.isObject()) {
+        return false;
+    }
+    const QJsonObject object = value.toObject();
+    const QJsonValue en = object.value(QStringLiteral("en"));
+    const QJsonValue ar = object.value(QStringLiteral("ar"));
+    if (!en.isString() || !ar.isString()) {
+        return false;
+    }
+    out->present = true;
+    out->en = en.toString();
+    out->ar = ar.toString();
+    return true;
+}
+
+// `client.support_hours.next_change_at` is an RFC 3339 date-time with an explicit offset: the
+// server's Asia/Amman wall clock, supplied never converted (ADR-0087). The shape check keeps the
+// timezone explicit and bounds the hour to 00-23; the calendar check (QDateTime) rejects impossible
+// dates and clock times outside that range, so an unreadable instant fails the read rather than
+// being drawn as fact. QDateTime alone rolls 24:00 to next-day midnight (ISO 8601 permits it), which
+// is why the hour bound lives in the shape.
+bool isOffsetBearingRfc3339(const QString& instant)
+{
+    static const QRegularExpression shape(QStringLiteral(
+        "\\A\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})\\z"));
+    if (!shape.match(instant).hasMatch()) {
+        return false;
+    }
+    return QDateTime::fromString(instant, Qt::ISODate).isValid();
+}
+
+}  // namespace
+
+bool PublicContent::parse(const QJsonObject& body, PublicContent* out)
+{
+    const QJsonValue slotsValue = body.value(QStringLiteral("slots"));
+    if (!out || !slotsValue.isObject()) {
+        return false;
+    }
+    const QJsonObject slotValues = slotsValue.toObject();
+
+    PublicContent parsed;
+
+    // An absent key is "nothing configured". A present key that breaks the shape fails the
+    // whole read rather than being skipped, so a bad greeting never sits beside a good notice.
+    const QJsonValue greeting = slotValues.value(QStringLiteral("client.greeting"));
+    if (!greeting.isUndefined() && !parsePublicTextPair(greeting, &parsed.greeting)) {
+        return false;
+    }
+    const QJsonValue notice = slotValues.value(QStringLiteral("client.notice"));
+    if (!notice.isUndefined() && !parsePublicTextPair(notice, &parsed.notice)) {
+        return false;
+    }
+
+    // `client.support_hours` is always present on the contract: without it there is no honest
+    // availability answer to show, so the read fails and the screen stays quiet.
+    const QJsonValue hoursValue = slotValues.value(QStringLiteral("client.support_hours"));
+    if (!hoursValue.isObject()) {
+        return false;
+    }
+    const QJsonObject hours = hoursValue.toObject();
+    const QJsonValue isOpen = hours.value(QStringLiteral("is_open"));
+    const QJsonValue nextChangeAt = hours.value(QStringLiteral("next_change_at"));
+    if (!isOpen.isBool() || !nextChangeAt.isString()
+        || !isOffsetBearingRfc3339(nextChangeAt.toString())) {
+        return false;
+    }
+    parsed.supportHours.present = true;
+    parsed.supportHours.isOpen = isOpen.toBool();
+    // Verbatim, offset and all: the server's Asia/Amman instant is the supplied local time.
+    parsed.supportHours.nextChangeAt = nextChangeAt.toString();
+
+    const QJsonValue copy = hours.value(QStringLiteral("copy"));
+    if (!copy.isUndefined() && !parsePublicTextPair(copy, &parsed.supportHours.copy)) {
+        return false;
+    }
+    const QJsonValue holiday = hours.value(QStringLiteral("holiday_override"));
+    if (!holiday.isUndefined()
+        && !parsePublicTextPair(holiday, &parsed.supportHours.holidayOverride)) {
+        return false;
+    }
+
+    *out = parsed;
+    return true;
+}
+
 SeatHubFailure ControlPlaneResult::toFailure() const
 {
-    if (statusCode == 0 && failure == QLatin1String("session_refused.no_external_path")) {
-        auto result = SeatHubFailure::local(error);
-        result.failure = failure;
-        return result;
-    }
     if (statusCode == 0) {
         // We never reached the control plane, so there is no control-plane sentence and no
         // control-plane reference. The reason is the deck's own offline sentence, in full
@@ -658,10 +782,16 @@ ControlPlaneResult ControlPlaneClient::classify(int httpStatus, const QByteArray
         const QJsonValue status = object.value(QStringLiteral("status"));
         if (!status.isUndefined() && (!status.isBool() || !status.toBool())) {
             result.ok = false;
+            // Kept so an End answer can tell a canonical `200 Error` from a malformed body
+            // without treating every 2xx as acceptance (contract 3.60.2).
+            result.body = object;
             result.error = object.value(QStringLiteral("error")).toString();
             result.reference = object.value(QStringLiteral("reference")).toString();
             result.failure = object.value(QStringLiteral("failure")).toString();
             result.kind = object.value(QStringLiteral("kind")).toString();
+            // 3.60.0/ADR-0203 AD-5/AD-6: same field on the same envelope, whichever shape carries
+            // it. `toInt()` on an absent key is 0, which reads "no length given".
+            result.retryAfterSeconds = object.value(QStringLiteral("retry_after_seconds")).toInt();
             if (result.error.isEmpty()) {
                 result.error = SeatHubFailure::generic().error;
             }
@@ -676,11 +806,14 @@ ControlPlaneResult ControlPlaneClient::classify(int httpStatus, const QByteArray
     // Non-2xx: the `Error` schema is the documented shape for every one of these, including
     // 402 (balance under the floor), 409 (no host / already a live session) and 429.
     result.ok = false;
+    // E-02/CR-02: keep the raw envelope so a 409 is judged canonical, never by status alone.
+    result.body = object;
     result.error = object.value(QStringLiteral("error")).toString();
     result.reference = object.value(QStringLiteral("reference")).toString();
     result.failure = object.value(QStringLiteral("failure")).toString();
     result.kind = object.value(QStringLiteral("kind")).toString();
     result.refusalReason = object.value(QStringLiteral("refusal_reason")).toString();
+    result.retryAfterSeconds = object.value(QStringLiteral("retry_after_seconds")).toInt();
     if (result.error.isEmpty()) {
         result.error = SeatHubFailure::generic().error;
     }
@@ -748,14 +881,42 @@ QByteArray ControlPlaneClient::buildEndRequest(bool failed)
 QByteArray ControlPlaneClient::buildEndRequest(bool failed, const EndReport& report)
 {
     // Contract 3.3.0 (D-05/D-23): `{"failed": true}` records `CONNECT_FAILED` on a pre-ACTIVE
-    // session; anything else - no body, at all - is the ordinary customer-initiated end
-    // (`CUSTOMER_ENDED`) and is ignored on an ACTIVE one either way. A report has nothing to add
-    // to an end that is not itself a failure, so `failed == false` still posts no body at all.
-    // O01: nor does a deliberate quit, which is not a failure whatever the caller passed - a Cancel
-    // before the stream or the in-stream quit shortcut ends `CUSTOMER_ENDED` at no charge, never
-    // `CONNECT_FAILED` with a rig blamed.
+    // session. A deliberate end (`customerQuit`) or a non-failing end is never `failed`, whatever
+    // the caller passed: CUST-22 (contract 3.47.3) carries the dialog's one answer alone as
+    // `{"hold": ...}` when it exists, and without one the body is empty (the ordinary
+    // `CUSTOMER_ENDED`). O01: a deliberate quit is not a failure - a Cancel before the stream or
+    // the in-stream quit shortcut ends `CUSTOMER_ENDED` at no charge, never `CONNECT_FAILED` with
+    // a rig blamed.
     if (!failed || report.customerQuit) {
-        return QByteArray();
+        if (!report.hasHold) {
+            return QByteArray();
+        }
+        // CUST-22 (contract 3.47.3): the customer's own answer is not a failure, so it goes alone -
+        // a deliberate end that also recorded a failure step still reports no `failed`.
+        QJsonObject object { { QStringLiteral("hold"), report.hold } };
+        // ADR-0203 (contract 3.59.0): the length the customer chose rides beside `hold` as one of
+        // the whole numbers 10/30/60 or the string `no_limit`. The key is absent when no length was
+        // read, so the server keeps its 5-minute charged hold and an older server is unaffected.
+        if (report.hasHold && report.hold && report.holdMinutes >= 0) {
+            object.insert(QStringLiteral("hold_minutes"),
+                          report.holdMinutes > 0 ? QJsonValue(report.holdMinutes)
+                                                 : QJsonValue(QStringLiteral("no_limit")));
+        }
+        // 08-09 (H11, ADR-0203 AM-3): `hold_minimum_disclosed: true` is the one thing that makes this
+        // Hold pay the stream's five-minute minimum, and it says only that the dialog drew the
+        // active-stream cost line before the answer. Written only on a true Hold: a Stop, a generic
+        // answer, a legacy record and a pre-stream answer omit it, so old intents can never become
+        // chargeable. An older server ignores the unknown member.
+        if (report.hold && report.holdMinimumDisclosed) {
+            object.insert(QStringLiteral("hold_minimum_disclosed"), true);
+        }
+        // 08-17 (contract 3.65.0, B7): the boot Cancel disclosure rides only a true Hold whose
+        // release was confirmed against the boot warning shown for this attempt. A Stop, a queue
+        // release, a generic Hold and an older record omit it.
+        if (report.hold && report.bootCancelMinimumDisclosed) {
+            object.insert(QStringLiteral("boot_cancel_minimum_disclosed"), true);
+        }
+        return QJsonDocument(object).toJson(QJsonDocument::Compact);
     }
     QJsonObject object;
     object.insert(QStringLiteral("failed"), true);
@@ -787,7 +948,150 @@ QByteArray ControlPlaneClient::buildEndRequest(bool failed, const EndReport& rep
     if (!report.portTest.isEmpty()) {
         object.insert(QStringLiteral("port_test"), report.portTest);
     }
+    // CUST-22: the dialog's answer rides beside `failed` when the customer answered, and is absent
+    // when they did not (the legacy free hold).
+    if (report.hasHold) {
+        object.insert(QStringLiteral("hold"), report.hold);
+    }
     return QJsonDocument(object).toJson(QJsonDocument::Compact);
+}
+
+QByteArray ControlPlaneClient::buildProtectedEndRequest(bool failed, const EndReport& report)
+{
+    // Contract 3.60.2: the guarded route parses the same lenient SessionEndRequest, but a legacy
+    // disclosure bit can never authorize a priced answer - it predates the protection against a
+    // stale press. The active marker is likewise never sent here: only a fresh answer on `/end`
+    // carries it. An empty body (a free Stop) stays empty.
+    EndReport protectedReport = report;
+    protectedReport.holdMinimumDisclosed = false;
+    protectedReport.bootCancelMinimumDisclosed = false;
+    protectedReport.activeTerms = false;
+    return buildEndRequest(failed, protectedReport);
+}
+
+QByteArray ControlPlaneClient::buildActiveEndRequest(bool failed, const EndReport& report)
+{
+    // A fresh second answer, already given while the server's ACTIVE word applied, is the one
+    // request allowed to carry `active_end_confirmed`. A failure report is not consent, so it is
+    // never upgraded here.
+    if (failed && !report.customerQuit) {
+        return buildEndRequest(failed, report);
+    }
+    // Contract 3.65.0: the boot Cancel marker belongs to the pre-ACTIVE strict routes only, so an
+    // Active answer never carries it either.
+    EndReport freshReport = report;
+    freshReport.bootCancelMinimumDisclosed = false;
+    const QByteArray base = buildEndRequest(failed, freshReport);
+    QJsonObject object = base.isEmpty() ? QJsonObject() : QJsonDocument::fromJson(base).object();
+    object.insert(QStringLiteral("active_end_confirmed"), true);
+    return QJsonDocument(object).toJson(QJsonDocument::Compact);
+}
+
+namespace {
+
+// E-02/CR-02: the server's `Error` is `{status:false, status_code:<http>, error, reference}`. A
+// bare/HTML/proxy 409, one with a non-boolean or true status, a wrong/missing numeric status_code,
+// an empty error, or a reference that fails the frozen shape is not proof of the server's refusal.
+bool isCanonicalErrorEnvelope(const ControlPlaneResult& result)
+{
+    if (result.body.isEmpty()) {
+        return false;
+    }
+    const QJsonValue status = result.body.value(QStringLiteral("status"));
+    if (!status.isBool() || status.toBool()) {
+        return false;
+    }
+    const QJsonValue statusCode = result.body.value(QStringLiteral("status_code"));
+    if (!statusCode.isDouble() || statusCode.toInt(-1) != result.statusCode) {
+        return false;
+    }
+    if (result.body.value(QStringLiteral("error")).toString().isEmpty()) {
+        return false;
+    }
+    const QString reference = result.body.value(QStringLiteral("reference")).toString();
+    return ControlPlaneClient::isReferenceCode(reference);
+}
+
+} // namespace
+
+bool ControlPlaneClient::isCanonicalError(const ControlPlaneResult& result)
+{
+    return isCanonicalErrorEnvelope(result);
+}
+
+EndAnswer ControlPlaneClient::classifyEndAnswer(const QString& sessionId,
+                                                const ControlPlaneResult& result)
+{
+    EndAnswer answer;
+    answer.statusCode = result.statusCode;
+    if (result.wasAborted) {
+        answer.kind = EndAnswerKind::Aborted;
+        return answer;
+    }
+    if (result.statusCode == 0) {
+        answer.kind = EndAnswerKind::Retryable;
+        return answer;
+    }
+    if (result.statusCode == 409) {
+        // E-02/CR-02: only the guarded route or a recovered waiting seat's confirmed release
+        // (`WaitingRelease`) AND the server's canonical `Error` body is the locked-ACTIVE conflict.
+        // A bare/intermediary 409, a malformed/mismatched envelope, or any ordinary `/end`
+        // (`Legacy`/`Active`) 409 is the refusal surface - it never latches active terms or retires
+        // an End.
+        answer.kind = ((result.delivery == EndDelivery::Protected
+                        || result.delivery == EndDelivery::WaitingRelease)
+                       && isCanonicalErrorEnvelope(result))
+                          ? EndAnswerKind::Conflict
+                          : EndAnswerKind::Refused;
+        return answer;
+    }
+    if (result.statusCode == 404) {
+        // Only the authenticated owned-session read may turn this into a retirement; a bare or
+        // malformed 404 is not proof (contract 3.60.2).
+        answer.kind = EndAnswerKind::NotFound;
+        return answer;
+    }
+    if (result.statusCode == 401 || result.statusCode == 403) {
+        answer.kind = EndAnswerKind::AuthFailed;
+        return answer;
+    }
+    if (result.statusCode >= 200 && result.statusCode < 300) {
+        // Pitfall 4: a canonical `200 Error` (`status:false`) is a refusal, not a pending answer.
+        // A 2xx that is not a JSON object is malformed and stays pending (contract 3.60.2).
+        const QJsonValue status = result.body.value(QStringLiteral("status"));
+        if (status.isBool() && !status.toBool()) {
+            answer.kind = EndAnswerKind::Refused;
+            return answer;
+        }
+        // E-02: acceptance requires the operation's own success status. The guarded route accepts
+        // exactly 200; `/end` (Legacy, Active and WaitingRelease) accepts the contract's 202 and the
+        // recorded deployed 200 drift. Any other 2xx (201, a stray 202 on the guarded route) is not
+        // acceptance and stays pending.
+        const bool successStatus =
+            result.delivery == EndDelivery::Protected
+                ? result.statusCode == 200
+                : (result.statusCode == 202 || result.statusCode == 200);
+        if (!successStatus) {
+            answer.kind = EndAnswerKind::Pending;
+            return answer;
+        }
+        SessionInfo session;
+        if (!SessionInfo::parse(result.body, &session) || session.id != sessionId) {
+            answer.kind = EndAnswerKind::Pending;
+            return answer;
+        }
+        if (session.state == QLatin1String("ENDING") || session.isTerminal()) {
+            answer.kind = EndAnswerKind::Accepted;
+            answer.state = session.state;
+            return answer;
+        }
+        // A matching pre-ACTIVE or ACTIVE 200 is the server's unchanged session, not acceptance.
+        answer.kind = EndAnswerKind::Pending;
+        answer.state = session.state;
+        return answer;
+    }
+    answer.kind = EndAnswerKind::Retryable;
+    return answer;
 }
 
 bool ControlPlaneClient::isValidLivenessState(const QString& state)
@@ -1028,6 +1332,20 @@ void ControlPlaneClient::sendOnOwningThread(const QString& method, const QString
     QUrl url(m_baseUrl + path);
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::UserAgentHeader, seatHubUserAgent());
+
+    if (!authenticated) {
+        // The anonymous public-content read carries no identity. The two cookie controls govern
+        // loading and saving cookies, so Qt's shared network access manager neither sends a stored
+        // cookie nor stores one from this reply. Qt documents `AuthenticationReuseAttribute` as
+        // suppressing cached Basic/Digest origin credentials; `Manual` turns all three off for this
+        // one request, and the bearer below stays exactly as it was for authenticated calls.
+        request.setAttribute(QNetworkRequest::CookieLoadControlAttribute,
+                             QNetworkRequest::Manual);
+        request.setAttribute(QNetworkRequest::CookieSaveControlAttribute,
+                             QNetworkRequest::Manual);
+        request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute,
+                             QNetworkRequest::Manual);
+    }
 
     if (authenticated && !accessToken.isEmpty()) {
         request.setRawHeader("Authorization", QByteArrayLiteral("Bearer ") + accessToken.toUtf8());
@@ -1301,6 +1619,11 @@ void ControlPlaneClient::fetchMe(Callback callback)
     send(QStringLiteral("GET"), QStringLiteral("/api/me"), QByteArray(), true, callback);
 }
 
+void ControlPlaneClient::fetchContact(Callback callback)
+{
+    send(QStringLiteral("GET"), QStringLiteral("/api/me/contact"), QByteArray(), true, callback);
+}
+
 void ControlPlaneClient::fetchTelemetry(Callback callback)
 {
     send(QStringLiteral("GET"), QStringLiteral("/api/me/telemetry"), QByteArray(), true, callback);
@@ -1399,6 +1722,13 @@ QNetworkReply* ControlPlaneClient::openAccountStream()
     // on the server's own `: ping` keep-alive exactly like a genuinely live connection does, so
     // it detects only a dead TCP connection, never a hub whose dispatcher died. `SseClient` owns
     // the application-level L3 timer that actually covers that gap.
+    // V39 (docs/spec/timing.md:201) applied to the push stream: never retrieve a pooled
+    // connection. A connection opened while the API was restarting can deliver the response
+    // headers and then hold the body past the V-L4 deadline (DEP-08 2026-11-29: 15.189 s,
+    // http_status=200, helloed=false). -1 = neither retrieved from nor stored in the cache,
+    // and closed when the request completes (Qt 6.3+, QNetworkRequest::
+    // ConnectionCacheExpiryTimeoutSecondsAttribute).
+    request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, -1);
     return m_streamNetwork->get(request);
 }
 
@@ -1461,6 +1791,260 @@ void ControlPlaneClient::endSession(const QString& sessionId, bool failed, const
          buildEndRequest(failed, report), true, callback);
 }
 
+void ControlPlaneClient::endBeforeStream(const QString& sessionId, bool failed,
+                                         const EndReport& report, Callback callback)
+{
+    send(QStringLiteral("POST"), QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+             + QStringLiteral("/end-before-stream"),
+         buildProtectedEndRequest(failed, report), true,
+         [callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             // E-02/CR-02: stamp the route the answer came from; the classifier is route-aware.
+             ControlPlaneResult stamped = result;
+             stamped.delivery = EndDelivery::Protected;
+             callback(stamped);
+         });
+}
+
+void ControlPlaneClient::endSessionWithDelivery(const QString& sessionId, bool failed,
+                                                const EndReport& report, EndDelivery delivery,
+                                                Callback callback)
+{
+    switch (delivery) {
+    case EndDelivery::Protected:
+        endBeforeStream(sessionId, failed, report, callback);
+        return;
+    case EndDelivery::Active:
+        send(QStringLiteral("POST"), QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+                 + QStringLiteral("/end"),
+             buildActiveEndRequest(failed, report), true,
+             [callback](const ControlPlaneResult& result) {
+                 if (!callback) {
+                     return;
+                 }
+                 ControlPlaneResult stamped = result;
+                 stamped.delivery = EndDelivery::Active;
+                 callback(stamped);
+             });
+        return;
+    case EndDelivery::Legacy:
+        break;
+    case EndDelivery::WaitingRelease:
+        // 08-27 T1 (WR-02): a recovered waiting seat's confirmed End hold posts `buildEndRequest`
+        // to `/end` (never `/end-before-stream`, never `active_end_confirmed`) and stamps the route.
+        send(QStringLiteral("POST"), QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+                 + QStringLiteral("/end"),
+             buildEndRequest(failed, report), true,
+             [callback](const ControlPlaneResult& result) {
+                 if (!callback) {
+                     return;
+                 }
+                 ControlPlaneResult stamped = result;
+                 stamped.delivery = EndDelivery::WaitingRelease;
+                 callback(stamped);
+             });
+        return;
+    }
+    endSession(sessionId, failed, report, callback);
+}
+
+void ControlPlaneClient::cancelSession(const QString& sessionId, CancelCallback callback,
+                                       bool bootCancelMinimumDisclosed)
+{
+    // ADR-0187 AD-1: a 404 here is not proof the session is over - the old server may not know the
+    // route at all - so only the authoritative read may confirm it, and it must show a terminal
+    // CANCELLED, or a COMPLETED the customer ended. Anything else keeps the strict record.
+    const QString path = QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+                         + QStringLiteral("/cancel");
+    // Contract 3.65.0 (08-17, B7): every ordinary Cancel posts the same empty body as before; only
+    // an explicitly recorded boot disclosure posts the one-marker object.
+    QByteArray body;
+    if (bootCancelMinimumDisclosed) {
+        QJsonObject marker;
+        marker.insert(QStringLiteral("boot_cancel_minimum_disclosed"), true);
+        body = QJsonDocument(marker).toJson(QJsonDocument::Compact);
+    }
+    send(QStringLiteral("POST"), path, body, true,
+         [this, sessionId, callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             if (result.wasAborted || result.statusCode == 0) {
+                 callback(CancelOutcome::Unconfirmed);
+                 return;
+             }
+             if (result.statusCode == 409) {
+                 // ADR-0187 AD-1 / E-02: only the server's canonical Error proves the session
+                 // became ACTIVE first. A bare/intermediary or malformed 409 keeps the strict
+                 // record unconfirmed; it never opens the End question on a guess.
+                 callback(isCanonicalErrorEnvelope(result)
+                              ? CancelOutcome::CancelLostToActive
+                              : CancelOutcome::Unconfirmed);
+                 return;
+             }
+             if (result.statusCode >= 200 && result.statusCode < 300) {
+                 callback(CancelOutcome::Confirmed);
+                 return;
+             }
+             if (result.statusCode != 404) {
+                 callback(CancelOutcome::Unconfirmed);
+                 return;
+             }
+             fetchSession(sessionId, [callback](const ControlPlaneResult& read) {
+                 const QString state = read.body.value(QStringLiteral("state")).toString();
+                 const QString endReason =
+                     read.body.value(QStringLiteral("end_reason")).toString();
+                 const bool terminal =
+                     read.statusCode == 200
+                     && (state == QLatin1String("CANCELLED")
+                         || (state == QLatin1String("COMPLETED")
+                             && endReason == QLatin1String("CUSTOMER_ENDED")));
+                 callback(terminal ? CancelOutcome::Confirmed : CancelOutcome::Unconfirmed);
+             });
+         });
+}
+
+void ControlPlaneClient::endHold(const QString& holdId, EndHoldCallback callback,
+                                 bool cancelMinimumDisclosed)
+{
+    // ADR-0187 AD-2: only the hold route. Ending the hold never ends a session and never releases
+    // anything but the hold itself. Contract 3.67.0 (ADR-0211 item 4b): the disclosed consent body
+    // is the one optional marker; the ordinary End hold stays bodyless.
+    const QString path = QStringLiteral("/api/holds/") + encodedPathSegment(holdId)
+                         + QStringLiteral("/end");
+    QByteArray body;
+    if (cancelMinimumDisclosed) {
+        QJsonObject marker;
+        marker.insert(QStringLiteral("cancel_minimum_disclosed"), true);
+        body = QJsonDocument(marker).toJson(QJsonDocument::Compact);
+    }
+    send(QStringLiteral("POST"), path, body, true,
+         [callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             const QString error = result.error;
+             const QString reference = result.reference;
+             if (result.wasAborted || result.statusCode == 0) {
+                 callback(EndHoldOutcome::Failed, error, reference);
+             }
+             else if (result.statusCode == 204 || (result.statusCode >= 200 && result.statusCode < 300)) {
+                 callback(EndHoldOutcome::Ended, error, reference);
+             }
+             else if (result.statusCode == 404) {
+                 callback(EndHoldOutcome::NotFound, error, reference);
+             }
+             else if (result.statusCode == 409) {
+                 callback(EndHoldOutcome::Busy, error, reference);
+             }
+             else {
+                 callback(EndHoldOutcome::Failed, error, reference);
+             }
+         });
+}
+
+void ControlPlaneClient::seatHold(const QString& sessionId, int minutes, SeatHoldCallback callback)
+{
+    // 3.59.0/ADR-0203 AD-8: the seat-hold route takes the customer's own length in the closed
+    // `SeatHoldRequest` and answers with the session read. The callback reads the body itself, so the
+    // facade can apply the seat the server kept rather than the one it asked for.
+    const QString path = QStringLiteral("/api/sessions/") + encodedPathSegment(sessionId)
+                         + QStringLiteral("/seat-hold");
+    send(QStringLiteral("POST"), path, buildSeatHoldRequest(minutes), true,
+         [callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             callback(result);
+         });
+}
+
+QByteArray ControlPlaneClient::buildSeatHoldRequest(int minutes)
+{
+    // Only the four lengths the contract names: 10, 30 and 60 the numbers, everything else the
+    // string `no_limit` (which is the only other closed member).
+    QJsonObject body;
+    if (minutes == 10 || minutes == 30 || minutes == 60) {
+        body.insert(QStringLiteral("minutes"), minutes);
+    }
+    else {
+        body.insert(QStringLiteral("minutes"), QStringLiteral("no_limit"));
+    }
+    return QJsonDocument(body).toJson(QJsonDocument::Compact);
+}
+
+void ControlPlaneClient::resumeHold(const QString& holdId, const QString& clientCertSha256,
+                                    const QString& key, ResumeCallback callback)
+{
+    // ADR-0187 amendment (04-30) / ADR-0074 X02: Resume creates a session, so it names the same
+    // client-certificate fingerprint Play names. Without it `sessions.client_cert_sha256` stayed
+    // NULL, the hold that followed had no warm renter, and the rig refused the next Resume's PIN
+    // with `no_fingerprint`. Empty or malformed sends `{}`, as Play does, never a 422.
+    const QString path = QStringLiteral("/api/holds/") + encodedPathSegment(holdId)
+                         + QStringLiteral("/resume");
+    QHash<QByteArray, QByteArray> headers;
+    headers.insert(QByteArrayLiteral("Idempotency-Key"), key.toUtf8());
+    send(QStringLiteral("POST"), path, buildSessionCreate(clientCertSha256), true,
+         [callback](const ControlPlaneResult& result) {
+             if (!callback) {
+                 return;
+             }
+             const QString error = result.error;
+             const QString reference = result.reference;
+             const int status = result.statusCode;
+             if (result.wasAborted || result.statusCode == 0) {
+                 callback(ResumeOutcome::Failed, QString(), error, reference, status);
+                 return;
+             }
+             if (result.statusCode == 201) {
+                 SessionInfo session;
+                 SessionInfo::parse(result.body, &session);
+                 callback(ResumeOutcome::Resumed, session.id, error, reference, status);
+                 return;
+             }
+             if (result.statusCode == 402) {
+                 callback(ResumeOutcome::RefusedBalance, QString(), error, reference, status);
+                 return;
+             }
+             if (result.statusCode == 422) {
+                 callback(ResumeOutcome::InvalidKey, QString(), error, reference, status);
+                 return;
+             }
+             if (result.statusCode == 404) {
+                 callback(ResumeOutcome::HoldExpired, QString(), error, reference, status);
+                 return;
+             }
+             if (result.statusCode == 409) {
+                 const QString failure = result.failure;
+                 if (failure == QLatin1String("hold_expired")) {
+                     callback(ResumeOutcome::HoldExpired, QString(), error, reference, status);
+                 }
+                 else if (failure == QLatin1String("user_has_nonterminal_session")) {
+                     callback(ResumeOutcome::UserHasSession, QString(), error, reference, status);
+                 }
+                 else if (failure == QLatin1String("previous_session_ending")) {
+                     callback(ResumeOutcome::PreviousEnding, QString(), error, reference, status);
+                 }
+                 else if (failure == QLatin1String("idempotency_key_conflict")) {
+                     callback(ResumeOutcome::KeyConflict, QString(), error, reference, status);
+                 }
+                 else if (failure == QLatin1String("hold_busy")) {
+                     callback(ResumeOutcome::HoldBusy, QString(), error, reference, status);
+                 }
+                 else {
+                     // An unknown (or missing) `failure` is a refusal showing the server's own
+                     // sentence: only `hold_busy` may wait, or a new server word would strand Home
+                     // in an endless repeat (04-30 T8, review CR-01).
+                     callback(ResumeOutcome::Refused, QString(), error, reference, status);
+                 }
+                 return;
+             }
+             callback(ResumeOutcome::Failed, QString(), error, reference, status);
+         }, headers);
+}
+
 void ControlPlaneClient::postSessionQuality(const QString& sessionId, const QJsonObject& report,
                                             Callback callback)
 {
@@ -1489,6 +2073,14 @@ void ControlPlaneClient::postEvidence(const QString& sessionId, const QByteArray
 void ControlPlaneClient::checkHealth(Callback callback)
 {
     send(QStringLiteral("GET"), QStringLiteral("/health"), QByteArray(), false, callback);
+}
+
+void ControlPlaneClient::fetchPublicContent(Callback callback)
+{
+    // Anonymous on purpose: the public content route carries no credential, so a signed-out
+    // surface and a signed-in Home read the same answer and no token can ride over it. Nothing
+    // is stored: the route answers `no-store`, and every call is a fresh read.
+    send(QStringLiteral("GET"), QStringLiteral("/api/content"), QByteArray(), false, callback);
 }
 
 void ControlPlaneClient::postStreamTime(const QString& sessionId, int segmentNo, qint64 deliveredMs,

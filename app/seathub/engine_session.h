@@ -27,6 +27,7 @@
 #include <QObject>
 #include <QString>
 
+#include <functional>
 #include <memory>
 
 class QWindow;
@@ -46,6 +47,16 @@ public:
 };
 
 using PairedHostPtr = std::shared_ptr<PairedHost>;
+
+/// H13 / Slice 2: the customer's answer, captured immutably at the moment the question produced it.
+/// A later label change can never rewrite what the customer saw or chose, and the facade no longer
+/// has to read mutable dialog state at answer time.
+struct EndChoiceAnswer
+{
+    bool hold = false;
+    int holdMinutes = -1;      // 10/30/60, 0 = no limit, -1 = no length read
+    bool activeTerms = false;  // the active cost line was on screen for this answer
+};
 
 /// One streaming session, as `SessionLifecycle` drives it.
 class EngineSession : public QObject
@@ -71,6 +82,49 @@ public:
     /// end. A fake ends its own sequence.
     virtual void interrupt() = 0;
 
+    /// CUST-22 / ADR-0176: open the one end question. `owner` is the Qt window to own it when no
+    /// stream window exists yet (the connecting phase); the adapter asks its own Qt thread only.
+    /// Returns true when a question was opened or is already open; false when this adapter cannot
+    /// ask (no owner and no stream window), so the caller can try its own route instead.
+    virtual bool requestEndChoice(QWindow* owner = nullptr)
+    {
+        Q_UNUSED(owner);
+        return false;
+    }
+
+    /// 08-09 (H11, ADR-0203 AM-5): the same one question when the server has already confirmed this
+    /// session ACTIVE while the client is still connecting (`CancelLostToActive`). The question then
+    /// draws the active-stream cost line, because the charge is real even though no frame has
+    /// arrived locally. The default keeps every fake and every other adapter on the plain route.
+    virtual bool requestEndChoiceConfirmedActive(QWindow* owner = nullptr)
+    {
+        return requestEndChoice(owner);
+    }
+
+    /// CUST-22 / ADR-0176: stop the local stream once its End has been persisted and the first
+    /// POST dispatched. The adapter retries a refused quit event on its own next SDL event.
+    virtual void stopAfterEndDispatched() {}
+
+    /// Whether the End question was on screen when the last `run()` finished. A question still
+    /// open then means the customer was ending the session, so no reconnect may follow.
+    virtual bool endQuestionOpenAtRunEnd() const { return false; }
+
+    /// ADR-0190 AD-1/AD-2 (HUB-03/HUB-04): act as one of the fork's own shortcut combos.
+    ///
+    /// `letter` is the capital letter the engine's combo table names (`input.cpp:68-112`):
+    /// `'S'` Connection stats, `'X'` Fullscreen / windowed, `'D'` Minimize, `'Z'` Release mouse and
+    /// keyboard. The production adapter pushes the same synthetic Ctrl+Alt+Shift+<key> key a
+    /// person's hands would, so nothing in `app/streaming/` changes (ADR-0044); the Wave 0 spike for
+    /// plan 07-06 proved the engine's own matcher accepts it end to end. End is not a combo here -
+    /// `end_question` opens the existing question through the adapter's own slot instead.
+    ///
+    /// A default no-op keeps the engine-free test fakes (which link this header) compiling without
+    /// touching suites outside this plan's file set; both real implementations override it.
+    virtual void sendSpecialCombo(char letter)
+    {
+        Q_UNUSED(letter);
+    }
+
     /// ADR-0045: composite the HUD bitmap into the running stream's own swapchain.
     ///
     /// A null surface hides the overlay. A non-null surface is `SDL_PIXELFORMAT_ARGB8888`, owns
@@ -81,6 +135,10 @@ public:
     /// `Session::get()` global, which is what lets the publisher be written (and the publish path
     /// be tested) with no engine in the binary at all.
     virtual bool publishOverlaySurface(SDL_Surface* surface) = 0;
+
+    /// CR-01: picture evidence can arrive on the engine's render thread while the GUI thread is
+    /// inside the engine's SDL loop and pumps no Qt events. The adapter wakes its own loop with an
+    /// SDL event so the facade can return to `streaming` on the GUI thread without a Qt pump.
 
 signals:
     void stageStarting(QString stage);
@@ -93,6 +151,58 @@ signals:
     void quitStarting();
     void sessionFinished(int portTestResult);
     void readyForDeletion();
+
+    /// CUST-22 / ADR-0176: the customer answered the one end question. The answer carries its own
+    /// immutable choice, length and drawn terms (H13); it is emitted once per answer and never for a
+    /// dismissal. Emitted on the Qt thread.
+    void endChoiceAnswered(const EndChoiceAnswer& answer);
 };
 
 Q_DECLARE_METATYPE(PairedHostPtr)
+
+namespace seathub {
+
+/// ADR-0190 AD-2 (HUB-03/HUB-04): the shortcut letter a `session.command` kind names, or 0 when
+/// the kind is not one of the four combos (`end_question` and anything this build does not know).
+///
+/// Pure, so the frozen five-kind table is asserted without an engine, a facade or a network - the
+/// same reason `error_map` and `duration_text` live apart from their callers. The letters are the
+/// fork's own combo keys (`input.cpp:68-112`): S stats, X fullscreen, D minimize, Z release input.
+inline char specialComboLetterForCommand(const QString& kind)
+{
+    if (kind == QStringLiteral("toggle_stats")) {
+        return 'S';
+    }
+    if (kind == QStringLiteral("toggle_fullscreen")) {
+        return 'X';
+    }
+    if (kind == QStringLiteral("minimize")) {
+        return 'D';
+    }
+    if (kind == QStringLiteral("release_input")) {
+        return 'Z';
+    }
+    // `end_question` opens the existing question through the adapter's own slot and sends no key;
+    // an unknown kind is ignored, never guessed at (ADR-0190 AD-2 fixes five kinds).
+    return '\0';
+}
+
+/// CUST-22 / ADR-0176: the adapter-side presentation of the one end question when no stream window
+/// exists yet. Declared here (the seam the facade may call) and defined in
+/// `moonlight_engine_session.cpp`, so the dialog's Windows code stays inside the adapter and the
+/// facade never includes it. Returns true when the question is open; `answered` runs once, on the
+/// Qt thread, only for a real answer (never a dismissal). 08-09 (H11): `activeStream` is the
+/// caller's confirmed-stream context, and it selects the cost line the question draws. The answer
+/// carries that context back immutably (H13).
+bool showEndChoiceOnQtOwner(QWindow* owner, bool activeStream,
+                            const std::function<void(const EndChoiceAnswer&)>& answered);
+
+/// Close any open question without an answer (CUST-22 / ADR-0176, R4 F13). Inert when none is open
+/// and on non-Windows builds. Called when an attempt ends or a new one starts, so a stale question
+/// can never outlive its stream.
+void dismissEndChoice();
+
+/// Whether an End question is on screen right now, in either form. False on non-Windows builds.
+bool endChoiceOpen();
+
+} // namespace seathub

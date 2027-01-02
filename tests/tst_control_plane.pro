@@ -24,11 +24,13 @@ SOURCES += \
     ../app/seathub/control_plane_client.cpp \
     ../app/seathub/countries.cpp \
     ../app/seathub/region.cpp \
-    ../app/seathub/error_map.cpp
+    ../app/seathub/error_map.cpp \
+    ../app/seathub/end_outbox.cpp
 
 HEADERS += \
     ../app/seathub/control_plane_client.h \
     ../app/seathub/countries.h \
+    ../app/seathub/end_outbox.h \
     ../app/seathub/region.h \
     ../app/seathub/web_origin.h \
     ../app/seathub/error_map.h

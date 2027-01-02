@@ -33,6 +33,18 @@ ApplicationWindow {
         id: seatHub
     }
 
+    // CUST-22 / ADR-0176: closing the RentaPC window is one of the three deliberate exits, and no
+    // exit skips the question. H12 / ADR-0203 AM-4: a seat the customer already kept while waiting
+    // is a settled answer, so that close asks nothing and sends nothing - the hold and its billing
+    // continue and the next launch reads it from the server. `requestShellClose()` owns that rule;
+    // while the stream runs the window's X is handled on the stream's own window (the native
+    // question is over it), and every other close asks the one question as before.
+    onClosing: function(close) {
+        // The close is refused only while the question actually opened; once it is dismissed
+        // (escape, X, or an answered close) the window closes.
+        close.accepted = !seatHub.requestShellClose(window)
+    }
+
     Component.onCompleted: {
         seatHub.setHostWindow(window)
 
@@ -59,6 +71,7 @@ ApplicationWindow {
         // Profile or Settings there shows that view at once over the current one; Back returns to it.
         // The client's state is untouched by this, so the view underneath is exactly where it was.
         case "connecting": return window.withMenuView(connectingComponent)
+        case "reconnecting": return window.withMenuView(reconnectingComponent)
         case "streaming":  return streamingComponent
         case "error":      return window.withMenuView(errorComponent)
         }
@@ -85,6 +98,7 @@ ApplicationWindow {
         switch (state) {
         case "home":
         case "connecting":
+        case "reconnecting":
         case "streaming":
         case "error":
             return true
@@ -111,7 +125,15 @@ ApplicationWindow {
         anchors.bottom: parent.bottom
         sourceComponent: window.componentForState(seatHub.appState)
 
-        onLoaded: if (item && item.forceActiveFocus) item.forceActiveFocus()
+        onLoaded: {
+            if (item && item.forceActiveFocus) {
+                item.forceActiveFocus()
+            }
+            // WR-04: the loader's root focus must not steal the Stop button's focus.
+            if (item && item.focusPrimaryAction) {
+                item.focusPrimaryAction()
+            }
+        }
     }
 
     Connections {
@@ -168,15 +190,18 @@ ApplicationWindow {
         id: segue
         window: window
         lifecycle: seatHub.session
+        client: seatHub
     }
 
-    // D-02: end the active stream immediately. While the real stream window has focus the
-    // engine's own SdlInputHandler matches this combo; this shortcut covers the case where
-    // the Qt window still has it (the connecting phase, and the tracer's stubbed run).
+    // CUST-22 / ADR-0176: every deliberate exit asks the one end question first. While the real
+    // stream window has focus the engine's own SdlInputHandler matches this combo and the hook
+    // hands it to the same question; this shortcut covers the case where the Qt window still has
+    // it (the connecting phase, and the tracer's stubbed run), where requestEndChoice is the plain
+    // pre-stream cancel.
     Shortcut {
         sequence: "Ctrl+Alt+Shift+Q"
         context: Qt.ApplicationShortcut
-        onActivated: seatHub.interrupt()
+        onActivated: seatHub.requestEndChoice(window)
     }
 
     Component {
@@ -230,6 +255,17 @@ ApplicationWindow {
         }
     }
 
+    // Reconnecting: after a lost connection to a stream with picture, while the same PC is looked
+    // for. Its own file (`ReconnectingScreen.qml`) so a test can load it; the one action is
+    // `Stop trying` (plan 261228-gny, ADR-0090).
+    Component {
+        id: reconnectingComponent
+
+        ReconnectingScreen {
+            client: seatHub
+        }
+    }
+
     // Streaming. Normally unreachable - the window is hidden before the stream window
     // exists (D-01). It exists so the state machine has a defined view rather than a blank
     // window if the hide ever fails.
@@ -257,73 +293,7 @@ ApplicationWindow {
                     variant: "destructive"
                     text: qsTr("End session")
 
-                    onClicked: endSessionConfirm.open()
-                }
-            }
-
-            // copy.md §In session "End": a destructive confirm that names the object and the
-            // consequence (copy.md §5, ui.md §7 Confirm/alert dialog). The deck's leading
-            // minute count is omitted because no client surface knows the session's remaining
-            // minutes yet - recorded in 03-UI-REVIEW-FIXES.md rather than filled with an
-            // invented number.
-            Popup {
-                id: endSessionConfirm
-                anchors.centerIn: parent
-                width: Math.min(parent.width - Metrics.s16, 420)
-                modal: true
-                focus: true
-                padding: Metrics.s8
-                closePolicy: Popup.CloseOnEscape
-
-                background: Rectangle {
-                    radius: Metrics.radiusLg
-                    color: Tokens.surface1Default
-                    border.color: Tokens.borderDefault
-                    border.width: 1
-                }
-
-                contentItem: Column {
-                    spacing: Metrics.s4
-
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.Wrap
-                        text: qsTr("End session?")
-                        color: Tokens.foregroundDefault
-                        font.family: Tokens.fontDisplayDefault
-                        font.pixelSize: Metrics.fontH3
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.Wrap
-                        text: qsTr("Unused minutes stay in your account.")
-                        color: Tokens.foregroundMutedDefault
-                        font.family: Tokens.fontSansDefault
-                        font.pixelSize: Metrics.fontSm
-                    }
-
-                    SeatHubButton {
-                        id: confirmEndButton
-                        width: parent.width
-                        variant: "destructive"
-                        text: qsTr("End session")
-
-                        onClicked: {
-                            endSessionConfirm.close()
-                            seatHub.interrupt()
-                        }
-                    }
-
-                    SeatHubButton {
-                        id: keepPlayingButton
-                        width: parent.width
-                        variant: "ghost"
-                        text: qsTr("Keep playing")
-
-                        onClicked: endSessionConfirm.close()
-                    }
+                    onClicked: seatHub.requestEndChoice(window)
                 }
             }
         }

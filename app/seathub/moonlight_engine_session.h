@@ -11,6 +11,7 @@
 // the fork boundary is unchanged: no engine file is edited to construct, attach or drive the
 // session.
 
+#include <atomic>
 #include <QByteArray>
 #include <QByteArrayView>
 #include <QString>
@@ -70,6 +71,10 @@ public:
     /// fails closed on `launchApp()` instead.
     void fetchAppList();
     bool hasAppList() const { return m_appListRead; }
+    /// True when reading the list got no answer from the host (a temporary network failure), as
+    /// opposed to a refusal or a list that names no single application. WR-01: a reconnect retries
+    /// this instead of failing the try.
+    bool appListUnreachable() const { return m_appListUnreachable; }
 
     /// The application to stream, resolved from the host's own list.
     ///
@@ -87,6 +92,7 @@ private:
     NvComputer* m_computer;
     bool m_paired = false;
     bool m_appListRead = false;
+    bool m_appListUnreachable = false;
 };
 
 /// Upstream's `Session`, behind the engine seam.
@@ -110,7 +116,28 @@ public:
 
     void run(QWindow* window) override;
     void interrupt() override;
+    bool requestEndChoice(QWindow* owner = nullptr) override;
+    /// 08-09 (H11, ADR-0203 AM-5): `CancelLostToActive` means the server has already confirmed this
+    /// session ACTIVE while no frame has arrived locally. The charge is real, so the question draws
+    /// the active-stream cost line even though `connectionStarted` never fired.
+    bool requestEndChoiceConfirmedActive(QWindow* owner = nullptr) override;
+    void stopAfterEndDispatched() override;
+    bool endQuestionOpenAtRunEnd() const override { return m_questionOpenAtRunEnd; }
     bool publishOverlaySurface(SDL_Surface* surface) override;
+
+    /// ADR-0190 AD-1 (HUB-03/HUB-04): push one synthetic Ctrl+Alt+Shift+<letter> keydown, the
+    /// engine's own combo. No-op unless the stream is running: an event pushed with no engine loop
+    /// to read it would act on the NEXT stream. `SDL_PushEvent` is SDL's documented thread-safe
+    /// call, and this adapter runs on the same thread its `run()` blocks, so the facade may call it
+    /// directly.
+    void sendSpecialCombo(char letter) override;
+
+public slots:
+    /// CUST-22 / ADR-0176: shows the one end question. A slot because the in-stream Q hook and the
+    /// Qt-thread callers both reach it through a queued invocation - the engine blocks its thread
+    /// inside `Session::exec()`, so the only safe way in is a posted call the engine's own
+    /// `processEvents` points deliver.
+    void openEndChoiceOverStream();
 
     /// CUST-17/D-23: sets which of the engine's own OverlayDebug lines may be drawn, from the
     /// customer's current settings choice (`SettingsBridge::enabledStatsLabels()`, D-26). A thin
@@ -128,6 +155,23 @@ public:
     void setTextRasterizer(Overlay::OverlayManager::TextRasterizer rasterizer, void* context);
 
 private:
+    /// ADR-0169 item 5: the one checked quit push. Returns false when SDL refused it (the adapter's
+    /// `requestStop` retries on the next SDL event) and pushes an explicit `SDL_QUIT`, never a
+    /// synthesised quit keystroke.
+    bool pushQuit();
+
+    /// 08-09 (H11): the one body behind both public routes. `activeStream` is the confirmed-stream
+    /// context the caller knows and is the only thing that selects the cost line.
+    bool requestEndChoiceWithContext(QWindow* owner, bool activeStream);
+
     PairedHostPtr m_host;
     Session* m_engine = nullptr;
+    /// True only between `run()` entering and leaving the engine's own event loop (ADR-0190).
+    bool m_streaming = false;
+    /// 08-09 (H11): the engine's own `connectionStarted` arrived for the current run, so this run
+    /// really started streaming. Set from that signal, cleared when a run begins - never inferred
+    /// from `m_streaming` (which is already true while connecting) or from a window existing.
+    bool m_runStreamStarted = false;
+    /// Read before the run's question is closed; see `endQuestionOpenAtRunEnd()`.
+    bool m_questionOpenAtRunEnd = false;
 };

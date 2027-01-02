@@ -27,6 +27,8 @@
 //   GET  /api/sessions/{session_id}/pairing    the session authorization -> SessionAuthorization
 //   POST /api/sessions/{session_id}/liveness   10s liveness (D-31, D-34)
 //   POST /api/sessions/{session_id}/end        End session (idempotent)
+//   GET  /api/content                          the public content slots     -> PublicContent
+//                                              (anonymous, no-store: CONT-02, ADR-0160)
 //
 // Two rules the shape of this class exists to hold:
 //
@@ -64,6 +66,13 @@ class QNetworkAccessManager;
 class QNetworkReply;
 class QThread;
 
+/// How one End intent is delivered. `Legacy` is the existing `/end` (failure reports and every
+/// pre-3.60.2 path); `Protected` is the guarded `/end-before-stream`; `Active` is `/end` with the
+/// frozen `active_end_confirmed` marker; `WaitingRelease` is a recovered waiting seat's confirmed
+/// End hold on `/end` with `hold: true` (never `/end-before-stream` and never `active_end_confirmed`).
+/// Persisted with the intent so a replay cannot change it.
+enum class EndDelivery { Legacy, Protected, Active, WaitingRelease };
+
 /// The outcome of one control-plane call. `ok` is authoritative and is derived from the
 /// response *body*, never from the HTTP status alone (Pitfall 4).
 struct ControlPlaneResult
@@ -71,6 +80,9 @@ struct ControlPlaneResult
     bool ok = false;
     /// The HTTP status, or 0 when the transport never produced one.
     int statusCode = 0;
+    /// E-02/CR-02: the route this answer came from, set by the sender. The one state-aware End
+    /// classifier is route-aware; a default (Legacy) is the documented `/end`.
+    EndDelivery delivery = EndDelivery::Legacy;
     /// `Error.error` - customer-facing text from the control plane - or a SeatHub sentence
     /// composed locally when there was no usable response.
     QString error;
@@ -84,6 +96,9 @@ struct ControlPlaneResult
     /// `Error.refusal_reason` of a 412 `session.no_verified_path` (M002 T011/T012): one of
     /// `no_external_path`, `no_lease`, `host_unknown`, `port_unverified`. Empty when absent.
     QString refusalReason;
+    /// 3.60.0/ADR-0203 AD-5/AD-6: on a `PLAY_COOLDOWN` refusal, the whole seconds until Play
+    /// reopens. 0 when the answer carried none, which is every other refusal.
+    int retryAfterSeconds = 0;
     /// The parsed response object. Empty on failure.
     QJsonObject body;
 
@@ -133,6 +148,65 @@ struct EndReport
     /// carries this builds no `failed` body whatever else it holds: the server ends the session
     /// `CUSTOMER_ENDED`, with no rig blame. Never sent on the wire itself.
     bool customerQuit = false;
+    /// CUST-22 (contract 3.47.3): the answer the end dialog produced, as the one real boolean the
+    /// server reads - `true` asks for the paid 5-minute hold, `false` refuses every hold and is
+    /// charged nothing. `hasHold` exists for the same reason `hasEngineError` does: `hold = false`
+    /// is a real answer, not "absent", and an older pending End must read back as no answer (the
+    /// legacy free hold) instead of gaining one. The outbox stores it, and a replay carries it
+    /// unchanged; only a deliberate answer ever sets it.
+    bool hasHold = false;
+    bool hold = false;
+    /// ADR-0203 (08-04): the hold length the customer chose in the end dialog - 10, 30 or 60 whole
+    /// minutes, or 0 for `no_limit`. -1 means no length was read, and then the body carries only
+    /// `hold: true`, which the server answers with its 5-minute charged hold: that is the shape an
+    /// older server and an End saved before this field existed keep.
+    int holdMinutes = -1;
+    /// 08-09 (H11, ADR-0203 AM-3): this Hold answer was given on the question that drew the
+    /// active-stream cost line, so the customer was told the stream minimum and the separate
+    /// per-minute hold charge before confirming. Additive and optional: false means no disclosure,
+    /// which every older Hold, every generic answer and every dismissal keeps. It is a statement
+    /// about what was shown, never a price and never permission to overdraw - the server's own floor
+    /// and the balance still decide the charge.
+    bool holdMinimumDisclosed = false;
+    /// Contract 3.65.0 (08-17, B7): this pre-ACTIVE Hold release was confirmed on the boot Cancel
+    /// warning shown for this exact boot attempt, so `/end` carries
+    /// `boot_cancel_minimum_disclosed: true` beside `hold: true` and the server charges the
+    /// disclosed five-minute boot Cancel minimum when the session started on `boot`. Written only
+    /// by a matched boot confirmation; a Stop, a queue or failure shape and every older record
+    /// leave it false and omit the key.
+    bool bootCancelMinimumDisclosed = false;
+    /// Contract 3.60.2 (H13/H14): this answer was given while the server's ACTIVE word applied,
+    /// so the fresh `/end` carries `active_end_confirmed: true`. It is the immutable delivery mode
+    /// of a second answer, persisted with the durable intent and replayed unchanged. It is never
+    /// sent on the guarded pre-stream route.
+    bool activeTerms = false;
+};
+
+/// The one state-aware reading of an End answer (contract 3.60.2). Only `Accepted` retires the
+/// intent; `Pending` keeps it and the ending/Play gate.
+enum class EndAnswerKind {
+    Accepted,
+    /// A 2xx whose body is not a matching `200 Session` in ENDING or a terminal state.
+    Pending,
+    /// A 409 on the guarded route: the session is locked ACTIVE and this intent is refused.
+    Conflict,
+    /// A canonical `200 Error` (`status:false`) or another answer the server refuses outright.
+    Refused,
+    /// A 404 that still needs the authenticated session read before the intent can be retired.
+    NotFound,
+    AuthFailed,
+    Retryable,
+    Aborted,
+};
+
+struct EndAnswer
+{
+    EndAnswerKind kind = EndAnswerKind::Retryable;
+    int statusCode = 0;
+    /// The accepted `Session.state` (`ENDING` or terminal), empty otherwise.
+    QString state;
+
+    bool accepted() const { return kind == EndAnswerKind::Accepted; }
 };
 
 /// `GET /api/sessions/{session_id}/pairing` (`SessionAuthorization`). Short-lived and scoped
@@ -199,6 +273,10 @@ struct SessionInfo
     /// One minute before the horizon. Drives the save countdown.
     QString saveDeadlineAt;
     QString billingStartedAt;
+    /// CUST-21/T4: `started_at`, stamped when the session is assigned. The single-OS attach keeps
+    /// the session PREPARING and sets it (`lifecycle.py:815-829`), so a non-empty value means "has
+    /// a rig" - the wait is over even though no `queue_place` arrives. Empty while hostless.
+    QString startedAt;
     QString endReason;
     /// The reconnect grace's end while the session is held after a disconnect (06.1's ADR item
     /// 9). Empty when the session is not in its grace.
@@ -209,6 +287,33 @@ struct SessionInfo
     /// The SH- reference minted for a blame-carrying ending (ADR-0008). Empty when there is no
     /// blame. The client never generates one of these - it only ever carries what the server sent.
     QString endReference;
+    /// CUST-21/ADR-0171: the customer's own one-based place in line while the session is a present
+    /// hostless wait (`docs/spec/openapi.yaml`, contract 3.47.4: integer, minimum 1, read-only,
+    /// null outside a live wait). 0 means "no place": absent, null, malformed and nonpositive all
+    /// read the same way, and 0 is never shown. The server computes it on read; the client never
+    /// caches or orders it.
+    int queuePlace = 0;
+    /// 3.53.0/ADR-0187: the customer hold this session was resumed from, or empty for a Play. A
+    /// non-empty value is what makes Connecting offer Keep hold / End hold instead of Cancel.
+    QString returnHoldId;
+    /// 3.59.0/ADR-0203 AD-8: how this Play reached its PC - `fast` (already on), `boot` (the Play
+    /// woke it) or `queue` (in line). Empty on a historical row or a session no Play started, and on
+    /// any value the closed `StartPath` enum does not carry. Connecting decides which controls exist
+    /// from this alone.
+    QString startPath;
+    /// 3.68.0/ADR-0212 item 2: the server's own per-Play Cancel-minimum fact. `hasCancelMinimumApplies`
+    /// is true only when `cancel_minimum_applies` is a JSON boolean; absent, null and any
+    /// non-boolean leave it false so the facade falls back to a `boot` start.
+    bool hasCancelMinimumApplies = false;
+    bool cancelMinimumApplies = false;
+    /// 3.59.0/ADR-0203 AD-8: the seat this session keeps, when the customer held it. `minutes` is one
+    /// of 10/30/60, or 0 under `noLimit`; `billingFrom` is the press for a boot start and empty for a
+    /// queue start, which bills from READY. `hasSeatHold` false means no hold (absent, null or a
+    /// malformed object).
+    bool hasSeatHold = false;
+    int seatHoldMinutes = 0;
+    bool seatHoldNoLimit = false;
+    QString seatHoldBillingFrom;
 
     /// True for COMPLETED, FAILED, EXPIRED, CANCELLED - the four terminal SessionStates
     /// (`docs/spec/state-machines.md`). Teardown waits for one of these (STREAM-10: the
@@ -246,6 +351,8 @@ struct AccountInfo
     QString email;
     QString phoneE164;
     bool emailVerified = false;
+    /// `access_status` (`pending` for a waiting account), empty when the server sent none.
+    QString accessStatus;
 
     static bool parse(const QJsonObject& body, AccountInfo* out);
 };
@@ -355,6 +462,47 @@ struct UsageInfo
     static bool parse(const QJsonObject& body, UsageInfo* out);
 };
 
+/// One authored bilingual public string, the content contract's `LocalizedText` (`{en, ar}`,
+/// both required). `present` is false only while the slot key is absent, which means nothing is
+/// configured - never a cue to invent fallback text. A present pair may hold two empty strings:
+/// that is deliberate authored content and is carried exactly as empty.
+struct PublicTextPair
+{
+    bool present = false;
+    QString en;
+    QString ar;
+};
+
+/// `slots["client.support_hours"]` (CONT-02, contract 3.46.0): the server's own availability
+/// answer. `nextChangeAt` is the instant exactly as the server sent it, offset included
+/// (`2026-11-30T01:00:00+03:00`, Asia/Amman), so the screen shows the supplied local time and
+/// never converts it to this PC's clock.
+struct PublicSupportHours
+{
+    bool present = false;
+    bool isOpen = false;
+    QString nextChangeAt;
+    /// Present only while the operator has authored hours copy for this surface.
+    PublicTextPair copy;
+    /// Present only while a holiday override applies. It is rendered, never interpreted: the
+    /// scheduling rule behind it stays server-side.
+    PublicTextPair holidayOverride;
+};
+
+/// `GET /api/content` (CONT-02, ADR-0160), cut down to the three slots a customer surface reads.
+/// `faq`, `site.*` and every other slot stay out of this type on purpose: what is not parsed
+/// cannot be drawn as fact.
+struct PublicContent
+{
+    PublicTextPair greeting;          // slots["client.greeting"]
+    PublicTextPair notice;            // slots["client.notice"]
+    PublicSupportHours supportHours;  // slots["client.support_hours"], always present
+
+    /// False when `slots` or `client.support_hours` is missing or breaks the frozen shape. An
+    /// absent greeting or notice is not a failure: it means nothing is configured.
+    static bool parse(const QJsonObject& body, PublicContent* out);
+};
+
 class ControlPlaneClient : public QObject
 {
     Q_OBJECT
@@ -374,6 +522,11 @@ public:
     /// The ADR-0008 reference-code shape every control-plane reference must match:
     /// `^SH-[0-9A-HJ-KM-NP-TV-Z]{6}$`.
     static bool isReferenceCode(const QString& reference);
+
+    /// E-01 / Slice 3: the server's canonical `Error` envelope (status:false, matching numeric
+    /// status_code, nonempty error, valid reference). The owned-read reconciliation uses it so a
+    /// bare/proxy 404 is never proof; reference shape alone is never authority.
+    static bool isCanonicalError(const ControlPlaneResult& result);
 
     /// A fresh `Idempotency-Key`: a uuid without braces. `requestSession()` mints one per call when
     /// the caller names none; the facade mints one per Play press and reuses it for every repeat of
@@ -541,6 +694,10 @@ public:
     /// `GET /api/me`. Authenticated. `Account`.
     void fetchMe(Callback callback);
 
+    /// `GET /api/me/contact`. Authenticated. `whatsapp_url`: where a waiting account reaches
+    /// RentaPC.
+    void fetchContact(Callback callback);
+
     /// `GET /api/me/telemetry` (06.3.1 D-01, contract 3.2.0). Authenticated. `TelemetryConfig`:
     /// the Sentry DSN this account's SeatHub should use, or null when telemetry is off. A 401
     /// answers like any other authenticated call - `SeatHubTelemetry::applyHandout` is never
@@ -628,6 +785,105 @@ public:
     void endSession(const QString& sessionId, bool failed, const EndReport& report,
                     Callback callback);
 
+    /// Contract 3.60.2: the same End delivered with a frozen mode. `Protected` posts to
+    /// `/api/sessions/{id}/end-before-stream` with the same lenient body but never the hold
+    /// disclosure bit or the active marker; `Active` posts to `/end` with
+    /// `active_end_confirmed: true`; `Legacy` is `endSession`. Callers replay the mode saved with
+    /// the intent, never recompute it from local state.
+    void endSessionWithDelivery(const QString& sessionId, bool failed, const EndReport& report,
+                                EndDelivery delivery, Callback callback);
+    /// The guarded route alone (`Protected`). Public for tests; the facade uses the mode overload.
+    void endBeforeStream(const QString& sessionId, bool failed, const EndReport& report,
+                         Callback callback);
+    /// The guarded body: exactly `buildEndRequest`, minus the legacy hold disclosure and boot
+    /// Cancel disclosure bits (and the active marker, which that builder never writes).
+    static QByteArray buildProtectedEndRequest(bool failed, const EndReport& report);
+    /// The `/end` body plus `active_end_confirmed: true` on a fresh active answer.
+    static QByteArray buildActiveEndRequest(bool failed, const EndReport& report);
+    /// The one state-aware reading of an End reply, judged by the `delivery` the sender stamped on
+    /// the result. Matches the Session id, and accepts only the operation's success status (guarded
+    /// 200; `/end` 202 plus the recorded deployed 200) in ENDING or a terminal state; a matching
+    /// pre-ACTIVE/ACTIVE 200, a wrong id, a malformed body or any other 2xx is `Pending`. Only a
+    /// guarded 409 carrying the canonical `Error` envelope is `Conflict`; any other 409 is
+    /// `Refused`. 404 is `NotFound` (the caller reconciles with the authenticated read), 401/403 are
+    /// `AuthFailed`, transport/other are `Retryable`.
+    static EndAnswer classifyEndAnswer(const QString& sessionId,
+                                       const ControlPlaneResult& result);
+
+    /// 3.53.0 / ADR-0187 AD-1: the strict pre-stream Cancel. `Confirmed` means the server answered
+    /// 2xx, or a 404 was followed by an authoritative read proving the session terminal with
+    /// `CUSTOMER_ENDED`; `CancelLostToActive` is a 409 carrying the server's canonical `Error`
+    /// (status:false, matching numeric status_code, nonempty error, valid reference) - the session
+    /// became ACTIVE first, so only the one End dialog may decide; anything else, including a
+    /// bare/malformed 409, is `Unconfirmed` and the strict journal keeps the record. Never `/end`.
+    enum class CancelOutcome { Confirmed, Unconfirmed, CancelLostToActive };
+    using CancelCallback = std::function<void(CancelOutcome)>;
+    /// `POST /api/sessions/{session_id}/cancel`. Contract 3.65.0 (08-17, B7): the body is empty for
+    /// every ordinary Cancel; only an explicit `bootCancelMinimumDisclosed` (a strict Cancel
+    /// confirmed after the boot Cancel warning was shown for this exact boot attempt) posts
+    /// `{"boot_cancel_minimum_disclosed":true}` so the server charges the disclosed five-minute
+    /// boot minimum when the request moved a `start_path` boot session.
+    void cancelSession(const QString& sessionId, CancelCallback callback,
+                       bool bootCancelMinimumDisclosed = false);
+
+    /// 3.53.0 / ADR-0187 AD-2: the customer hold controls. `Ended` is 204; `NotFound` is 404;
+    /// `Busy` is any 409 `hold_busy` and carries the server's sentence and reference; anything else
+    /// is `Failed` and changes nothing locally.
+    enum class EndHoldOutcome { Ended, NotFound, Busy, Failed };
+    using EndHoldCallback = std::function<void(EndHoldOutcome, const QString& error,
+                                               const QString& reference)>;
+    /// `POST /api/holds/{hold_id}/end`, authenticated. Never posts a session `/end`. Contract
+    /// 3.67.0: `cancelMinimumDisclosed` true (the customer confirmed the End hold popup carrying
+    /// the 5-minute minimum, ADR-0211 item 4b) posts `{"cancel_minimum_disclosed":true}`; false
+    /// keeps the ordinary bodyless request.
+    void endHold(const QString& holdId, EndHoldCallback callback,
+                 bool cancelMinimumDisclosed = false);
+
+    /// 3.59.0 / ADR-0203 AD-8: keep this Play's seat. `POST /api/sessions/{session_id}/seat-hold`
+    /// with the closed `SeatHoldRequest`: `{"minutes": 10|30|60}`, or `{"minutes": "no_limit"}`.
+    /// The answer is the session read (idempotent - an already-held seat answers unchanged), a 404
+    /// for a session that is not this customer's or for a server older than the route, and a 409
+    /// `seat_hold_not_offered` for a fast start or a session already past READY. The whole
+    /// `ControlPlaneResult` is handed back so the caller renders the server's own sentence and
+    /// reference and never composes one of its own.
+    using SeatHoldCallback = std::function<void(const ControlPlaneResult&)>;
+    void seatHold(const QString& sessionId, int minutes, SeatHoldCallback callback);
+    /// The request body only: the one closed field the contract accepts. `minutes` of 0 is
+    /// `no_limit`; any other value outside 10/30/60 is not a length the customer can choose and is
+    /// sent as-is never - the caller validates first (the popup offers only the four).
+    static QByteArray buildSeatHoldRequest(int minutes);
+
+    /// The Resume answer set (ADR-0187 AD-2): 201 starts a session on the held PC; 402 is the
+    /// one-minute balance refusal; 404/409 `hold_expired`; 409 `hold_busy`; 409
+    /// `user_has_nonterminal_session`/`previous_session_ending` keep the Play meanings; 409
+    /// `idempotency_key_conflict` is its own refusal; 422 is a malformed key. A refusal never
+    /// falls back to Play or `/end`. `statusCode` is 0 only for a transport failure, which the
+    /// caller may retry with the same `Idempotency-Key` because the request may not have arrived.
+    enum class ResumeOutcome {
+        Resumed,
+        RefusedBalance,
+        HoldExpired,
+        HoldBusy,
+        UserHasSession,
+        PreviousEnding,
+        KeyConflict,
+        InvalidKey,
+        Failed,
+        /// 04-30 T8 (row 6): a 409 whose `failure` is none of the known values, or missing, is a
+        /// refusal that shows the server's own sentence - never a wait (see ADR-0187 amendment).
+        Refused,
+    };
+    using ResumeCallback = std::function<void(ResumeOutcome, const QString& sessionId,
+                                              const QString& error, const QString& reference,
+                                              int statusCode)>;
+    /// `POST /api/holds/{hold_id}/resume` with `key` as `Idempotency-Key` and the X02 identity in the
+    /// body: `buildSessionCreate(clientCertSha256)` names the fingerprint of the client certificate
+    /// this app pairs with, the same value Play sends, so the session a Resume starts carries it and
+    /// the next hold's ack can name this app the warm renter (ADR-0187 amendment, 04-30). An empty or
+    /// malformed value is the pre-3.11.0 `{}`, which a server before 3.57.0 ignores.
+    void resumeHold(const QString& holdId, const QString& clientCertSha256, const QString& key,
+                    ResumeCallback callback);
+
     /// `POST /api/sessions/{session_id}/quality` (3.1.0, D-17, Plan 15): the parsed end-of-stream
     /// video-stats block (`stream_stats.h`'s `toQualityReport()`), posted once per session. The
     /// server's own first-report-wins rule (`docs/spec/openapi.yaml`'s `SessionQuality`
@@ -647,6 +903,13 @@ public:
     /// retry. The drop check (`drop_check.h`) is its only caller; `callback` gets the control
     /// plane's answer or a transport failure (statusCode 0), once.
     void checkHealth(Callback callback);
+
+    /// CUST-26 / CONT-02 (contract 3.46.0, ADR-0160): ONE anonymous `GET /api/content`. No
+    /// credential is attached and nothing is stored, so every Home entry reads the current
+    /// authored text (the route answers `Cache-Control: no-store`). `callback` gets the typed
+    /// answer once; a refused or unreachable read is a failure the caller may show quietly,
+    /// never a reason to block Play.
+    void fetchPublicContent(Callback callback);
 
     /// `POST /api/sessions/{session_id}/stream-time` (ADR-0074 W04, contract 3.11.0): one stream
     /// segment of the caller's own session per call, authenticated with the customer token and

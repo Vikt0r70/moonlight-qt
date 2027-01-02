@@ -229,6 +229,7 @@ SOURCES += \
     seathub/settings_bridge.cpp \
     seathub/update_feed_client.cpp \
     seathub/velopack_updater.cpp \
+    seathub/release_signature.cpp \
     seathub/error_map.cpp \
     seathub/agent_config.cpp \
     seathub/hud_overlay.cpp \
@@ -242,6 +243,7 @@ SOURCES += \
     seathub/token_store.cpp \
     seathub/session_websocket.cpp \
     seathub/pairing_controller.cpp \
+    seathub/stream_reconnect.cpp \
     seathub/pairing_seam.cpp \
     seathub/pairing_recovery.cpp \
     seathub/pairing_handshake.cpp \
@@ -310,6 +312,8 @@ HEADERS += \
     seathub/settings_bridge.h \
     seathub/update_feed_client.h \
     seathub/velopack_updater.h \
+    seathub/release_signature.h \
+    seathub/release_public_key.h \
     seathub/seathub_version.h \
     seathub/error_map.h \
     seathub/agent_config.h \
@@ -325,6 +329,7 @@ HEADERS += \
     seathub/token_store.h \
     seathub/session_websocket.h \
     seathub/pairing_controller.h \
+    seathub/stream_reconnect.h \
     seathub/pairing_seam.h \
     seathub/pairing_recovery.h \
     seathub/pairing_handshake.h \

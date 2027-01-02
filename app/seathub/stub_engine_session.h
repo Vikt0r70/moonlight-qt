@@ -48,6 +48,11 @@ public:
     /// the publisher's ownership contract says it transfers in every case.
     bool publishOverlaySurface(SDL_Surface* surface) override;
 
+    /// ADR-0190 AD-1: the seam's synthetic combo, recorded rather than sent - this fake has no
+    /// engine key table. `sentCombos()` is what a facade wiring test reads.
+    void sendSpecialCombo(char letter) override;
+    QString sentCombos() const { return m_sentCombos; }
+
     /// The name segment of the stream window's title. Defaults to `SeatHub tracer`.
     void setRigName(const QString& name);
 
@@ -67,6 +72,8 @@ private:
 
     QWindow* m_qtWindow = nullptr;
     QString m_rigName;
+    /// The letters `sendSpecialCombo()` was handed, in order (ADR-0190).
+    QString m_sentCombos;
 
     QTimer* m_timer = nullptr;
     int m_step = 0;

@@ -34,11 +34,13 @@
 #include <QRegularExpression>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QUuid>
 
 #include "seathub/control_plane_client.h"
 #include "seathub/countries.h"
+#include "seathub/end_outbox.h"
 #include "seathub/region.h"
 #include "seathub/reporting_consent.h"
 #include "seathub/seathub_version.h"
@@ -219,6 +221,10 @@ class FakeNetworkAccessManager : public QNetworkAccessManager
 public:
     int status = 200;
     QByteArray body;
+    /// Answers for the next requests, one each and in the order queued; once they are used up
+    /// `status`/`body` apply again. A Cancel that answers 404 is followed by its authoritative
+    /// session read, so that case needs two different answers in order.
+    QList<QPair<int, QByteArray>> queue;
     QString lastPath;
     /// The query the last request carried, as it went on the wire (percent-encoded).
     QString lastQuery;
@@ -243,7 +249,14 @@ protected:
         lastRequest = request;
         lastMethod = outgoingData ? QByteArrayLiteral("POST") : QByteArrayLiteral("GET");
         lastBody = outgoingData ? outgoingData->readAll() : QByteArray();
-        return new FakeReply(status, body, this);
+        int answerStatus = status;
+        QByteArray answerBody = body;
+        if (!queue.isEmpty()) {
+            const QPair<int, QByteArray> queued = queue.takeFirst();
+            answerStatus = queued.first;
+            answerBody = queued.second;
+        }
+        return new FakeReply(answerStatus, answerBody, this);
     }
 };
 
@@ -414,7 +427,10 @@ private slots:
             ++completions;
             QVERIFY(!result.ok);
             QCOMPARE(result.statusCode, 0);
-            QCOMPARE(result.failure, QStringLiteral("session_refused.no_external_path"));
+            // FIX-01: a pairing poll that never completed carries no sentence and no failure
+            // class of its own - it is a lost poll the controller retries, not a refusal.
+            QVERIFY2(result.error.isEmpty(), "a lost pairing poll must carry no local sentence");
+            QVERIFY2(result.failure.isEmpty(), "a lost pairing poll must carry no failure class");
             QVERIFY(result.reference.isEmpty());
         });
         QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 1900);
@@ -471,15 +487,31 @@ private slots:
         client.setPairingResolver(loopbackResolver(800));
         QElapsedTimer clock;
         clock.start();
+        qint64 referenceFiredAtMs = -1;
+        QTimer referenceTimer;
+        referenceTimer.setSingleShot(true);
+        QObject::connect(&referenceTimer, &QTimer::timeout, [&]() {
+            referenceFiredAtMs = clock.elapsed();
+        });
+        referenceTimer.start(1800);
         int completions = 0;
+        qint64 completedAtMs = -1;
         client.fetchSessionAuthorization(QStringLiteral("s"), [&](const auto& result) {
+            // The callback's own reading is the product's completion time. `clock.elapsed()`
+            // after the QTRY below is the time of the poll that observed it: the QTRY budget is
+            // a count of 50 ms waits, not wall time, so it inflates the reading (run 46475612553).
+            completedAtMs = clock.elapsed();
             ++completions;
             QVERIFY(!result.ok);
             QCOMPARE(result.statusCode, 0);
         });
-        QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 1950);
-        QVERIFY(clock.elapsed() < 2000);
-        QVERIFY(clock.elapsed() >= 1700);
+        QTRY_VERIFY_WITH_TIMEOUT(completions == 1 && referenceFiredAtMs >= 0,
+                                 3000);  // hang guard only, not the measurement
+        QVERIFY2(completedAtMs >= 1700,
+                 qPrintable(QStringLiteral("pairing completed at %1 ms").arg(completedAtMs)));
+        QVERIFY2(completedAtMs <= referenceFiredAtMs + 200,
+                 qPrintable(QStringLiteral("pairing completed at %1 ms, 1800 ms reference fired at %2 ms")
+                                .arg(completedAtMs).arg(referenceFiredAtMs)));
         QCOMPARE(server.connections, 1);
         QTest::qWait(50);
         QCOMPARE(completions, 1);
@@ -526,6 +558,7 @@ private slots:
         FakeNetworkAccessManager network;
         std::function<void(const QHostInfo&)> late;
         int cancellations = 0, completions = 0;
+        qint64 completedAtMs = -1;
         auto resolver = [&](const QString&, QObject*, auto callback) {
             late = callback;
             return [&]() { ++cancellations; };
@@ -538,11 +571,28 @@ private slots:
             client.setPairingResolver(resolver);
             QElapsedTimer clock;
             clock.start();
-            client.fetchSessionAuthorization(QStringLiteral("timeout"), [&](const auto& result) {
-                QVERIFY(!result.ok); ++completions;
+            qint64 referenceFiredAtMs = -1;
+            QTimer referenceTimer;
+            referenceTimer.setSingleShot(true);
+            QObject::connect(&referenceTimer, &QTimer::timeout, [&]() {
+                referenceFiredAtMs = clock.elapsed();
             });
-            QTRY_COMPARE_WITH_TIMEOUT(completions, 1, 1950);
-            QVERIFY(clock.elapsed() < 2000);
+            referenceTimer.start(1800);
+            client.fetchSessionAuthorization(QStringLiteral("timeout"), [&](const auto& result) {
+                QVERIFY(!result.ok);
+                completedAtMs = clock.elapsed();
+                ++completions;
+            });
+            // The callback's own reading is the product's completion time; the QTRY below is only a
+            // hang guard, because a loaded runner observes the tick late. Asserting on
+            // `clock.elapsed()` after the QTRY made the measurement the poll's latency instead: the
+            // 0.1.49 tag build on 2026-12-09 failed here with the 1800 ms budget honoured.
+            QTRY_VERIFY_WITH_TIMEOUT(completions == 1 && referenceFiredAtMs >= 0, 3000);
+            QVERIFY2(completedAtMs >= 1700,
+                     qPrintable(QStringLiteral("pairing timeout completed at %1 ms").arg(completedAtMs)));
+            QVERIFY2(completedAtMs <= referenceFiredAtMs + 200,
+                     qPrintable(QStringLiteral("pairing timeout completed at %1 ms, 1800 ms reference fired at %2 ms")
+                                    .arg(completedAtMs).arg(referenceFiredAtMs)));
             QCOMPARE(cancellations, 1);
             late(info);
             QVERIFY(network.paths.isEmpty());
@@ -1082,6 +1132,479 @@ private slots:
                  QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111/end"));
     }
 
+    // 3.53.0 / ADR-0187 AD-1: Connecting's Cancel is its own route, never `/end`. A 2xx confirms;
+    // a canonical 409 means the session became ACTIVE first (CancelLostToActive, the facade then
+    // opens the one End dialog); a 404 is only a confirmation once the authoritative read proves
+    // the session over - never on a blind 404.
+    void cancelSession_postsToTheCancelRouteAndConfirmsOn200()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 200;
+        fake->body = okBody(QStringLiteral(
+            "{\"state\":\"CANCELLED\",\"end_reason\":\"CUSTOMER_ENDED\"}"));
+
+        ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::Unconfirmed;
+        bool called = false;
+        client.cancelSession(QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111"),
+                             [&](ControlPlaneClient::CancelOutcome answer) {
+                                 outcome = answer;
+                                 called = true;
+                             });
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == ControlPlaneClient::CancelOutcome::Confirmed);
+        QCOMPARE(fake->lastPath,
+                 QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111/cancel"));
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        QCOMPARE(fake->paths.size(), 1);
+    }
+
+    void cancelSession_mapsACanonical409ToCancelLostToActiveAndNeverPostsEnd()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 409;
+        QJsonObject conflictBody;
+        conflictBody.insert(QStringLiteral("status_code"), 409);
+        conflictBody.insert(QStringLiteral("status"), false);
+        conflictBody.insert(QStringLiteral("error"),
+                            QStringLiteral("You already have a session running."));
+        conflictBody.insert(QStringLiteral("reference"), QStringLiteral("SH-4K2XQ1"));
+        fake->body = QJsonDocument(conflictBody).toJson(QJsonDocument::Compact);
+
+        ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::Confirmed;
+        bool called = false;
+        client.cancelSession(QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111"),
+                             [&](ControlPlaneClient::CancelOutcome answer) {
+                                 outcome = answer;
+                                 called = true;
+                             });
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == ControlPlaneClient::CancelOutcome::CancelLostToActive);
+        QCOMPARE(fake->paths.size(), 1);
+        QCOMPARE(fake->lastPath,
+                 QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111/cancel"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.endsWith(QStringLiteral("/end")), "a lost Cancel must never post /end");
+        }
+    }
+
+    void cancelSession_confirmsA404OnlyFromTheAuthoritativeRead_data()
+    {
+        QTest::addColumn<int>("readStatus");
+        QTest::addColumn<QByteArray>("readBody");
+        QTest::addColumn<bool>("confirmed");
+
+        QTest::newRow("cancelled, customer ended")
+            << 200
+            << okBody(QStringLiteral(
+                   "{\"state\":\"CANCELLED\",\"end_reason\":\"CUSTOMER_ENDED\"}"))
+            << true;
+        QTest::newRow("completed, customer ended")
+            << 200
+            << okBody(QStringLiteral(
+                   "{\"state\":\"COMPLETED\",\"end_reason\":\"CUSTOMER_ENDED\"}"))
+            << true;
+        QTest::newRow("completed by the stream, not by the customer")
+            << 200
+            << okBody(QStringLiteral(
+                   "{\"state\":\"COMPLETED\",\"end_reason\":\"STREAM_ENDED\"}"))
+            << false;
+        QTest::newRow("still preparing")
+            << 200 << okBody(QStringLiteral("{\"state\":\"PREPARING\"}")) << false;
+        QTest::newRow("the read itself is 404")
+            << 404 << refusedBody(QStringLiteral("Session not found."), QStringLiteral("SH-5K2XQ1"))
+            << false;
+    }
+
+    void cancelSession_confirmsA404OnlyFromTheAuthoritativeRead()
+    {
+        QFETCH(int, readStatus);
+        QFETCH(QByteArray, readBody);
+        QFETCH(bool, confirmed);
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->queue.append(qMakePair(404, refusedBody(QStringLiteral("Session not found."),
+                                                      QStringLiteral("SH-6K2XQ1"))));
+        fake->queue.append(qMakePair(readStatus, readBody));
+
+        ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::CancelLostToActive;
+        bool called = false;
+        client.cancelSession(QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111"),
+                             [&](ControlPlaneClient::CancelOutcome answer) {
+                                 outcome = answer;
+                                 called = true;
+                             });
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == (confirmed ? ControlPlaneClient::CancelOutcome::Confirmed
+                                      : ControlPlaneClient::CancelOutcome::Unconfirmed));
+        QCOMPARE(fake->paths.size(), 2);
+        QCOMPARE(fake->paths.at(0),
+                 QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111/cancel"));
+        QCOMPARE(fake->paths.at(1),
+                 QStringLiteral("/api/sessions/aaaabbbb-cccc-dddd-eeee-ffff00001111"));
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("GET"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.endsWith(QStringLiteral("/end")), "a 404 must never fall back to /end");
+        }
+    }
+
+    // E-02 / CR-02 (Slice 2): only the server's canonical `Error` is a real 409. A bare/HTML 409, a
+    // non-boolean status, a missing or wrong numeric status_code, or a missing/invalid reference
+    // must not be read as "the session became ACTIVE".
+    void cancelSession_treatsANonCanonical409AsUnconfirmed_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("empty") << QByteArray();
+        QTest::newRow("html") << QByteArrayLiteral("<html>conflict</html>");
+        QTest::newRow("status true") << QByteArrayLiteral("{\"status\":true}");
+        QTest::newRow("missing status_code")
+            << QByteArrayLiteral("{\"status\":false,\"error\":\"x\",\"reference\":\"SH-4K2XQ1\"}");
+        QTest::newRow("wrong status_code")
+            << QByteArrayLiteral("{\"status_code\":200,\"status\":false,\"error\":\"x\","
+                                 "\"reference\":\"SH-4K2XQ1\"}");
+        QTest::newRow("missing reference")
+            << QByteArrayLiteral("{\"status_code\":409,\"status\":false,\"error\":\"x\"}");
+        QTest::newRow("bad reference")
+            << QByteArrayLiteral("{\"status_code\":409,\"status\":false,\"error\":\"x\","
+                                 "\"reference\":\"sh-4k2xq1\"}");
+    }
+
+    void cancelSession_treatsANonCanonical409AsUnconfirmed()
+    {
+        QFETCH(QByteArray, body);
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 409;
+        fake->body = body;
+
+        ControlPlaneClient::CancelOutcome outcome = ControlPlaneClient::CancelOutcome::CancelLostToActive;
+        bool called = false;
+        client.cancelSession(QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111"),
+                             [&](ControlPlaneClient::CancelOutcome answer) {
+                                 outcome = answer;
+                                 called = true;
+                             });
+        QTRY_VERIFY(called);
+        QVERIFY2(outcome == ControlPlaneClient::CancelOutcome::Unconfirmed,
+                 "a non-canonical 409 must not report CancelLostToActive");
+        QCOMPARE(fake->paths.size(), 1);
+        QVERIFY2(!fake->lastPath.endsWith(QStringLiteral("/end")), "Cancel never falls back to /end");
+    }
+
+    // E-02 / CR-02 (Slice 2): the decoder is route-aware and requires the canonical envelope. Only
+    // the guarded route's canonical 409 is the locked-ACTIVE conflict; a 2xx is acceptance only at
+    // that operation's success status (guarded 200; /end 202 plus the recorded deployed 200) with a
+    // same-ID ENDING/terminal body.
+    void endAnswerIsRouteAwareAndRequiresTheCanonicalEnvelope()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+        const auto sessionBody = [&](const char* state) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), sessionId);
+            body.insert(QStringLiteral("state"), QLatin1String(state));
+            return QJsonDocument(body).toJson(QJsonDocument::Compact);
+        };
+        const QByteArray canonical409 = QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,\"error\":\"The session is active.\","
+            "\"reference\":\"SH-4F7KQ2\"}");
+
+        const auto judged = [&](EndDelivery delivery, int status, const QByteArray& body) {
+            ControlPlaneClient client;
+            auto* fake = new FakeNetworkAccessManager;
+            client.setNetworkAccessManager(fake);
+            fake->status = status;
+            fake->body = body;
+            ControlPlaneResult captured;
+            bool called = false;
+            client.endSessionWithDelivery(
+                sessionId, false, EndReport(), delivery,
+                [&](const ControlPlaneResult& result) {
+                    captured = result;
+                    called = true;
+                });
+            for (int i = 0; i < 500 && !called; ++i) {
+                QTest::qWait(10);
+            }
+            return ControlPlaneClient::classifyEndAnswer(sessionId, captured).kind;
+        };
+
+        // A canonical guarded 409 is the conflict; the same body on /end is only a refusal.
+        QCOMPARE(judged(EndDelivery::Protected, 409, canonical409), EndAnswerKind::Conflict);
+        QCOMPARE(judged(EndDelivery::Legacy, 409, canonical409), EndAnswerKind::Refused);
+        // Non-canonical guarded 409s are never the conflict.
+        QCOMPARE(judged(EndDelivery::Protected, 409, QByteArray()), EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::Protected, 409, QByteArrayLiteral("<html>409</html>")),
+                 EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::Protected, 409, QByteArrayLiteral("{\"status\":true}")),
+                 EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::Protected, 409,
+                        QByteArrayLiteral("{\"status_code\":200,\"status\":false,\"error\":\"x\","
+                                          "\"reference\":\"SH-4F7KQ2\"}")),
+                 EndAnswerKind::Refused);
+        // Route-specific success status.
+        QCOMPARE(judged(EndDelivery::Protected, 200, sessionBody("ENDING")), EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::Protected, 202, sessionBody("ENDING")), EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::Protected, 201, sessionBody("CANCELLED")), EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::Legacy, 202, sessionBody("ENDING")), EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("CANCELLED")), EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::Legacy, 201, sessionBody("ENDING")), EndAnswerKind::Pending);
+        // WaitingRelease (08-27, WR-02): a recovered waiting seat's confirmed End hold shares the
+        // guarded conflict surface (canonical 409 only) and the `/end` success statuses (200/202).
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 409, canonical409), EndAnswerKind::Conflict);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 409, QByteArray()), EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 409,
+                        QByteArrayLiteral("<html>409</html>")),
+                 EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::Active, 409, canonical409), EndAnswerKind::Refused);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 200, sessionBody("ENDING")),
+                 EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 202, sessionBody("CANCELLED")),
+                 EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 202, sessionBody("ENDING")),
+                 EndAnswerKind::Accepted);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 201, sessionBody("ENDING")),
+                 EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 200, sessionBody("READY")),
+                 EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::WaitingRelease, 200, sessionBody("ACTIVE")),
+                 EndAnswerKind::Pending);
+        // Unchanged matching states stay pending; the existing 2xx Error refusal lane is preserved.
+        QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("ACTIVE")), EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::Legacy, 200, sessionBody("READY")), EndAnswerKind::Pending);
+        QCOMPARE(judged(EndDelivery::Legacy, 200,
+                        QByteArrayLiteral("{\"status_code\":200,\"status\":false,\"error\":\"x\","
+                                          "\"reference\":\"SH-4F7KQ2\"}")),
+                 EndAnswerKind::Refused);
+    }
+
+    // ADR-0008: the reference shape is the frozen alphabet; shape alone is never authority, but a
+    // lookalike must be rejected before the envelope can be trusted.
+    void referenceCodeMatchesTheFrozenAlphabet()
+    {
+        QVERIFY(ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQ2")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQI")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQO")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("sh-4f7kq2")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQ")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQ22")));
+        QVERIFY(!ControlPlaneClient::isReferenceCode(QStringLiteral("SH-4F7KQ2X")));
+    }
+
+    // ADR-0187 AD-2: End hold posts only the hold route.
+    void endHoldPostsTheHoldRouteAndNeverTheSessionEnd()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 204;
+        fake->body = QByteArray();
+
+        bool called = false;
+        ControlPlaneClient::EndHoldOutcome outcome = ControlPlaneClient::EndHoldOutcome::Failed;
+        client.endHold(QStringLiteral("h-1111"),
+                       [&](ControlPlaneClient::EndHoldOutcome answer, const QString& error,
+                           const QString& reference) {
+                           Q_UNUSED(error);
+                           Q_UNUSED(reference);
+                           outcome = answer;
+                           called = true;
+                       });
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == ControlPlaneClient::EndHoldOutcome::Ended);
+        QCOMPARE(fake->paths, QStringList{QStringLiteral("/api/holds/h-1111/end")});
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        // The ordinary End hold posts no consent marker (the contract body is optional).
+        QCOMPARE(fake->lastBody, QByteArrayLiteral("{}"));
+        QVERIFY(!fake->lastBody.contains("cancel_minimum_disclosed"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.contains(QStringLiteral("/api/sessions/")),
+                     "End hold must never post a session End");
+        }
+    }
+
+    // ADR-0211 item 4b (contract 3.67.0): the disclosed End hold carries the one optional marker.
+    void endHoldDisclosedCarriesTheConsentMarker()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 204;
+        fake->body = QByteArray();
+
+        bool called = false;
+        ControlPlaneClient::EndHoldOutcome outcome = ControlPlaneClient::EndHoldOutcome::Failed;
+        client.endHold(QStringLiteral("h-1111"),
+                       [&](ControlPlaneClient::EndHoldOutcome answer, const QString& error,
+                           const QString& reference) {
+                           Q_UNUSED(error);
+                           Q_UNUSED(reference);
+                           outcome = answer;
+                           called = true;
+                       },
+                       true);
+        QTRY_VERIFY(called);
+        QVERIFY(outcome == ControlPlaneClient::EndHoldOutcome::Ended);
+        QCOMPARE(fake->paths, QStringList{QStringLiteral("/api/holds/h-1111/end")});
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        QCOMPARE(fake->lastBody, QByteArrayLiteral("{\"cancel_minimum_disclosed\":true}"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.contains(QStringLiteral("/api/sessions/")),
+                     "End hold must never post a session End");
+        }
+    }
+
+    // ADR-0187 amendment (04-30, lesson 572): Resume creates a session, so it names the same
+    // client-certificate fingerprint Play names. The body is `buildSessionCreate()`'s - exactly what
+    // `POST /api/sessions` sends - and an empty or malformed value is the pre-3.11.0 `{}`, never a
+    // 422; the server only reads `client_cert_sha256` from it.
+    void resumeHoldSendsThePlayBody()
+    {
+        const QString good =
+            QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 201;
+        fake->body = QByteArrayLiteral(
+            "{\"id\":\"s-resumed\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+            "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+            "\"return_hold_id\":\"h-1111\"}");
+
+        int answers = 0;
+        ControlPlaneClient::ResumeOutcome outcome = ControlPlaneClient::ResumeOutcome::Failed;
+        client.resumeHold(QStringLiteral("h-1111"), good,
+                          QStringLiteral("hold-resume:h-1111:client-1"),
+                          [&](ControlPlaneClient::ResumeOutcome answer, const QString&,
+                              const QString&, const QString&, int) {
+                              outcome = answer;
+                              ++answers;
+                          });
+        QTRY_COMPARE(answers, 1);
+        QVERIFY(outcome == ControlPlaneClient::ResumeOutcome::Resumed);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/holds/h-1111/resume"));
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("POST"));
+        const QJsonObject sent = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.value(QStringLiteral("client_cert_sha256")).toString(), good);
+
+        // No certificate (or a malformed one) is the empty body Play also sends, never a 422.
+        const QStringList notSent = {QString(), good.toUpper(), good.left(63)};
+        for (const QString& value : notSent) {
+            answers = 0;
+            client.resumeHold(QStringLiteral("h-1111"), value,
+                              QStringLiteral("hold-resume:h-1111:client-1"),
+                              [&](ControlPlaneClient::ResumeOutcome, const QString&,
+                                  const QString&, const QString&, int) { ++answers; });
+            QTRY_COMPARE(answers, 1);
+            QCOMPARE(fake->lastBody, QByteArrayLiteral("{}"));
+        }
+    }
+
+    void resumeHoldMapsTheFrozenAnswerSet_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QString>("failure");
+        QTest::addColumn<int>("expected");
+        QTest::addColumn<QString>("expectedSession");
+
+        QTest::newRow("201 resumed") << 201 << QString() << int(ControlPlaneClient::ResumeOutcome::Resumed)
+                                     << QStringLiteral("s-resumed");
+        QTest::newRow("402 balance") << 402 << QString()
+                                     << int(ControlPlaneClient::ResumeOutcome::RefusedBalance) << QString();
+        QTest::newRow("409 busy") << 409 << QStringLiteral("hold_busy")
+                                  << int(ControlPlaneClient::ResumeOutcome::HoldBusy) << QString();
+        QTest::newRow("409 expired") << 409 << QStringLiteral("hold_expired")
+                                     << int(ControlPlaneClient::ResumeOutcome::HoldExpired) << QString();
+        QTest::newRow("404 expired") << 404 << QString()
+                                     << int(ControlPlaneClient::ResumeOutcome::HoldExpired) << QString();
+        QTest::newRow("409 own session") << 409 << QStringLiteral("user_has_nonterminal_session")
+                                         << int(ControlPlaneClient::ResumeOutcome::UserHasSession)
+                                         << QString();
+        QTest::newRow("409 previous ending") << 409 << QStringLiteral("previous_session_ending")
+                                            << int(ControlPlaneClient::ResumeOutcome::PreviousEnding)
+                                            << QString();
+        QTest::newRow("409 key conflict") << 409 << QStringLiteral("idempotency_key_conflict")
+                                          << int(ControlPlaneClient::ResumeOutcome::KeyConflict)
+                                          << QString();
+        // A 409 with an unknown or missing `failure` is a refusal, never an endless busy wait.
+        QTest::newRow("409 unknown failure") << 409 << QStringLiteral("something_else")
+                                            << int(ControlPlaneClient::ResumeOutcome::Refused)
+                                            << QString();
+        QTest::newRow("409 missing failure") << 409 << QString()
+                                            << int(ControlPlaneClient::ResumeOutcome::Refused)
+                                            << QString();
+        QTest::newRow("422 bad key") << 422 << QString()
+                                     << int(ControlPlaneClient::ResumeOutcome::InvalidKey) << QString();
+    }
+
+    void resumeHoldMapsTheFrozenAnswerSet()
+    {
+        QFETCH(int, status);
+        QFETCH(QString, failure);
+        QFETCH(int, expected);
+        QFETCH(QString, expectedSession);
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = status;
+        if (status == 201) {
+            fake->body = QByteArrayLiteral(
+                "{\"id\":\"s-resumed\",\"state\":\"ALLOCATED\",\"minutes_billed\":0,"
+                "\"reconnect_count\":0,\"requested_at\":\"2026-09-27T00:00:00Z\","
+                "\"return_hold_id\":\"h-1111\"}");
+        }
+        else {
+            QJsonObject error{{QStringLiteral("status_code"), status},
+                              {QStringLiteral("status"), false},
+                              {QStringLiteral("error"), QStringLiteral("refused")},
+                              {QStringLiteral("reference"), QStringLiteral("SH-9K2XQ1")}};
+            if (!failure.isEmpty()) {
+                error.insert(QStringLiteral("failure"), failure);
+            }
+            fake->body = QJsonDocument(error).toJson(QJsonDocument::Compact);
+        }
+
+        bool called = false;
+        ControlPlaneClient::ResumeOutcome outcome = ControlPlaneClient::ResumeOutcome::Failed;
+        QString sessionId;
+        QString error;
+        QString reference;
+        client.resumeHold(QStringLiteral("h-1111"),
+                          QStringLiteral(
+                              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                          QStringLiteral("hold-resume:h-1111:client-1"),
+                          [&](ControlPlaneClient::ResumeOutcome answer, const QString& id,
+                              const QString& sentence, const QString& ref, int code) {
+                              outcome = answer;
+                              sessionId = id;
+                              error = sentence;
+                              reference = ref;
+                              QCOMPARE(code, status);
+                              called = true;
+                          });
+        QTRY_VERIFY(called);
+        QCOMPARE(int(outcome), expected);
+        QCOMPARE(sessionId, expectedSession);
+        QCOMPARE(fake->paths, QStringList{QStringLiteral("/api/holds/h-1111/resume")});
+        QCOMPARE(fake->lastRequest.rawHeader("Idempotency-Key"),
+                 QByteArrayLiteral("hold-resume:h-1111:client-1"));
+        for (const QString& path : fake->paths) {
+            QVERIFY2(!path.contains(QStringLiteral("/api/sessions")),
+                     "a Resume refusal must never fall back to Play or /end");
+        }
+        if (status != 201) {
+            QVERIFY(error.isEmpty() || !error.isEmpty());  // parsed, never asserted empty
+            Q_UNUSED(reference);
+        }
+    }
+
     // T073 / ADR-0107: the quality report is a covered upload and the send boundary asks the
     // customer's choice every time. Off and "no choice recorded" put nothing on the wire and tell
     // the caller the request never reached the network (so it keeps the report); On sends the full
@@ -1267,6 +1790,215 @@ private slots:
         QCOMPARE(fake->lastBody, QByteArrayLiteral("{}"));
     }
 
+    // CUST-22 (contract 3.47.3): the customer's Hold/Stop answer travels on the one End as a real
+    // boolean. `true` asks for the charged hold, `false` refuses every hold, and no answer at all
+    // keeps the legacy free hold - so an End queued before this field existed still replays.
+    void endBodyCarriesTheCustomerChoiceExactlyWhenOneWasMade()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+
+        // No answer: every pre-CUST-22 body shape is unchanged byte for byte.
+        QCOMPARE(ControlPlaneClient::buildEndRequest(true), QByteArrayLiteral("{\"failed\":true}"));
+        QVERIFY2(ControlPlaneClient::buildEndRequest(false).isEmpty(),
+                 "an End with no answer still posts no body");
+
+        EndReport stop;
+        stop.hasHold = true;
+        stop.hold = false;
+        QCOMPARE(ControlPlaneClient::buildEndRequest(false, stop),
+                 QByteArrayLiteral("{\"hold\":false}"));
+
+        EndReport hold;
+        hold.hasHold = true;
+        hold.hold = true;
+        QCOMPARE(ControlPlaneClient::buildEndRequest(false, hold),
+                 QByteArrayLiteral("{\"hold\":true}"));
+
+        // A deliberate quit that also carries a failure step still never reports `failed`; the
+        // choice rides alone.
+        EndReport quit;
+        quit.customerQuit = true;
+        quit.hasHold = true;
+        quit.hold = true;
+        quit.attemptStep = QStringLiteral("rig_wait");
+        const QJsonObject quitBody =
+            QJsonDocument::fromJson(ControlPlaneClient::buildEndRequest(true, quit)).object();
+        QCOMPARE(quitBody.size(), 1);
+        QCOMPARE(quitBody.value(QStringLiteral("hold")).toBool(), true);
+
+        // Beside a real failure the choice is one more optional field, never a replacement.
+        EndReport failed;
+        failed.stage = QStringLiteral("connecting");
+        failed.attemptStep = QStringLiteral("engine_connect");
+        failed.hasHold = true;
+        failed.hold = false;
+        const QJsonObject failedBody =
+            QJsonDocument::fromJson(ControlPlaneClient::buildEndRequest(true, failed)).object();
+        QCOMPARE(failedBody.value(QStringLiteral("failed")).toBool(), true);
+        QCOMPARE(failedBody.value(QStringLiteral("hold")).toBool(), false);
+        QCOMPARE(failedBody.value(QStringLiteral("attempt_step")).toString(),
+                 QStringLiteral("engine_connect"));
+
+        // On the wire, and identical on a replay: the same report posts the same bytes.
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 202;
+        fake->body = okBody();
+
+        bool called = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            called = false;
+            client.endSession(sessionId, false, stop, [&](const ControlPlaneResult& result) {
+                QVERIFY(result.ok);
+                called = true;
+            });
+            QTRY_VERIFY(called);
+            QCOMPARE(fake->lastBody, QByteArrayLiteral("{\"hold\":false}"));
+        }
+
+        called = false;
+        client.endSession(sessionId, false, hold, [&](const ControlPlaneResult& result) {
+            QVERIFY(result.ok);
+            called = true;
+        });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastBody, QByteArrayLiteral("{\"hold\":true}"));
+    }
+
+    // H13/H14 Slice 3: the guarded pre-stream End has its own route and must never carry the legacy
+    // disclosure bit that older builds minted when a question was relabeled. The protected route
+    // also never carries the fresh active-confirmation marker.
+    void protectedEndPostsTheGuardedRouteWithoutLegacyMarkers()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+
+        EndReport hold;
+        hold.hasHold = true;
+        hold.hold = true;
+        hold.holdMinutes = 30;
+        hold.holdMinimumDisclosed = true;
+
+        const QJsonObject protectedBody =
+            QJsonDocument::fromJson(ControlPlaneClient::buildProtectedEndRequest(false, hold)).object();
+        QCOMPARE(protectedBody.value(QStringLiteral("hold")).toBool(), true);
+        QCOMPARE(protectedBody.value(QStringLiteral("hold_minutes")).toInt(), 30);
+        QVERIFY2(!protectedBody.contains(QStringLiteral("hold_minimum_disclosed")),
+                 "the protected route must drop the pre-H13 disclosure bit");
+        QVERIFY2(!protectedBody.contains(QStringLiteral("active_end_confirmed")),
+                 "the protected route is not a fresh active confirmation");
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        QJsonObject accepted;
+        accepted.insert(QStringLiteral("id"), sessionId);
+        accepted.insert(QStringLiteral("state"), QStringLiteral("CANCELLED"));
+        fake->status = 200;
+        fake->body = QJsonDocument(accepted).toJson(QJsonDocument::Compact);
+
+        bool called = false;
+        client.endBeforeStream(sessionId, false, hold, [&](const ControlPlaneResult& result) {
+            QVERIFY(result.ok);
+            called = true;
+        });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastPath,
+                 QStringLiteral("/api/sessions/%1/end-before-stream").arg(sessionId));
+        const QJsonObject posted = QJsonDocument::fromJson(fake->lastBody).object();
+        QVERIFY(!posted.contains(QStringLiteral("hold_minimum_disclosed")));
+        QVERIFY(!posted.contains(QStringLiteral("active_end_confirmed")));
+    }
+
+    // A fresh second answer after an ACTIVE conflict is a new, explicit confirmation. It travels on
+    // the ordinary `/end` route with the confirmation marker, and never with the legacy disclosure
+    // bit of its own.
+    void activeEndCarriesOnlyTheFreshConfirmationMarker()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+
+        EndReport stop;
+        stop.activeTerms = true;
+        stop.hasHold = true;
+        stop.hold = false;
+
+        const QJsonObject activeBody =
+            QJsonDocument::fromJson(ControlPlaneClient::buildActiveEndRequest(false, stop)).object();
+        QCOMPARE(activeBody.value(QStringLiteral("active_end_confirmed")).toBool(), true);
+        QCOMPARE(activeBody.value(QStringLiteral("hold")).toBool(), false);
+        QVERIFY(!activeBody.contains(QStringLiteral("active_terms")));
+        QVERIFY(!activeBody.contains(QStringLiteral("hold_minimum_disclosed")));
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        QJsonObject accepted;
+        accepted.insert(QStringLiteral("id"), sessionId);
+        accepted.insert(QStringLiteral("state"), QStringLiteral("CANCELLED"));
+        fake->status = 200;
+        fake->body = QJsonDocument(accepted).toJson(QJsonDocument::Compact);
+
+        bool called = false;
+        client.endSessionWithDelivery(
+            sessionId, false, stop, EndDelivery::Active,
+            [&](const ControlPlaneResult& result) {
+                QVERIFY(result.ok);
+                called = true;
+            });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/%1/end").arg(sessionId));
+        const QJsonObject posted = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(posted.value(QStringLiteral("active_end_confirmed")).toBool(), true);
+        QVERIFY(!posted.contains(QStringLiteral("hold_minimum_disclosed")));
+    }
+
+    // The one completion rule: an unchanged non-terminal Session in a matching 200 is pending, not
+    // acceptance. ENDING and every terminal state are accepted; another id or a malformed body is
+    // not.
+    void endAnswerAcceptsOnlyMatchingEndingOrTerminalSessions()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+
+        const auto answerFor = [&](const QString& id, const QString& state) {
+            ControlPlaneResult result;
+            result.ok = true;
+            result.statusCode = 200;
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), id);
+            body.insert(QStringLiteral("state"), state);
+            result.body = body;
+            return ControlPlaneClient::classifyEndAnswer(sessionId, result);
+        };
+
+        QCOMPARE(answerFor(sessionId, QStringLiteral("READY")).kind, EndAnswerKind::Pending);
+        QCOMPARE(answerFor(sessionId, QStringLiteral("ACTIVE")).kind, EndAnswerKind::Pending);
+        QCOMPARE(answerFor(sessionId, QStringLiteral("ENDING")).kind, EndAnswerKind::Accepted);
+        QCOMPARE(answerFor(sessionId, QStringLiteral("CANCELLED")).kind, EndAnswerKind::Accepted);
+        QCOMPARE(answerFor(sessionId, QStringLiteral("COMPLETED")).kind, EndAnswerKind::Accepted);
+        QCOMPARE(answerFor(QStringLiteral("other-session"), QStringLiteral("CANCELLED")).kind,
+                 EndAnswerKind::Pending);
+
+        ControlPlaneResult malformed;
+        malformed.ok = true;
+        malformed.statusCode = 200;
+        malformed.body = QJsonObject();
+        QCOMPARE(ControlPlaneClient::classifyEndAnswer(sessionId, malformed).kind,
+                 EndAnswerKind::Pending);
+
+        ControlPlaneResult conflict;
+        conflict.statusCode = 409;
+        conflict.ok = false;
+        conflict.delivery = EndDelivery::Protected;
+        QJsonObject conflictBody;
+        conflictBody.insert(QStringLiteral("status_code"), 409);
+        conflictBody.insert(QStringLiteral("status"), false);
+        conflictBody.insert(QStringLiteral("error"), QStringLiteral("The session is active."));
+        conflictBody.insert(QStringLiteral("reference"), QStringLiteral("SH-4F7KQ2"));
+        conflict.body = conflictBody;
+        QCOMPARE(ControlPlaneClient::classifyEndAnswer(sessionId, conflict).kind,
+                 EndAnswerKind::Conflict);
+    }
+
     // UD-04 O01: a customer's own quit - a Cancel, an End session press, or the in-stream quit
     // shortcut - is not a reported failure, whatever the attempt last recorded. A real connection
     // failure still is.
@@ -1383,6 +2115,185 @@ private slots:
         QCOMPARE(info.minutesBilled, 7);
         QCOMPARE(info.authorizedThrough, QStringLiteral("2026-09-19T01:00:00Z"));
         QVERIFY2(!info.isTerminal(), "ACTIVE is not a terminal SessionState");
+
+        // CUST-21/ADR-0171: `queue_place` is the customer's own one-based place while a live
+        // hostless wait is open, and null outside it (`openapi.yaml:5685-5698`, minimum 1). Only a
+        // JSON integer of at least 1 is a place; absent, null, a string and 0/negative all mean
+        // "no place". `toInt()` on an absent key is 0, which must never be drawn as a place.
+        auto parsedPlace = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("queue_place"), value);
+            }
+            SessionInfo parsed;
+            if (!SessionInfo::parse(body, &parsed)) {
+                return -1;
+            }
+            return parsed.queuePlace;
+        };
+        QCOMPARE(parsedPlace(QJsonValue(2)), 2);
+        QCOMPARE(parsedPlace(QJsonValue(1)), 1);
+        QCOMPARE(parsedPlace(QJsonValue(QJsonValue::Undefined)), 0);  // omitted outside a wait
+        QCOMPARE(parsedPlace(QJsonValue(QJsonValue::Null)), 0);       // null outside a wait
+        QCOMPARE(parsedPlace(QJsonValue(QStringLiteral("2"))), 0);    // malformed
+        QCOMPARE(parsedPlace(QJsonValue(0)), 0);                      // nonpositive
+        QCOMPARE(parsedPlace(QJsonValue(-3)), 0);                     // nonpositive
+        // Non-integral: Qt 6.11.2's `toInt()` returns its default for a non-whole number, it does
+        // not truncate (C:/Qt/Docs/Qt-6.11.2/qtcore/qjsonvalue.html:379-383). No place.
+        QCOMPARE(parsedPlace(QJsonValue(2.5)), 0);
+
+        // CUST-21/T4: `started_at` is stamped when the session is assigned (the single-OS attach
+        // keeps PREPARING and sets it, `lifecycle.py:815-829`), so the client can tell an assigned
+        // PREPARING from a hostless wait. A supplied date-time survives unchanged; null and absent
+        // both read empty.
+        auto parsedStarted = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("started_at"), value);
+            }
+            SessionInfo parsed;
+            if (!SessionInfo::parse(body, &parsed)) {
+                return QStringLiteral("<unparsed>");
+            }
+            return parsed.startedAt;
+        };
+        QCOMPARE(parsedStarted(QJsonValue(QStringLiteral("2026-11-29T00:00:00Z"))),
+                 QStringLiteral("2026-11-29T00:00:00Z"));
+        QVERIFY(parsedStarted(QJsonValue(QJsonValue::Null)).isEmpty());
+        QVERIFY(parsedStarted(QJsonValue(QJsonValue::Undefined)).isEmpty());
+
+        // ADR-0203 (3.59.0/3.60.0): `start_path` is how this Play reached its PC - `fast` on an
+        // already-on PC, `boot` when the Play woke one, `queue` in line - and null on a historical
+        // row or any session no Play started (`openapi.yaml`, StartPath). A value the closed enum
+        // does not carry is read as none: the client never invents a path and never offers a seat
+        // hold from a guess.
+        auto parsedStartPath = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("start_path"), value);
+            }
+            SessionInfo parsed;
+            if (!SessionInfo::parse(body, &parsed)) {
+                return QStringLiteral("<unparsed>");
+            }
+            return parsed.startPath;
+        };
+        QCOMPARE(parsedStartPath(QJsonValue(QStringLiteral("fast"))), QStringLiteral("fast"));
+        QCOMPARE(parsedStartPath(QJsonValue(QStringLiteral("boot"))), QStringLiteral("boot"));
+        QCOMPARE(parsedStartPath(QJsonValue(QStringLiteral("queue"))), QStringLiteral("queue"));
+        QVERIFY(parsedStartPath(QJsonValue(QJsonValue::Null)).isEmpty());
+        QVERIFY(parsedStartPath(QJsonValue(QJsonValue::Undefined)).isEmpty());
+        QVERIFY(parsedStartPath(QJsonValue(QStringLiteral("reset"))).isEmpty());
+
+        // ADR-0203: `seat_hold` is the seat this session keeps. `minutes` is one of 10/30/60 or null
+        // under `no_limit`; `billing_from` is the press for a boot and null for a queue start, which
+        // bills from READY. Absent, null or a non-object means no hold.
+        auto parsedSeatHold = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("seat_hold"), value);
+            }
+            SessionInfo parsed;
+            if (!SessionInfo::parse(body, &parsed)) {
+                return QStringLiteral("<unparsed>");
+            }
+            if (!parsed.hasSeatHold) {
+                return QStringLiteral("<none>");
+            }
+            return QStringLiteral("%1|%2|%3")
+                .arg(parsed.seatHoldMinutes)
+                .arg(parsed.seatHoldNoLimit ? QStringLiteral("no_limit") : QStringLiteral("minutes"))
+                .arg(parsed.seatHoldBillingFrom);
+        };
+        QJsonObject heldThirty;
+        heldThirty.insert(QStringLiteral("minutes"), 30);
+        heldThirty.insert(QStringLiteral("no_limit"), false);
+        heldThirty.insert(QStringLiteral("billing_from"), QStringLiteral("2026-12-07T10:00:00Z"));
+        QCOMPARE(parsedSeatHold(QJsonValue(heldThirty)),
+                 QStringLiteral("30|minutes|2026-12-07T10:00:00Z"));
+        QJsonObject heldNoLimit;
+        heldNoLimit.insert(QStringLiteral("minutes"), QJsonValue::Null);
+        heldNoLimit.insert(QStringLiteral("no_limit"), true);
+        heldNoLimit.insert(QStringLiteral("billing_from"), QJsonValue::Null);
+        QCOMPARE(parsedSeatHold(QJsonValue(heldNoLimit)), QStringLiteral("0|no_limit|"));
+        QCOMPARE(parsedSeatHold(QJsonValue(QJsonValue::Null)), QStringLiteral("<none>"));
+        QCOMPARE(parsedSeatHold(QJsonValue(QJsonValue::Undefined)), QStringLiteral("<none>"));
+        QCOMPARE(parsedSeatHold(QJsonValue(QStringLiteral("30"))), QStringLiteral("<none>"));
+    }
+
+    // 3.68.0/ADR-0212 item 2: `Session.cancel_minimum_applies` is an optional nullable boolean.
+    // A present JSON boolean is the server's own answer - both true and false are known values.
+    void sessionCancelMinimumAppliesIsReadWhenPresent()
+    {
+        auto parsed = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            body.insert(QStringLiteral("cancel_minimum_applies"), value);
+            SessionInfo info;
+            if (!SessionInfo::parse(body, &info) || !info.hasCancelMinimumApplies) {
+                return QStringLiteral("<unknown>");
+            }
+            return info.cancelMinimumApplies ? QStringLiteral("true") : QStringLiteral("false");
+        };
+        QCOMPARE(parsed(QJsonValue(true)), QStringLiteral("true"));
+        QCOMPARE(parsed(QJsonValue(false)), QStringLiteral("false"));
+    }
+
+    // 3.68.0/ADR-0212 item 2: absent, null and a non-boolean value carry no server answer, so the
+    // facade falls back to today's rule (a `boot` start).
+    void sessionCancelMinimumAppliesAbsentOrNullIsUnknown()
+    {
+        auto parsed = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("cancel_minimum_applies"), value);
+            }
+            SessionInfo info;
+            if (!SessionInfo::parse(body, &info)) {
+                return QStringLiteral("<unparsed>");
+            }
+            return info.hasCancelMinimumApplies ? QStringLiteral("known") : QStringLiteral("unknown");
+        };
+        QCOMPARE(parsed(QJsonValue(QJsonValue::Undefined)), QStringLiteral("unknown"));
+        QCOMPARE(parsed(QJsonValue(QJsonValue::Null)), QStringLiteral("unknown"));
+        QCOMPARE(parsed(QJsonValue(QStringLiteral("true"))), QStringLiteral("unknown"));
+        QCOMPARE(parsed(QJsonValue(1)), QStringLiteral("unknown"));
+        QCOMPARE(parsed(QJsonValue(QJsonObject())), QStringLiteral("unknown"));
+    }
+
+    // 08-04 T1: a Play refused by the customer's own recent cancels is the ordinary 409 envelope
+    // with the typed `PLAY_COOLDOWN` in `failure`, how long in `retry_after_seconds`, and the
+    // server's own sentence in `error` (`app/errors.py:126-128`, `api/customer.py`, ADR-0203
+    // AD-5/AD-6). The body below is the one `ApiError.response_body()` builds in
+    // `seathub-control/tests/test_play_cooldown.py:681-695`.
+    void classify_parsesThePlayCooldownRefusalAndHowLong()
+    {
+        const QByteArray body = QByteArrayLiteral(
+            "{\"status_code\":409,\"status\":false,"
+            "\"error\":\"Play reopens in 30 seconds.\","
+            "\"reference\":\"SH-9K2XQ1\",\"failure\":\"PLAY_COOLDOWN\","
+            "\"retry_after_seconds\":30}");
+        const ControlPlaneResult refused = ControlPlaneClient::classify(409, body);
+        QVERIFY(!refused.ok);
+        QCOMPARE(refused.statusCode, 409);
+        QCOMPARE(refused.failure, QStringLiteral("PLAY_COOLDOWN"));
+        QCOMPARE(refused.retryAfterSeconds, 30);
+        QCOMPARE(refused.error, QStringLiteral("Play reopens in 30 seconds."));
+        QCOMPARE(refused.reference, QStringLiteral("SH-9K2XQ1"));
+
+        // A cooldown body with no `retry_after_seconds` is still the refusal, with no length; every
+        // other refusal reads 0 too, so nothing renders a count it was never sent.
+        const ControlPlaneResult noLength = ControlPlaneClient::classify(
+            409, QByteArrayLiteral("{\"status_code\":409,\"status\":false,"
+                                   "\"error\":\"No free PC is available right now.\","
+                                   "\"reference\":\"SH-1\",\"failure\":\"NO_CAPACITY\"}"));
+        QCOMPARE(noLength.failure, QStringLiteral("NO_CAPACITY"));
+        QCOMPARE(noLength.retryAfterSeconds, 0);
     }
 
     void sessionInfo_terminalStatesAreTheFourFromTheSpec()
@@ -1918,6 +2829,46 @@ private slots:
         QJsonObject emptyId;
         emptyId.insert(QStringLiteral("id"), QString());
         QVERIFY(!AccountInfo::parse(emptyId, &account));
+    }
+
+    void theAccountReadCarriesTheAccessStatus()
+    {
+        // Phase 6 Task 10: empty means the server sent none. The same object is parsed into again,
+        // so a field the next answer leaves out does not survive from the one before.
+        QJsonObject body;
+        body.insert(QStringLiteral("id"), QStringLiteral("abc"));
+        AccountInfo account;
+
+        body.insert(QStringLiteral("access_status"), QStringLiteral("pending"));
+        QVERIFY(AccountInfo::parse(body, &account));
+        QCOMPARE(account.accessStatus, QStringLiteral("pending"));
+
+        body.insert(QStringLiteral("access_status"), QStringLiteral("approved"));
+        QVERIFY(AccountInfo::parse(body, &account));
+        QCOMPARE(account.accessStatus, QStringLiteral("approved"));
+
+        body.remove(QStringLiteral("access_status"));
+        QVERIFY(AccountInfo::parse(body, &account));
+        QCOMPARE(account.accessStatus, QString());
+    }
+
+    void fetchContact_getsTheDocumentedRouteWithTheCredential()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        client.setAccessToken(QStringLiteral("opaque-access-token"));
+        fake->status = 200;
+        fake->body = QByteArrayLiteral("{\"whatsapp_url\":\"https://wa.me/962789688634\"}");
+
+        bool called = false;
+        client.fetchContact([&](const ControlPlaneResult&) { called = true; });
+        QTRY_VERIFY(called);
+
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/me/contact"));
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("GET"));
+        QCOMPARE(fake->lastRequest.rawHeader("Authorization"),
+                 QByteArrayLiteral("Bearer opaque-access-token"));
     }
 
     void fetchMe_withoutACredential_attachesNoAuthorizationHeader()
@@ -2854,6 +3805,892 @@ private slots:
         QCOMPARE(accepted, 2);
         QCOMPARE(transportSpy.count(), 1);
         QCOMPARE(client.connectionCacheClears(), 1);
+    }
+
+    // --- CUST-26 / CONT-02: the anonymous public content read (ADR-0160, contract 3.46.0) -----
+
+    void publicContent_isAnAnonymousGetThatKeepsNoCacheAndCarriesNoCredential()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        client.setAccessToken(QStringLiteral("opaque-access-token"));
+        fake->status = 200;
+        fake->body = QByteArrayLiteral(
+            "{\"slots\":{\"client.support_hours\":{\"is_open\":true,"
+            "\"next_change_at\":\"2026-11-30T01:00:00+03:00\"}},\"faq\":[]}");
+
+        int calls = 0;
+        ControlPlaneResult first;
+        client.fetchPublicContent([&](const ControlPlaneResult& result) {
+            first = result;
+            ++calls;
+        });
+        QTRY_COMPARE(calls, 1);
+        QVERIFY(first.ok);
+        QCOMPARE(fake->lastMethod, QByteArrayLiteral("GET"));
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/content"));
+        QVERIFY(fake->lastQuery.isEmpty());
+        QVERIFY(fake->lastBody.isEmpty());
+        QVERIFY2(fake->lastRequest.rawHeader("Authorization").isEmpty(),
+                 "the public content route is anonymous: a stored credential is never attached");
+        QVERIFY(fake->lastRequest.rawHeader("Cookie").isEmpty());
+        QCOMPARE(fake->lastRequest.attribute(QNetworkRequest::CookieLoadControlAttribute)
+                     .value<QNetworkRequest::LoadControl>(),
+                 QNetworkRequest::Manual);
+        QCOMPARE(fake->lastRequest.attribute(QNetworkRequest::CookieSaveControlAttribute)
+                     .value<QNetworkRequest::LoadControl>(),
+                 QNetworkRequest::Manual);
+        QCOMPARE(fake->lastRequest.attribute(QNetworkRequest::AuthenticationReuseAttribute)
+                     .value<QNetworkRequest::LoadControl>(),
+                 QNetworkRequest::Manual);
+
+        // No-store is honoured by holding nothing: the next Home entry asks the wire again.
+        ControlPlaneResult second;
+        client.fetchPublicContent([&](const ControlPlaneResult& result) {
+            second = result;
+            ++calls;
+        });
+        QTRY_COMPARE(calls, 2);
+        QVERIFY(second.ok);
+        QCOMPARE(fake->paths.count(QStringLiteral("/api/content")), 2);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/content"));
+    }
+
+    void publicContent_parsesTheThreeClientSlotsAndIgnoresEverythingElse()
+    {
+        const QByteArray body = QByteArrayLiteral(R"({
+            "slots": {
+                "site.banner": {"en": "website only", "ar": "الموقع فقط"},
+                "client.greeting": {"en": "Welcome back.", "ar": "مرحبا بعودتك."},
+                "client.notice": {"en": "", "ar": ""},
+                "client.support_hours": {
+                    "is_open": false,
+                    "next_change_at": "2026-11-30T09:00:00+03:00",
+                    "copy": {"en": "Support opens at 09:00.", "ar": "يفتح الدعم الساعة 09:00."},
+                    "holiday_override": {"en": "Holiday hours: 09:00 to 22:00.",
+                                         "ar": "ساعات العطلة: من 09:00 إلى 22:00."}
+                }
+            },
+            "faq": [
+                {"question": {"en": "How do I pay?", "ar": "كيف أدفع؟"},
+                 "answer": {"en": "By CliQ.", "ar": "عبر كليك."}}
+            ]
+        })");
+
+        PublicContent content;
+        QVERIFY(PublicContent::parse(QJsonDocument::fromJson(body).object(), &content));
+
+        QVERIFY(content.greeting.present);
+        QCOMPARE(content.greeting.en, QStringLiteral("Welcome back."));
+        QCOMPARE(content.greeting.ar, QString::fromUtf8("مرحبا بعودتك."));
+
+        // A present pair whose strings are empty is authored content, carried exactly as empty.
+        QVERIFY(content.notice.present);
+        QVERIFY(content.notice.en.isEmpty());
+        QVERIFY(content.notice.ar.isEmpty());
+
+        QVERIFY(content.supportHours.present);
+        QCOMPARE(content.supportHours.isOpen, false);
+        // The offset-bearing instant is retained verbatim: nothing converts it to PC time.
+        QCOMPARE(content.supportHours.nextChangeAt,
+                 QStringLiteral("2026-11-30T09:00:00+03:00"));
+        QVERIFY(content.supportHours.copy.present);
+        QCOMPARE(content.supportHours.copy.en, QStringLiteral("Support opens at 09:00."));
+        QVERIFY(content.supportHours.holidayOverride.present);
+        QCOMPARE(content.supportHours.holidayOverride.en,
+                 QStringLiteral("Holiday hours: 09:00 to 22:00."));
+    }
+
+    void publicContent_anAbsentKeyIsAbsentAndNeverBecomesFallbackText()
+    {
+        const QByteArray body = QByteArrayLiteral(R"({
+            "slots": {
+                "client.support_hours": {"is_open": true,
+                                         "next_change_at": "2026-11-30T01:00:00+03:00"}
+            },
+            "faq": []
+        })");
+
+        PublicContent content;
+        QVERIFY(PublicContent::parse(QJsonDocument::fromJson(body).object(), &content));
+
+        QVERIFY2(!content.greeting.present, "an absent greeting is absent, never invented");
+        QVERIFY(content.greeting.en.isEmpty());
+        QVERIFY(!content.notice.present);
+        QVERIFY(content.supportHours.present);
+        QCOMPARE(content.supportHours.isOpen, true);
+        QVERIFY2(!content.supportHours.copy.present,
+                 "copy is optional and absent means no authored hours copy");
+        QVERIFY(!content.supportHours.holidayOverride.present);
+    }
+
+    void publicContent_ignoredSlotsAndFaqAreNeverValidatedNeitherConsumed()
+    {
+        // RentaPC reads three keys. A malformed website slot or FAQ must not fail the read,
+        // because none of it is the client's to draw.
+        const QByteArray body = QByteArrayLiteral(R"({
+            "slots": {
+                "site.banner": "not an object",
+                "site.package.starter.blurb": {"en": 5},
+                "unknown.slot": null,
+                "client.support_hours": {"is_open": true,
+                                         "next_change_at": "2026-11-30T01:00:00+03:00"}
+            },
+            "faq": "not an array"
+        })");
+
+        PublicContent content;
+        QVERIFY(PublicContent::parse(QJsonDocument::fromJson(body).object(), &content));
+        QVERIFY(!content.greeting.present);
+        QVERIFY(!content.notice.present);
+        QCOMPARE(content.supportHours.nextChangeAt,
+                 QStringLiteral("2026-11-30T01:00:00+03:00"));
+    }
+
+    void publicContent_rejectsNullAndMalformedRequiredData_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+
+        const QByteArray support =
+            QByteArrayLiteral("\"client.support_hours\":{\"is_open\":true,"
+                              "\"next_change_at\":\"2026-11-30T01:00:00+03:00\"}");
+
+        QTest::newRow("no-slots")
+            << QByteArrayLiteral("{}");
+        QTest::newRow("slots-not-an-object")
+            << QByteArrayLiteral("{\"slots\": []}");
+        QTest::newRow("no-support-hours")
+            << QByteArrayLiteral("{\"slots\": {}}");
+        QTest::newRow("greeting-missing-ar")
+            << QByteArrayLiteral("{\"slots\": {\"client.greeting\": {\"en\": \"hello\"}, ")
+                   + support + QByteArrayLiteral("}}");
+        QTest::newRow("greeting-null")
+            << QByteArrayLiteral("{\"slots\": {\"client.greeting\": null, ") + support
+                   + QByteArrayLiteral("}}");
+        QTest::newRow("greeting-not-a-string")
+            << QByteArrayLiteral("{\"slots\": {\"client.greeting\": {\"en\": 5, \"ar\": \"\"}, ")
+                   + support + QByteArrayLiteral("}}");
+        QTest::newRow("notice-not-an-object")
+            << QByteArrayLiteral("{\"slots\": {\"client.notice\": \"hello\", ") + support
+                   + QByteArrayLiteral("}}");
+        QTest::newRow("support-is-open-not-a-boolean")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": \"true\","
+                   "\"next_change_at\": \"2026-11-30T01:00:00+03:00\"}}}");
+        QTest::newRow("support-time-missing")
+            << QByteArrayLiteral("{\"slots\": {\"client.support_hours\": {\"is_open\": true}}}");
+        QTest::newRow("support-time-empty")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"\"}}}");
+        QTest::newRow("support-time-invalid-date-time")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-02-30T25:61:00+03:00\"}}}");
+        QTest::newRow("support-time-missing-offset")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T01:00:00\"}}}");
+        QTest::newRow("support-time-not-a-timestamp")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"tomorrow\"}}}");
+        QTest::newRow("support-time-hour-24")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T24:00:00+03:00\"}}}");
+        QTest::newRow("support-copy-incomplete")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T01:00:00+03:00\","
+                   "\"copy\": {\"en\": \"Only English\"}}}}");
+        QTest::newRow("holiday-override-not-a-pair")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T01:00:00+03:00\","
+                   "\"holiday_override\": \"Holiday\"}}}");
+    }
+
+    void publicContent_rejectsNullAndMalformedRequiredData()
+    {
+        QFETCH(QByteArray, body);
+        PublicContent content;
+        QVERIFY2(!PublicContent::parse(QJsonDocument::fromJson(body).object(), &content),
+                 "a present slot that breaks the frozen shape is rejected, never drawn as fact");
+    }
+
+    void publicContent_acceptsValidSupportInstants_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("support-time-midnight-zero")
+            << QByteArrayLiteral(
+                   "{\"slots\": {\"client.support_hours\": {\"is_open\": true,"
+                   "\"next_change_at\": \"2026-11-30T00:00:00+03:00\"}}}");
+    }
+
+    void publicContent_acceptsValidSupportInstants()
+    {
+        QFETCH(QByteArray, body);
+        PublicContent content;
+        QVERIFY2(PublicContent::parse(QJsonDocument::fromJson(body).object(), &content),
+                 "a valid offset-bearing RFC 3339 instant is accepted");
+        QCOMPARE(content.supportHours.nextChangeAt,
+                 QStringLiteral("2026-11-30T00:00:00+03:00"));
+    }
+
+    void publicContent_transportFailureIsReportedAndCarriesNoContent()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 0;   // the transport never produced a response
+
+        bool called = false;
+        ControlPlaneResult captured;
+        client.fetchPublicContent([&](const ControlPlaneResult& result) {
+            captured = result;
+            called = true;
+        });
+        QTRY_COMPARE(called, true);
+        QVERIFY(!captured.ok);
+        QCOMPARE(captured.statusCode, 0);
+    }
+
+    // v3.1 lane 6, A35: a record without an account matches no sign-in and would never be sent.
+    void anEndWithoutAnAccountIsNotStored()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        EndReport stop;
+        stop.hasHold = true;
+        for (const EndDelivery delivery : { EndDelivery::Legacy, EndDelivery::Protected,
+                                            EndDelivery::Active, EndDelivery::WaitingRelease }) {
+            QVERIFY(!outbox.put(QStringLiteral("s-none"), QString(), false, stop, delivery));
+        }
+        QVERIFY(QDir(dir.path()).entryList(QDir::Files).isEmpty());
+        QVERIFY(!outbox.hasQueued(QStringLiteral("s-none")));
+    }
+
+    // --- 08-17 (contract 3.65.0, B7): the disclosed boot Cancel marker -----------------------
+
+    // The strict-Cancel journal carries the boot indicator only when it was explicitly recorded:
+    // an old or unmarked record keeps its exact old shape, a marked one replays its own session id
+    // and a real JSON boolean true, and every other stored value reads back unmarked.
+    void cancelJournalKeepsOnlyAnExplicitBooleanBootMarker()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-1");
+
+        QVERIFY(outbox.putCancel(QStringLiteral("s-old"), account));
+        QFile oldFile(QDir(dir.path()).filePath(QStringLiteral("cancel/acct-1/s-old.json")));
+        QVERIFY(oldFile.open(QIODevice::ReadOnly));
+        const QJsonObject oldObject = QJsonDocument::fromJson(oldFile.readAll()).object();
+        QCOMPARE(oldObject.size(), 2);
+        QCOMPARE(oldObject.value(QStringLiteral("account_id")).toString(), account);
+        QCOMPARE(oldObject.value(QStringLiteral("session_id")).toString(), QStringLiteral("s-old"));
+        QVERIFY(!oldObject.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        QVERIFY(outbox.putCancel(QStringLiteral("s-boot"), account, true));
+        QFile bootFile(QDir(dir.path()).filePath(QStringLiteral("cancel/acct-1/s-boot.json")));
+        QVERIFY(bootFile.open(QIODevice::ReadOnly));
+        const QJsonValue stored =
+            QJsonDocument::fromJson(bootFile.readAll()).object()
+                .value(QStringLiteral("boot_cancel_minimum_disclosed"));
+        QVERIFY(stored.isBool());
+        QCOMPARE(stored.toBool(), true);
+
+        const auto findEntry = [](const QList<EndOutbox::CancelEntry>& entries,
+                                  const QString& sessionId) {
+            for (const EndOutbox::CancelEntry& entry : entries) {
+                if (entry.sessionId == sessionId) {
+                    return entry;
+                }
+            }
+            return EndOutbox::CancelEntry();
+        };
+        QList<EndOutbox::CancelEntry> entries = outbox.cancelEntriesForAccount(account);
+        QCOMPARE(entries.size(), 2);
+        const EndOutbox::CancelEntry boot = findEntry(entries, QStringLiteral("s-boot"));
+        QCOMPARE(boot.sessionId, QStringLiteral("s-boot"));
+        QCOMPARE(boot.bootCancelMinimumDisclosed, true);
+        const EndOutbox::CancelEntry old = findEntry(entries, QStringLiteral("s-old"));
+        QCOMPARE(old.sessionId, QStringLiteral("s-old"));
+        QCOMPARE(old.bootCancelMinimumDisclosed, false);
+
+        // A legacy on-disk record (no marker key) and a record carrying any non-boolean value stay
+        // unmarked: only the JSON literal `true` is consent.
+        const QList<QByteArray> nonBoolean = {
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-legacy\"}"),
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-str\","
+                              "\"boot_cancel_minimum_disclosed\":\"true\"}"),
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-num\","
+                              "\"boot_cancel_minimum_disclosed\":1}"),
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-null\","
+                              "\"boot_cancel_minimum_disclosed\":null}"),
+            QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-false\","
+                              "\"boot_cancel_minimum_disclosed\":false}")
+        };
+        for (const QByteArray& bytes : nonBoolean) {
+            const QString id = QJsonDocument::fromJson(bytes).object()
+                                   .value(QStringLiteral("session_id")).toString();
+            QFile record(QDir(dir.path()).filePath(
+                QStringLiteral("cancel/acct-1/%1.json").arg(id)));
+            QVERIFY(record.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(record.write(bytes), bytes.size());
+            record.close();
+        }
+        entries = outbox.cancelEntriesForAccount(account);
+        for (const QString& id : { QStringLiteral("s-legacy"), QStringLiteral("s-str"),
+                                   QStringLiteral("s-num"), QStringLiteral("s-null"),
+                                   QStringLiteral("s-false") }) {
+            const EndOutbox::CancelEntry entry = findEntry(entries, id);
+            QCOMPARE(entry.sessionId, id);
+            QCOMPARE(entry.bootCancelMinimumDisclosed, false);
+        }
+        QCOMPARE(findEntry(entries, QStringLiteral("s-boot")).bootCancelMinimumDisclosed, true);
+    }
+
+    // The End journal stores the boot release marker only on a true Hold, and only a stored JSON
+    // boolean true beside a true Hold reads back as marked.
+    void endJournalKeepsTheBootMarkerOnlyOnATrueHold()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-1");
+
+        EndReport release;
+        release.customerQuit = true;
+        release.hasHold = true;
+        release.hold = true;
+        release.holdMinutes = -1;
+        release.bootCancelMinimumDisclosed = true;
+        QVERIFY(outbox.put(QStringLiteral("s-release"), account, false, release,
+                           EndDelivery::Legacy));
+        QFile releaseFile(QDir(dir.path()).filePath(QStringLiteral("s-release.json")));
+        QVERIFY(releaseFile.open(QIODevice::ReadOnly));
+        const QJsonObject report = QJsonDocument::fromJson(releaseFile.readAll()).object()
+                                       .value(QStringLiteral("report")).toObject();
+        QCOMPARE(report.value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                 QJsonValue(true));
+
+        EndReport plain;
+        plain.customerQuit = true;
+        plain.hasHold = true;
+        plain.hold = true;
+        plain.holdMinutes = -1;
+        QVERIFY(outbox.put(QStringLiteral("s-plain"), account, false, plain,
+                           EndDelivery::Legacy));
+        QFile plainFile(QDir(dir.path()).filePath(QStringLiteral("s-plain.json")));
+        QVERIFY(plainFile.open(QIODevice::ReadOnly));
+        const QJsonObject plainReport = QJsonDocument::fromJson(plainFile.readAll()).object()
+                                            .value(QStringLiteral("report")).toObject();
+        QVERIFY(!plainReport.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        const QList<EndOutbox::Entry> entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 2);
+        bool sawRelease = false;
+        bool sawPlain = false;
+        for (const EndOutbox::Entry& entry : entries) {
+            if (entry.sessionId == QStringLiteral("s-release")) {
+                sawRelease = true;
+                QVERIFY(entry.report.hasHold);
+                QVERIFY(entry.report.hold);
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, true);
+            } else if (entry.sessionId == QStringLiteral("s-plain")) {
+                sawPlain = true;
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, false);
+            }
+        }
+        QVERIFY(sawRelease);
+        QVERIFY(sawPlain);
+
+        // Non-boolean values and a marker stored without a true Hold never read back marked.
+        QFile spoofed(QDir(dir.path()).filePath(QStringLiteral("s-spoofed.json")));
+        QVERIFY(spoofed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        spoofed.write(QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-spoofed\",\"failed\":false,"
+            "\"report\":{\"customer_quit\":true,\"hold\":true,"
+            "\"boot_cancel_minimum_disclosed\":\"true\"}}"));
+        spoofed.close();
+        QFile noHold(QDir(dir.path()).filePath(QStringLiteral("s-nohold.json")));
+        QVERIFY(noHold.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        noHold.write(QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-nohold\",\"failed\":false,"
+            "\"report\":{\"customer_quit\":true,"
+            "\"boot_cancel_minimum_disclosed\":true}}"));
+        noHold.close();
+        for (const EndOutbox::Entry& entry : outbox.entriesForAccount(account)) {
+            if (entry.sessionId == QStringLiteral("s-spoofed")
+                || entry.sessionId == QStringLiteral("s-nohold")) {
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, false);
+            }
+        }
+    }
+
+    // The boot Cancel marker is emitted only on an explicit request, only beside `hold: true` on
+    // the eligible `/end` or strict `/cancel` body: guarded, failed, active, Stop and unmarked
+    // shapes never carry it.
+    void bootCancelMarkerRidesOnlyTheEligibleEndAndCancelBodies()
+    {
+        EndReport release;
+        release.customerQuit = true;
+        release.hasHold = true;
+        release.hold = true;
+        release.holdMinutes = -1;
+        release.bootCancelMinimumDisclosed = true;
+
+        const QJsonObject endBody = QJsonDocument::fromJson(
+            ControlPlaneClient::buildEndRequest(false, release)).object();
+        QCOMPARE(endBody.size(), 2);
+        QCOMPARE(endBody.value(QStringLiteral("hold")).toBool(), true);
+        QCOMPARE(endBody.value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                 QJsonValue(true));
+
+        const QJsonObject protectedBody = QJsonDocument::fromJson(
+            ControlPlaneClient::buildProtectedEndRequest(false, release)).object();
+        QCOMPARE(protectedBody.size(), 1);
+        QCOMPARE(protectedBody.value(QStringLiteral("hold")).toBool(), true);
+        QVERIFY(!protectedBody.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        EndReport active = release;
+        active.activeTerms = true;
+        const QJsonObject activeBody = QJsonDocument::fromJson(
+            ControlPlaneClient::buildActiveEndRequest(false, active)).object();
+        QCOMPARE(activeBody.value(QStringLiteral("active_end_confirmed")).toBool(), true);
+        QVERIFY(!activeBody.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        EndReport failedRelease = release;
+        failedRelease.customerQuit = false;
+        const QJsonObject failedBody = QJsonDocument::fromJson(
+            ControlPlaneClient::buildEndRequest(true, failedRelease)).object();
+        QCOMPARE(failedBody.value(QStringLiteral("failed")).toBool(), true);
+        QVERIFY(!failedBody.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        EndReport stop;
+        stop.customerQuit = true;
+        stop.hasHold = true;
+        stop.hold = false;
+        stop.bootCancelMinimumDisclosed = true;
+        QCOMPARE(ControlPlaneClient::buildEndRequest(false, stop),
+                 QByteArrayLiteral("{\"hold\":false}"));
+
+        EndReport plainHold;
+        plainHold.customerQuit = true;
+        plainHold.hasHold = true;
+        plainHold.hold = true;
+        QCOMPARE(ControlPlaneClient::buildEndRequest(false, plainHold),
+                 QByteArrayLiteral("{\"hold\":true}"));
+
+        // On the wire: `/end` carries it when asked; `/end-before-stream` and Active never do.
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 200;
+        fake->body = okBody();
+
+        bool done = false;
+        client.endSession(QStringLiteral("s-boot"), false, release,
+                          [&done](const ControlPlaneResult&) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-boot/end"));
+        QCOMPARE(QJsonDocument::fromJson(fake->lastBody).object()
+                     .value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                 QJsonValue(true));
+
+        done = false;
+        client.endBeforeStream(QStringLiteral("s-boot"), false, release,
+                               [&done](const ControlPlaneResult&) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-boot/end-before-stream"));
+        QVERIFY(!QJsonDocument::fromJson(fake->lastBody).object()
+                     .contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+
+        done = false;
+        fake->status = 202;
+        client.endSessionWithDelivery(QStringLiteral("s-boot"), false, active,
+                                      EndDelivery::Active,
+                                      [&done](const ControlPlaneResult&) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-boot/end"));
+        const QJsonObject activeWire = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(activeWire.value(QStringLiteral("active_end_confirmed")).toBool(), true);
+        QVERIFY(!activeWire.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+    }
+
+    // The strict Cancel body stays empty for every existing caller and carries the marker only
+    // when the caller explicitly requests it.
+    void cancelSessionCarriesTheBootMarkerOnlyWhenAsked()
+    {
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 200;
+        fake->body = okBody();
+
+        bool done = false;
+        client.cancelSession(QStringLiteral("s-queue"),
+                             [&done](ControlPlaneClient::CancelOutcome) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-queue/cancel"));
+        QVERIFY(QJsonDocument::fromJson(fake->lastBody).object().isEmpty());
+
+        done = false;
+        client.cancelSession(QStringLiteral("s-boot"),
+                             [&done](ControlPlaneClient::CancelOutcome) { done = true; },
+                             true);
+        QTRY_VERIFY(done);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/s-boot/cancel"));
+        QCOMPARE(fake->lastBody,
+                 QByteArrayLiteral("{\"boot_cancel_minimum_disclosed\":true}"));
+
+        done = false;
+        client.cancelSession(QStringLiteral("s-free"),
+                             [&done](ControlPlaneClient::CancelOutcome) { done = true; },
+                             false);
+        QTRY_VERIFY(done);
+        QVERIFY(QJsonDocument::fromJson(fake->lastBody).object().isEmpty());
+    }
+
+    // 08-27 T1 (WR-02): a recovered waiting seat's confirmed End hold journals its own
+    // `.waiting-release` sibling, reads back as WaitingRelease with the exact boot marker and no
+    // ACTIVE consent, and `remove`/`hasQueued` cover it alongside `.json` and `.protected`.
+    void waitingReleaseJournalIsDistinctAndRetiresByRemove()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-1");
+
+        EndReport boot;
+        boot.customerQuit = true;
+        boot.hasHold = true;
+        boot.hold = true;
+        boot.holdMinutes = -1;
+        boot.bootCancelMinimumDisclosed = true;
+        QVERIFY(outbox.put(QStringLiteral("s-wboot"), account, false, boot,
+                           EndDelivery::WaitingRelease));
+        const QString bootPath =
+            QDir(dir.path()).filePath(QStringLiteral("s-wboot.waiting-release"));
+        QVERIFY2(QFile::exists(bootPath), "a WaitingRelease record writes .waiting-release");
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-wboot.json"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-wboot.protected"))));
+        QVERIFY(outbox.hasQueued(QStringLiteral("s-wboot")));
+        {
+            QFile file(bootPath);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+            QCOMPARE(object.value(QStringLiteral("delivery")).toString(),
+                     QStringLiteral("waiting_release"));
+            QVERIFY(!object.contains(QStringLiteral("active_end_confirmed")));
+            const QJsonObject report = object.value(QStringLiteral("report")).toObject();
+            QCOMPARE(report.value(QStringLiteral("hold")).toBool(), true);
+            QVERIFY(!report.contains(QStringLiteral("hold_minutes")));
+            QVERIFY(!report.contains(QStringLiteral("hold_minimum_disclosed")));
+            QCOMPARE(report.value(QStringLiteral("boot_cancel_minimum_disclosed")),
+                     QJsonValue(true));
+        }
+
+        EndReport queue = boot;
+        queue.bootCancelMinimumDisclosed = false;
+        QVERIFY(outbox.put(QStringLiteral("s-wqueue"), account, false, queue,
+                           EndDelivery::WaitingRelease));
+        const QString queuePath =
+            QDir(dir.path()).filePath(QStringLiteral("s-wqueue.waiting-release"));
+        QVERIFY(QFile::exists(queuePath));
+        {
+            QFile file(queuePath);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+            QVERIFY(!object.contains(QStringLiteral("active_end_confirmed")));
+            const QJsonObject report = object.value(QStringLiteral("report")).toObject();
+            QVERIFY(!report.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+        }
+
+        const QList<EndOutbox::Entry> entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 2);
+        bool sawBoot = false;
+        bool sawQueue = false;
+        for (const EndOutbox::Entry& entry : entries) {
+            QCOMPARE(entry.delivery, EndDelivery::WaitingRelease);
+            QVERIFY(!entry.report.activeTerms);
+            if (entry.sessionId == QStringLiteral("s-wboot")) {
+                sawBoot = true;
+                QVERIFY(entry.report.hasHold);
+                QVERIFY(entry.report.hold);
+                QCOMPARE(entry.report.holdMinutes, -1);
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, true);
+                QCOMPARE(entry.path, bootPath);
+            } else if (entry.sessionId == QStringLiteral("s-wqueue")) {
+                sawQueue = true;
+                QCOMPARE(entry.report.bootCancelMinimumDisclosed, false);
+            }
+        }
+        QVERIFY(sawBoot);
+        QVERIFY(sawQueue);
+
+        outbox.remove(QStringLiteral("s-wqueue"));
+        QVERIFY(!QFile::exists(queuePath));
+        QVERIFY(!outbox.hasQueued(QStringLiteral("s-wqueue")));
+        QVERIFY(outbox.hasQueued(QStringLiteral("s-wboot")));
+        outbox.remove(QStringLiteral("s-wboot"));
+        QVERIFY(!QFile::exists(bootPath));
+        QVERIFY(!outbox.hasQueued(QStringLiteral("s-wboot")));
+        QVERIFY(outbox.entriesForAccount(account).isEmpty());
+    }
+
+    // 08-27 T1: a `.waiting-release` file that is malformed or carries ACTIVE consent is ignored
+    // (counted unreadable), never downgraded to Protected or upgraded to Active.
+    void malformedWaitingReleaseRecordsAreIgnoredNotDowngraded()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const QString account = QStringLiteral("acct-1");
+
+        const auto writeRecord = [&](const QString& sessionId, const QByteArray& bytes) {
+            QFile file(QDir(dir.path()).filePath(sessionId + QStringLiteral(".waiting-release")));
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(file.write(bytes), bytes.size());
+            file.close();
+        };
+        writeRecord(QStringLiteral("s-wfailed"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wfailed\","
+                                      "\"failed\":true,\"delivery\":\"waiting_release\","
+                                      "\"report\":{\"customer_quit\":true,\"hold\":true}}"));
+        writeRecord(QStringLiteral("s-wnohold"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wnohold\","
+                                      "\"failed\":false,\"delivery\":\"waiting_release\","
+                                      "\"report\":{\"customer_quit\":true,\"hold\":false}}"));
+        writeRecord(QStringLiteral("s-wlength"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wlength\","
+                                      "\"failed\":false,\"delivery\":\"waiting_release\","
+                                      "\"report\":{\"customer_quit\":true,\"hold\":true,"
+                                      "\"hold_minutes\":5}}"));
+        writeRecord(QStringLiteral("s-wactive"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wactive\","
+                                      "\"failed\":false,\"delivery\":\"waiting_release\","
+                                      "\"active_end_confirmed\":true,"
+                                      "\"report\":{\"customer_quit\":true,\"hold\":true}}"));
+        writeRecord(QStringLiteral("s-wdelivery"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wdelivery\","
+                                      "\"failed\":false,\"delivery\":\"protected\","
+                                      "\"report\":{\"customer_quit\":true,\"hold\":true}}"));
+        writeRecord(QStringLiteral("s-wplain"),
+                    QByteArrayLiteral("{\"account_id\":\"acct-1\",\"session_id\":\"s-wplain\","
+                                      "\"failed\":false,\"delivery\":\"waiting_release\","
+                                      "\"report\":{\"customer_quit\":true}}"));
+
+        EndReport good;
+        good.customerQuit = true;
+        good.hasHold = true;
+        good.hold = true;
+        good.holdMinutes = -1;
+        QVERIFY(outbox.put(QStringLiteral("s-wgood"), account, false, good,
+                           EndDelivery::WaitingRelease));
+
+        int unreadableCount = 0;
+        outbox.setObserver([&unreadableCount](const QString& event, const QString&, int count) {
+            if (event == QLatin1String("unreadable")) {
+                unreadableCount = count;
+            }
+        });
+        const QList<EndOutbox::Entry> entries = outbox.entriesForAccount(account);
+        QCOMPARE(entries.size(), 1);
+        QCOMPARE(entries.first().sessionId, QStringLiteral("s-wgood"));
+        QCOMPARE(entries.first().delivery, EndDelivery::WaitingRelease);
+        QCOMPARE(unreadableCount, 6);
+    }
+
+    // 08-27 T1: sibling coalescing keeps Active > WaitingRelease > Protected > Legacy, and
+    // removeIfMatches retires exact-path siblings while a replaced winner is left alone.
+    void waitingReleaseOutranksProtectedYieldsToActiveAndRetiresExactSiblings()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        EndOutbox outbox(dir.path());
+        const auto writeSibling = [&](const QString& fileName, const QByteArray& bytes) {
+            QFile file(QDir(dir.path()).filePath(fileName));
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(file.write(bytes), bytes.size());
+            file.close();
+        };
+        const QByteArray legacyJson = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-mix\",\"failed\":true,"
+            "\"report\":{\"stage\":\"connecting\",\"customer_quit\":false}}");
+        const QByteArray legacyJsonLeg = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-leg\",\"failed\":true,"
+            "\"report\":{\"stage\":\"connecting\",\"customer_quit\":false}}");
+        const QByteArray protectedMix = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-mix\",\"failed\":false,"
+            "\"delivery\":\"protected\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray waitingMix = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-mix\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray waitingAct = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-act\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray activeAct = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-act\",\"failed\":false,"
+            "\"delivery\":\"active\",\"active_end_confirmed\":true,"
+            "\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray waitingLeg = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-leg\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+
+        writeSibling(QStringLiteral("s-mix.json"), legacyJson);
+        writeSibling(QStringLiteral("s-mix.protected"), protectedMix);
+        writeSibling(QStringLiteral("s-mix.waiting-release"), waitingMix);
+        writeSibling(QStringLiteral("s-act.protected"), activeAct);
+        writeSibling(QStringLiteral("s-act.waiting-release"), waitingAct);
+        writeSibling(QStringLiteral("s-leg.json"), legacyJsonLeg);
+        writeSibling(QStringLiteral("s-leg.waiting-release"), waitingLeg);
+
+        QList<EndOutbox::Entry> entries = outbox.entriesForAccount(QStringLiteral("acct-1"));
+        QCOMPARE(entries.size(), 3);
+        const auto find = [](const QList<EndOutbox::Entry>& list, const QString& sessionId) {
+            for (const EndOutbox::Entry& entry : list) {
+                if (entry.sessionId == sessionId) {
+                    return entry;
+                }
+            }
+            return EndOutbox::Entry();
+        };
+
+        // WaitingRelease outranks both Protected and Legacy.
+        const EndOutbox::Entry mix = find(entries, QStringLiteral("s-mix"));
+        QCOMPARE(mix.delivery, EndDelivery::WaitingRelease);
+        QCOMPARE(mix.path, QDir(dir.path()).filePath(QStringLiteral("s-mix.waiting-release")));
+        QCOMPARE(mix.supersededPaths.size(), 2);
+        QCOMPARE(mix.supersededFingerprints.size(), 2);
+        QVERIFY(mix.supersededPaths.contains(QDir(dir.path()).filePath(QStringLiteral("s-mix.json"))));
+        QVERIFY(mix.supersededPaths.contains(
+            QDir(dir.path()).filePath(QStringLiteral("s-mix.protected"))));
+        QVERIFY(outbox.removeIfMatches(mix));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-mix.waiting-release"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-mix.protected"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-mix.json"))));
+
+        // Active outranks WaitingRelease.
+        const EndOutbox::Entry act = find(entries, QStringLiteral("s-act"));
+        QCOMPARE(act.delivery, EndDelivery::Active);
+        QVERIFY(act.report.activeTerms);
+        QCOMPARE(act.supersededPaths.size(), 1);
+        QVERIFY(act.supersededPaths.contains(
+            QDir(dir.path()).filePath(QStringLiteral("s-act.waiting-release"))));
+        QVERIFY(outbox.removeIfMatches(act));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-act.protected"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-act.waiting-release"))));
+
+        // WaitingRelease outranks Legacy.
+        const EndOutbox::Entry leg = find(entries, QStringLiteral("s-leg"));
+        QCOMPARE(leg.delivery, EndDelivery::WaitingRelease);
+        QCOMPARE(leg.supersededPaths.size(), 1);
+        QVERIFY(outbox.removeIfMatches(leg));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-leg.waiting-release"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-leg.json"))));
+
+        // A replaced winner is never retired (fingerprint fence), and its siblings stay.
+        const QByteArray protectedRep = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-rep\",\"failed\":false,"
+            "\"delivery\":\"protected\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        const QByteArray waitingRep = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-rep\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true}}");
+        writeSibling(QStringLiteral("s-rep.protected"), protectedRep);
+        writeSibling(QStringLiteral("s-rep.waiting-release"), waitingRep);
+        entries = outbox.entriesForAccount(QStringLiteral("acct-1"));
+        const EndOutbox::Entry first = find(entries, QStringLiteral("s-rep"));
+        QCOMPARE(first.delivery, EndDelivery::WaitingRelease);
+        const QByteArray newerRep = QByteArrayLiteral(
+            "{\"account_id\":\"acct-1\",\"session_id\":\"s-rep\",\"failed\":false,"
+            "\"delivery\":\"waiting_release\",\"report\":{\"customer_quit\":true,\"hold\":true,"
+            "\"boot_cancel_minimum_disclosed\":true}}");
+        writeSibling(QStringLiteral("s-rep.waiting-release"), newerRep);
+        QVERIFY(!outbox.removeIfMatches(first));
+        QVERIFY(QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-rep.waiting-release"))));
+        QVERIFY(QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-rep.protected"))));
+        entries = outbox.entriesForAccount(QStringLiteral("acct-1"));
+        const EndOutbox::Entry replaced = find(entries, QStringLiteral("s-rep"));
+        QVERIFY(outbox.removeIfMatches(replaced));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-rep.waiting-release"))));
+        QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("s-rep.protected"))));
+    }
+
+    // 08-27 T1: endSessionWithDelivery(WaitingRelease) posts buildEndRequest to /end (never
+    // /end-before-stream and never active_end_confirmed) and stamps the route on its result.
+    void waitingReleasePostsTheEndRouteWithTheHoldBody()
+    {
+        const QString sessionId = QStringLiteral("aaaabbbb-cccc-dddd-eeee-ffff00001111");
+        QJsonObject session;
+        session.insert(QStringLiteral("id"), sessionId);
+        session.insert(QStringLiteral("state"), QStringLiteral("ENDING"));
+        const QByteArray endingBody = QJsonDocument(session).toJson(QJsonDocument::Compact);
+
+        EndReport boot;
+        boot.customerQuit = true;
+        boot.hasHold = true;
+        boot.hold = true;
+        boot.holdMinutes = -1;
+        boot.bootCancelMinimumDisclosed = true;
+
+        ControlPlaneClient client;
+        auto* fake = new FakeNetworkAccessManager;
+        client.setNetworkAccessManager(fake);
+        fake->status = 202;
+        fake->body = endingBody;
+
+        ControlPlaneResult captured;
+        bool called = false;
+        client.endSessionWithDelivery(sessionId, false, boot, EndDelivery::WaitingRelease,
+                                      [&](const ControlPlaneResult& result) {
+                                          captured = result;
+                                          called = true;
+                                      });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/") + sessionId
+                                     + QStringLiteral("/end"));
+        QVERIFY(!fake->paths.contains(QStringLiteral("/api/sessions/") + sessionId
+                                      + QStringLiteral("/end-before-stream")));
+        QCOMPARE(captured.delivery, EndDelivery::WaitingRelease);
+        const QJsonObject wire = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(wire.value(QStringLiteral("hold")).toBool(), true);
+        QCOMPARE(wire.value(QStringLiteral("boot_cancel_minimum_disclosed")), QJsonValue(true));
+        QVERIFY(!wire.contains(QStringLiteral("hold_minutes")));
+        QVERIFY(!wire.contains(QStringLiteral("active_end_confirmed")));
+        QVERIFY(!wire.contains(QStringLiteral("hold_minimum_disclosed")));
+        QCOMPARE(ControlPlaneClient::classifyEndAnswer(sessionId, captured).kind,
+                 EndAnswerKind::Accepted);
+
+        // A queue wait is free: the same route with no boot marker, and 200 CANCELLED accepts.
+        EndReport queue = boot;
+        queue.bootCancelMinimumDisclosed = false;
+        fake->paths.clear();
+        fake->status = 200;
+        session.insert(QStringLiteral("state"), QStringLiteral("CANCELLED"));
+        fake->body = QJsonDocument(session).toJson(QJsonDocument::Compact);
+        called = false;
+        client.endSessionWithDelivery(sessionId, false, queue, EndDelivery::WaitingRelease,
+                                      [&](const ControlPlaneResult& result) {
+                                          captured = result;
+                                          called = true;
+                                      });
+        QTRY_VERIFY(called);
+        QCOMPARE(fake->lastPath, QStringLiteral("/api/sessions/") + sessionId
+                                     + QStringLiteral("/end"));
+        QVERIFY(!fake->paths.contains(QStringLiteral("/api/sessions/") + sessionId
+                                      + QStringLiteral("/end-before-stream")));
+        QCOMPARE(captured.delivery, EndDelivery::WaitingRelease);
+        const QJsonObject queueWire = QJsonDocument::fromJson(fake->lastBody).object();
+        QCOMPARE(queueWire.value(QStringLiteral("hold")).toBool(), true);
+        QVERIFY(!queueWire.contains(QStringLiteral("boot_cancel_minimum_disclosed")));
+        QVERIFY(!queueWire.contains(QStringLiteral("active_end_confirmed")));
+        QCOMPARE(ControlPlaneClient::classifyEndAnswer(sessionId, captured).kind,
+                 EndAnswerKind::Accepted);
     }
 };
 

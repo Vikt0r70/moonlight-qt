@@ -1,4 +1,5 @@
 #include "streaming/session.h"
+#include "seathub/quit_key_hook.h" // SeatHub: ADR-0169
 
 #include <Limelight.h>
 #include <SDL.h>
@@ -17,6 +18,7 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
 {
     switch (combo) {
     case KeyComboQuit:
+        if (seathub::QuitKeyHook::handle()) break; // SeatHub: ADR-0169
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected quit key combo");
 

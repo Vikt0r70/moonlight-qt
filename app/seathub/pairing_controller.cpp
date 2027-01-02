@@ -138,12 +138,26 @@ void PairingController::setState(const QString& state)
 
 bool PairingController::deadlineExceeded() const
 {
-    return m_clock.isValid() && m_clock.elapsed() >= m_deadlineMs;
+    return m_deadlineLimitApplies && m_clock.isValid() && m_clock.elapsed() >= m_deadlineMs;
 }
 
 void PairingController::start(const QString& sessionId)
 {
+    begin(sessionId, false);
+}
+
+void PairingController::startReconnect(const QString& sessionId, quint64 tag)
+{
+    m_reconnectTag = tag;
+    begin(sessionId, true);
+}
+
+void PairingController::begin(const QString& sessionId, bool reconnect)
+{
     LogShipper::clearRedactions();
+    if (!reconnect) m_reconnectTag = 0;
+    m_reconnect = reconnect;
+    m_retryDelayMs = 0;
     // A new attempt: whatever the previous one still has in flight no longer belongs here.
     ++m_attempt;
     if (m_cancelAuthorization) m_cancelAuthorization();
@@ -156,16 +170,23 @@ void PairingController::start(const QString& sessionId)
     m_sessionId = sessionId;
     m_clientUuid.clear();
     m_finished = false;
+    m_pcConfirmed = false;
+    m_sessionReadSeq = 0;
     m_polls = 0;
     m_conflictPolls = 0;
     m_transportFailureSeen = false;
-    m_lastTarget = PairingTarget();
+    // A reconnect keeps the last target: the check after a bad end still needs the rig's address.
+    if (!reconnect) {
+        m_lastTarget = PairingTarget();
+    }
     m_handshakeStarted = false;
     m_handshakeInFlight = false;
     m_inFlightSessionId.clear();
     m_clock.start();
-    // V9: the deadline runs on its own timer from here, so a stalled poll cannot hide it.
-    m_deadlineTimer->start(m_deadlineMs);
+    // 08-62: the 30 s limit counts only from the server's first READY answer, so the deadline
+    // timer is not armed yet. The clock runs from here so a refusal record has a duration.
+    m_deadlineLimitApplies = false;
+    m_deadlineTimer->stop();
 
     qCInfo(seathubPairing) << "silent pairing started for session" << sessionId;
 
@@ -185,6 +206,8 @@ void PairingController::cancel()
     m_pollTimer->stop();
     m_deadlineTimer->stop();
     m_finished = true;
+    m_pcConfirmed = false;
+    m_deadlineLimitApplies = false;
     m_clock.invalidate();
     m_sessionId.clear();
 
@@ -207,24 +230,107 @@ void PairingController::cancel()
 
 void PairingController::pollNow()
 {
-    // `pollAuthorization()` itself is a no-op while idle (`m_sessionId` empty) or once pairing has
-    // finished (`m_finished`) - both its own top-of-function guard, so nothing further is needed
-    // here for either case. Stopping any pending tick first means an interval timer that was about
-    // to fire moments from now cannot also run a second, redundant poll right behind this one.
+    // A push after the same-PC check but before the engine starts must still get an authoritative
+    // session read: the PC answer does not freeze the rental's state. Only a reconnect can ask
+    // for that fresh read after its handshake finished. Every fresh read gets a sequence number so
+    // an older reply cannot clear the permission a newer notification requested.
+    if (m_reconnect && m_finished && !m_sessionId.isEmpty() && m_client != nullptr) {
+        if (m_pcConfirmed) {
+            requestFreshPostPcSessionRead();
+            return;
+        }
+        const quint64 attempt = m_attempt;
+        const quint64 read = ++m_sessionReadSeq;
+        const QPointer<PairingController> guard(this);
+        m_client->fetchSession(m_sessionId, [guard, attempt, read](const ControlPlaneResult& result) {
+            if (guard && read == guard->m_sessionReadSeq) {
+                guard->handleSessionRead(attempt, result);
+            }
+        });
+        return;
+    }
     m_pollTimer->stop();
     pollAuthorization();
 }
 
+void PairingController::requestFreshPostPcSessionRead()
+{
+    if (!m_reconnect || !m_client || m_sessionId.isEmpty() || !m_pcConfirmed) {
+        return;
+    }
+    const quint64 attempt = m_attempt;
+    const quint64 read = ++m_sessionReadSeq;
+    const QString rental = m_sessionId;
+    const QPointer<PairingController> guard(this);
+    m_client->fetchSession(rental, [guard, attempt, read](const ControlPlaneResult& result) {
+        if (guard && guard->m_attempt == attempt && guard->m_sessionReadSeq == read) {
+            guard->handlePostPcSessionRead(attempt, read, result);
+        }
+    });
+}
+
+void PairingController::handlePostPcSessionRead(quint64 attempt, quint64 readSeq,
+                                                const ControlPlaneResult& result)
+{
+    if (!m_reconnect || !m_pcConfirmed || attempt != m_attempt || readSeq != m_sessionReadSeq) {
+        return;
+    }
+    if (!result.ok) {
+        if (result.statusCode == 0 || result.statusCode >= 500) {
+            scheduleNextPoll();
+            return;
+        }
+        m_pcConfirmed = false;
+        fail(result.toFailure(), result.statusCode >= 400 && result.statusCode < 500
+                                     ? QStringLiteral("refused")
+                                     : QStringLiteral("bad_response"));
+        return;
+    }
+    SessionInfo info;
+    if (!SessionInfo::parse(result.body, &info) || info.id.isEmpty() || info.id != m_sessionId) {
+        m_pcConfirmed = false;
+        fail(SeatHubFailure::local(QString::fromLatin1(kNoAuthorization)),
+             QStringLiteral("bad_response"));
+        return;
+    }
+    emit sessionRead(info);
+    if (info.isTerminal() || info.state == QLatin1String("ENDING")) {
+        // The facade's session-state handler vetoes the try and discards a saved End; no start.
+        m_pcConfirmed = false;
+        return;
+    }
+    if (info.state != QLatin1String("ACTIVE")) {
+        m_pcConfirmed = false;
+        fail(SeatHubFailure::local(QString::fromLatin1(kNoAuthorization)),
+             QStringLiteral("not_ready"));
+        return;
+    }
+    m_pcConfirmed = false;
+    setState(QString::fromLatin1(kStateReady));
+    qCInfo(seathubPairing) << "silent pairing complete";
+    emit pairingCompleted(m_clientUuid);
+    emit reconnectCompleted(m_reconnectTag, m_clientUuid);
+    LogShipper::clearRedactions();
+}
+
 void PairingController::scheduleNextPoll()
 {
-    m_pollTimer->start(m_pollIntervalMs);
+    if (!m_reconnect) {
+        m_pollTimer->start(m_pollIntervalMs);
+        return;
+    }
+    const int maxDelay = m_pollIntervalMs * 5;
+    const int delay = m_retryDelayMs > 0 ? m_retryDelayMs : m_pollIntervalMs;
+    m_retryDelayMs = qMin(delay * 8 / 5, maxDelay);
+    const int jittered = m_retryJitter ? m_retryJitter(delay) : delay;
+    m_pollTimer->start(qBound(0, qMin(jittered, maxDelay), maxDelay));
 }
 
 void PairingController::deadlineExpired()
 {
     // V9: the deadline's own timer. Guarded the same way the poll-entry check is, so a timer that
     // fires after the attempt already finished (or was cancelled) does nothing.
-    if (m_finished || m_sessionId.isEmpty()) {
+    if (m_finished || m_sessionId.isEmpty() || !m_deadlineLimitApplies) {
         return;
     }
     fail(SeatHubFailure::local(QString::fromLatin1(kTimedOut)),
@@ -234,6 +340,10 @@ void PairingController::deadlineExpired()
 
 void PairingController::pollAuthorization()
 {
+    if (m_reconnect && m_finished && m_pcConfirmed) {
+        requestFreshPostPcSessionRead();
+        return;
+    }
     if (m_finished || m_sessionId.isEmpty()) {
         return;
     }
@@ -270,8 +380,11 @@ void PairingController::pollAuthorization()
     // The session itself, on the same tick (ADR-0055): the state the connecting stages come from.
     // Fire and forget - it never decides when the next poll is, so a slow or failed read cannot
     // slow pairing down or spend its deadline.
-    m_client->fetchSession(m_sessionId, [guard, attempt](const ControlPlaneResult& result) {
-        if (guard) guard->handleSessionRead(attempt, result);
+    const quint64 sessionRead = ++m_sessionReadSeq;
+    m_client->fetchSession(m_sessionId, [guard, attempt, sessionRead](const ControlPlaneResult& result) {
+        if (guard && sessionRead == guard->m_sessionReadSeq) {
+            guard->handleSessionRead(attempt, result);
+        }
     });
 }
 
@@ -280,7 +393,7 @@ void PairingController::handleSessionRead(quint64 attempt, const ControlPlaneRes
     // After pairing has finished (or was cancelled) the engine owns what the customer sees, and a
     // reply for an earlier attempt - an earlier session, or the same session started again - must
     // never speak for this one.
-    if (attempt != m_attempt || m_finished || !result.ok) {
+    if (attempt != m_attempt || (m_finished && !m_reconnect) || !result.ok) {
         return;
     }
 
@@ -301,33 +414,57 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
 
     if (!result.ok) {
         if (result.statusCode == kHttpConflict) {
+            if (m_reconnect) {
+                // Reconnecting: a 409 means the rental ended or the server no longer knows this
+                // client's address. That ends the try, never a retry.
+                fail(result.toFailure(), QStringLiteral("refused"));
+                return;
+            }
             // No pairing target yet. This is the expected state for the first polls while the
             // host is still being prepared, so it is not logged as a problem.
             //
             // Nor does it spend D-08's 90 s, which bounds a pairing resolving, not the rig getting
             // ready: preparation has its own server deadline, and a session that deadline fails
-            // arrives here as a terminal session read (`SeatHubClient::handleSessionState`). The
-            // clock restarts on every "not yet", so it counts from the last moment the rig could
-            // not pair. A transport failure does not restart it, so an outage is still bounded.
+            // arrives here as a terminal session read (`SeatHubClient::handleSessionState`).
             ++m_conflictPolls;
             m_transportFailureSeen = false;
-            m_clock.restart();
-            m_deadlineTimer->start(m_deadlineMs);
+            // 08-62: "not ready" never starts or restarts the 30 s limit; the clock awaits READY.
+            m_deadlineLimitApplies = false;
+            m_deadlineTimer->stop();
             scheduleNextPoll();
             return;
         }
 
-        if (result.statusCode == 0
-            || (result.statusCode == kHttpPreconditionFailed
-                && result.kind == QLatin1String(kRefusalKind))) {
+        if (result.statusCode == 0 || (result.statusCode >= 500 && result.statusCode <= 599)) {
+            // FIX-01: a poll that never reached the control plane (no status at all) or one the
+            // server could not answer at all (5xx) is a lost poll, not a refused start. Ask again
+            // on the normal interval; neither `m_clock` nor the deadline timer restarts here. A
+            // status of 0 means nothing was reached, which is what the deadline reports as
+            // `unreachable_deadline`; a 5xx means the server was reached.
+            if (result.statusCode == 0) {
+                m_transportFailureSeen = true;
+            }
+            scheduleNextPoll();
+            return;
+        }
+
+        // While reconnecting, the path to the rig may simply not be verified again yet.
+        if (m_reconnect && result.statusCode == kHttpPreconditionFailed
+            && result.kind == QLatin1String(kRefusalKind)
+            && result.refusalReason == QLatin1String("port_unverified")) {
+            scheduleNextPoll();
+            return;
+        }
+
+        if (result.statusCode == kHttpPreconditionFailed
+            && result.kind == QLatin1String(kRefusalKind)) {
             // A refused start. Fail here, before any PairingTarget exists, so no port is dialled
-            // and the customer sees the sentence at once instead of after a 30 s deadline. A
+            // and the customer sees the sentence at once instead of after the 30 s deadline. A
             // reason outside the closed set keeps the server's own sentence and the class
             // `unknown`: still a refusal, never a retry and never a "pairing" end.
             QString sentence = result.error;
             QString reason = QStringLiteral("unknown");
-            const QString refusalReason = result.statusCode == 0
-                ? QStringLiteral("no_external_path") : result.refusalReason;
+            const QString refusalReason = result.refusalReason;
             for (const RefusalSentence& known : kRefusalSentences) {
                 if (refusalReason == QLatin1String(known.reason)) {
                     sentence = QString::fromLatin1(known.sentence);
@@ -344,15 +481,8 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
             stampAttemptClock(&record, m_helloServerUtc, m_helloLocalUtc);
             logAttemptRecord(record);
             emit attemptRecorded(record);
-            if (result.statusCode == 0) {
-                auto failure = SeatHubFailure::local(sentence);
-                failure.failure = QLatin1String(kRefusalFailurePrefix) + reason;
-                fail(failure);
-            }
-            else {
-                fail(SeatHubFailure::api(kHttpPreconditionFailed, sentence, result.reference,
-                                         QLatin1String(kRefusalFailurePrefix) + reason));
-            }
+            fail(SeatHubFailure::api(kHttpPreconditionFailed, sentence, result.reference,
+                                     QLatin1String(kRefusalFailurePrefix) + reason));
             return;
         }
 
@@ -371,19 +501,38 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
         return;
     }
 
+    // Only the session that was streaming can be reconnected.
+    if (m_reconnect
+        && (authorization.state != QLatin1String("ACTIVE") || authorization.hostAddress.isEmpty())) {
+        fail(SeatHubFailure::local(QString::fromLatin1(kNoAuthorization)),
+             QStringLiteral("not_ready"));
+        return;
+    }
+
     if (kWaitingStates.contains(authorization.state)) {
         // J-16 / 06.1's ADR item 3: a 200 answer whose state is REQUESTED, ALLOCATED or
         // PREPARING is the rig still getting ready, told the modern way. Handled exactly like
         // the 409 branch above - it is not logged as a problem, it does not grant, and it does
-        // not spend the pairing deadline: that clock restarts on every "not yet" the same way it
-        // does for a 409, because preparation has its own server deadline and a session that
-        // deadline fails arrives here as a terminal session read, not as this poll's answer.
+        // not spend the pairing deadline: preparation has its own server deadline, and a session
+        // that deadline fails arrives here as a terminal session read, not as this poll's answer.
         ++m_conflictPolls;
         m_transportFailureSeen = false;
-        m_clock.restart();
-        m_deadlineTimer->start(m_deadlineMs);
+        // 08-62: a waiting state is "not ready": it never starts or restarts the 30 s limit.
+        m_deadlineLimitApplies = false;
+        m_deadlineTimer->stop();
         scheduleNextPoll();
         return;
+    }
+
+    // 08-62: the 30 s pairing clock counts only from the server's first READY answer (any answer
+    // that is not a waiting state). Until then a not-ready answer, a lost poll and a 5xx all poll
+    // again with no limit. Set before the in-flight check so a Play the server has moved to a
+    // pairing target stays limited as before; a later READY answer changes nothing while set.
+    if (!m_reconnect && !m_deadlineLimitApplies) {
+        m_deadlineLimitApplies = true;
+        m_clock.restart();
+        // V9: the deadline runs on its own timer from here, so a stalled poll cannot hide it.
+        m_deadlineTimer->start(m_deadlineMs);
     }
 
     // A-68 / D-06 reversal: `authorization.qualityProfile` is parsed above but never forwarded -
@@ -402,9 +551,12 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
         return;
     }
 
-    emit authorizationGranted();
+    // Not while reconnecting: the facade reads this as the start of a first pairing.
+    if (!m_reconnect) {
+        emit authorizationGranted();
+    }
 
-    if (authorization.pairingPin.isEmpty()) {
+    if (!m_reconnect && authorization.pairingPin.isEmpty()) {
         // `pairing_pin` is null until the host is ready to pair. Poll again rather than seating
         // an empty PIN into the engine.
         scheduleNextPoll();
@@ -447,14 +599,20 @@ void PairingController::handleAuthorization(quint64 attempt, const ControlPlaneR
     target.reconnecting = authorization.state == QLatin1String("ACTIVE");
     LogShipper::setRedactions({target.hostAddress});
 
+    target.samePcOnly = m_reconnect;
+
     // The engine seam gets the address and the PIN. Nothing else in this process does.
     m_lastTarget = target;
-    m_handshakeStarted = true;
+    // A same-PC check leaves nothing pending on the rig, so cancel() has nothing to clear.
+    m_handshakeStarted = !m_reconnect;
     m_handshakeInFlight = true;
     m_inFlightSessionId = target.sessionId;
     // `attempt` is the current one (checked at the top): the handshake's result is held to it.
-    m_seam->pair(target, [this, attempt](bool ok, const QString& uuid, const QString& engineError) {
-        handleSeamResult(attempt, ok, uuid, engineError);
+    // The callback is owned by the seam and can outlive this controller (CR-10).
+    const QPointer<PairingController> guard(this);
+    m_seam->pair(target, [guard, attempt](bool ok, const QString& uuid,
+                                          const QString& engineError) {
+        if (guard) guard->handleSeamResult(attempt, ok, uuid, engineError);
     });
 }
 
@@ -476,6 +634,13 @@ void PairingController::handleSeamResult(quint64 attempt, bool ok, const QString
     m_pollTimer->stop();
     m_deadlineTimer->stop();
 
+    if (!ok && m_reconnect && engineError.isEmpty()) {
+        // Nothing answered: ask again.
+        setState(QString::fromLatin1(kStateAuthorizing));
+        scheduleNextPoll();
+        return;
+    }
+
     if (!ok) {
         // The engine's own sentence is diagnostic only - it is never what the customer reads
         // (D-51, T-03-05). `local()` keeps it out of the rendered reason.
@@ -495,6 +660,14 @@ void PairingController::handleSeamResult(quint64 attempt, bool ok, const QString
 
     m_finished = true;
     m_clientUuid = clientUuid;
+    if (m_reconnect) {
+        // CR-02: the PC answer alone does not allow a start. Require a fresh authoritative
+        // session read for this rental, tied to this attempt and read sequence.
+        m_pcConfirmed = true;
+        setState(QString::fromLatin1(kStateReady));
+        requestFreshPostPcSessionRead();
+        return;
+    }
     setState(QString::fromLatin1(kStateReady));
     qCInfo(seathubPairing) << "silent pairing complete";
     emit pairingCompleted(clientUuid);
@@ -506,6 +679,7 @@ void PairingController::fail(const SeatHubFailure& failure, const QString& attem
     m_pollTimer->stop();
     m_deadlineTimer->stop();
     m_finished = true;
+    m_pcConfirmed = false;
     setState(QString::fromLatin1(kStateFailed));
 
     // Logged without the PIN and without the address. What support needs is the reference and
@@ -517,5 +691,6 @@ void PairingController::fail(const SeatHubFailure& failure, const QString& attem
                         m_clock.isValid() ? m_clock.elapsed() : -1);
     }
     emit pairingFailed(failure);
+    if (m_reconnect) emit reconnectFailed(m_reconnectTag, failure);
     LogShipper::clearRedactions();
 }

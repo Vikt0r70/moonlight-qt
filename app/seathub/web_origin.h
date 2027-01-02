@@ -30,6 +30,16 @@ inline QUrl homeUrl()
     return QUrl(QString::fromLatin1(kOrigin));
 }
 
+// The plain activation chat: where a waiting account's `Contact support` goes when the server's own
+// address (`GET /api/me/contact`) could not be read or is not an `https://wa.me` one. The app adds
+// no message to it.
+inline constexpr const char* kActivationChatUrl = "https://wa.me/962789688634";
+
+inline QUrl activationChatUrl()
+{
+    return QUrl(QString::fromLatin1(kActivationChatUrl));
+}
+
 /// The full address for one of the three paths above. An unknown path yields an empty URL, so a
 /// typo cannot send a customer somewhere unintended.
 inline QUrl url(const char* path)

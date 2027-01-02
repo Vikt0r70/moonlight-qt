@@ -68,7 +68,7 @@ public:
     explicit LivenessTimer(QObject* parent = nullptr);
 
     QString reportedState() const { return m_reportedState; }
-    /// D-11/3.1.0: SeatHub's own stage, one of the eight the contract names, or empty before
+    /// D-11/3.1.0: SeatHub's own stage, one of those the contract names, or empty before
     /// `start()` has ever run.
     QString stage() const { return m_stage; }
     bool isRunning() const;
@@ -133,11 +133,21 @@ public:
     /// reports at once, with the same posting guarantee as `reportFailure`.
     void noteTermination(int code);
 
+    /// The connection to the PC was lost and RentaPC is looking for it: stage and state
+    /// `reconnecting`, reported at once.
+    void noteReconnecting();
+    /// The new stream connected: stage and state `streaming` with no engine error, failing ports
+    /// or port test left over from the drop, reported at once.
+    void noteReconnected();
+
 signals:
     void reportedStateChanged();
     void runningChanged();
     /// A report was accepted.
     void livenessReported();
+    /// The session the server answered an accepted report with. Never emitted for a failed report or
+    /// for an answer that is not a session.
+    void sessionAnswered(const SessionInfo& session);
     /// A report failed; `consecutiveFailures` is a count, not a verdict.
     void livenessFailed(int consecutiveFailures);
     /// The grace window elapsed with no success. NON-FATAL by contract: the stream keeps

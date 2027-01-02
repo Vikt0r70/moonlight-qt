@@ -73,6 +73,10 @@ struct PairingTarget {
     /// for a NEW session allocated from a free return hold, which keeps the one pairing retry. The
     /// seam grants no retry when this is true (the reconnect flow has its own re-submission budget).
     bool reconnecting = false;
+    /// The stream dropped and RentaPC is looking for the same PC again: the seam only checks that
+    /// the PC answers with the certificate this app run already holds and still has the session's
+    /// app running. It never pairs, clears or retries.
+    bool samePcOnly = false;
 };
 
 // The engine's pairing entry point, as this controller needs it.
@@ -103,6 +107,9 @@ public:
     /// see `pairing_seam.h` for why that is this client's certificate fingerprint and not the
     /// Sunshine-assigned UUID, which no route available to this process returns - or `ok` false
     /// with the engine's own failure text, which is diagnostic only and is never rendered (D-51).
+    ///
+    /// With `target.samePcOnly`: `ok` means the same PC answered, `ok` false with empty text means
+    /// nothing answered (ask again), and `ok` false with text means it is not the same PC.
     virtual void pair(const PairingTarget& target,
                       std::function<void(bool ok, const QString& clientUuid,
                                          const QString& engineError)> done) = 0;
@@ -127,12 +134,13 @@ public:
 //   * This client hands the same PIN to upstream's pairing flow and waits for the handshake.
 //     The two halves meet at the PIN.
 //
-// The deadline is 30 s (06.1's ADR item R1), counted from `start()` or from the last waiting
-// answer - a 409, or a 200 whose `state` is REQUESTED, ALLOCATED or PREPARING (J-16) -
-// whichever is later: the rig's preparation is bounded by the server's own readiness deadline,
-// not by this one (2026-09-23). This clock now bounds only a pairing resolving once the rig is
-// READY; the server's own CONNECT lease deadline (60 s from READY) is sized around it, giving a
-// pairing that starts the moment READY arrives room to finish well inside the lease. At expiry
+// The deadline is 30 s (06.1's ADR item R1), counted from the server's first READY answer
+// (08-62). Until then "not ready" - a 409, or a 200 whose `state` is REQUESTED, ALLOCATED or
+// PREPARING (J-16) - a lost poll and a 5xx all poll again with no limit: the rig's preparation
+// is bounded by the server's own readiness deadline, not by this one (2026-09-23). This clock
+// bounds only a pairing resolving once the rig is READY; the server's own CONNECT lease
+// deadline (60 s from READY) is sized around it, giving a pairing that starts the moment READY
+// arrives room to finish well inside the lease. At expiry
 // the controller fails closed with a SeatHub error, which the error screen renders with a
 // reason, a retry and an `SH-` reference - never a Moonlight dialog (ADR-0008, D-51).
 class PairingController : public QObject
@@ -170,6 +178,13 @@ public:
 
     /// Begin the silent pairing for `sessionId`. No prompt, no dialog, no PIN on screen.
     Q_INVOKABLE void start(const QString& sessionId);
+    /// Look for the same PC again after the stream lost its connection. The session must still be
+    /// `ACTIVE`; no PIN is used. There is no deadline here: the caller owns the window and calls
+    /// `cancel()`. Reads repeat with a growing delay while nothing answers. A server refusal, any
+    /// other session state or a different PC ends in `pairingFailed`.
+    void startReconnect(const QString& sessionId, quint64 tag = 0);
+    /// Adds the random spread to a reconnect retry delay.
+    void setRetryJitter(std::function<int(int)> jitter) { m_retryJitter = std::move(jitter); }
     /// Stop polling and forget the session. Called from teardown and from `signOut()`. Ends the
     /// attempt: anything still in flight for it (a poll reply, a handshake result) is dropped when
     /// it arrives, and the rig-side clear it asks of the seam is fenced to this attempt there.
@@ -217,6 +232,10 @@ signals:
     void pairingCompleted(const QString& clientUuid);
     /// Pairing failed closed. Always a SeatHub failure, never engine text in `error`.
     void pairingFailed(const SeatHubFailure& failure);
+    /// Reconnect-mode outcomes carry the try's own tag, so a queued answer from a try that was
+    /// already stopped can never act on the screen or rental that replaced it.
+    void reconnectCompleted(quint64 tag, const QString& clientUuid);
+    void reconnectFailed(quint64 tag, const SeatHubFailure& failure);
     /// Closed attempt classification for authorization failures; never carries response text.
     void stepFailed(const QString& step, const QString& failureClass, qint64 elapsedMs);
     /// A refused start was recorded (M002 T012). Emitted once per refusal, after the line is logged.
@@ -239,6 +258,7 @@ private slots:
     // on attempt B, even for the very same session id (a reconnect starts the same session again).
     void handleAuthorization(quint64 attempt, const ControlPlaneResult& result);
     void handleSessionRead(quint64 attempt, const ControlPlaneResult& result);
+    void handlePostPcSessionRead(quint64 attempt, quint64 readSeq, const ControlPlaneResult& result);
     void handleSeamResult(quint64 attempt, bool ok, const QString& clientUuid,
                           const QString& engineError);
     /// V9 (ADR-0066 decision 9): the deadline's own timer fired - a pairing that did not resolve
@@ -250,6 +270,14 @@ private:
     void setState(const QString& state);
     void fail(const SeatHubFailure& failure, const QString& attemptFailureClass = QString());
     void scheduleNextPoll();
+    void begin(const QString& sessionId, bool reconnect);
+    void requestFreshPostPcSessionRead();
+
+    bool m_reconnect = false;
+    quint64 m_reconnectTag = 0;
+    quint64 m_sessionReadSeq = 0;
+    int m_retryDelayMs = 0;
+    std::function<int(int)> m_retryJitter;
 
     ControlPlaneClient* m_client = nullptr;
     PairingSeam* m_seam = nullptr;
@@ -266,17 +294,23 @@ private:
 
     QElapsedTimer m_clock;
     QTimer* m_pollTimer = nullptr;
-    /// V9: the deadline's own single-shot timer, kept in lockstep with `m_clock` (armed in
-    /// `start()` and on every not-ready answer, stopped once a handshake starts). Its whole reason
-    /// to exist is to fire when the poll itself is stalled - `deadlineExceeded()` is only checked
-    /// at poll entry, which never runs if no reply ever arrives.
+    /// V9: the deadline's own single-shot timer, kept in lockstep with `m_clock` (armed on the
+    /// server's first READY answer, stopped on every not-ready answer and once a handshake
+    /// starts). Its whole reason to exist is to fire when the poll itself is stalled -
+    /// `deadlineExceeded()` is only checked at poll entry, which never runs if no reply ever
+    /// arrives.
     QTimer* m_deadlineTimer = nullptr;
+    /// 08-62: whether the 30 s limit applies yet. It counts only from the server's first READY
+    /// answer; before that "not ready", a lost poll and a 5xx poll again with no limit. `m_clock`
+    /// still runs from `start()` so a 412 refusal record reports a non-negative duration.
+    bool m_deadlineLimitApplies = false;
 
     int m_pollIntervalMs = kPollIntervalMs;
     int m_deadlineMs = kDeadlineMs;
     int m_polls = 0;
     int m_conflictPolls = 0;
     bool m_finished = false;
+    bool m_pcConfirmed = false;
     bool m_transportFailureSeen = false;
 
     // G-06.2-2 state (Plan 06.2-12 Task 1).

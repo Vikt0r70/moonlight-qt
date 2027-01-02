@@ -47,6 +47,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QSet>
@@ -334,6 +335,20 @@ int runDiagChild(int argc, char* argv[])
     const QString spoolDir = argc > 6 ? QString::fromLocal8Bit(argv[6]) : QString();
     const QString runStateDir = argc > 7 ? QString::fromLocal8Bit(argv[7]) : QString();
 
+    if (scenario.startsWith(QLatin1String("sdk-offline-"))) {
+        // AppDataLocation has no production override. Give this test child a
+        // path-valued application suffix that resolves into its own temp profile,
+        // and verify the result before any cache write; never touch the shared sandbox.
+        const QString profile = runStateDir + QStringLiteral("/profile");
+        const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QCoreApplication::setApplicationName(QCoreApplication::applicationName()
+            + QLatin1Char('/') + QDir(base).relativeFilePath(profile));
+        if (QDir::cleanPath(TokenStore::defaultDirectory()) != QDir::cleanPath(profile)) return 3;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profile);
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, profile);
+    }
+
     SeatHubTelemetry::Options options;
     options.databaseDir = dbDir;
     options.handlerPath = handler;
@@ -456,6 +471,20 @@ int runDiagChild(int argc, char* argv[])
         qInfo() << "Connecting to 203.0.113.77:47989";
         LogShipper::clearRedactions();
     }
+    else if (scenario == QLatin1String("customer-address")) {
+        // T020/SC7: the customer's own address, with no rig literal set at all - the ordinary
+        // case, where the client dials someone else's rig. Body forms and attribute forms both
+        // reach the real Sentry envelope, which is the copy that leaves the machine.
+        qInfo() << "Executing request: https://203.0.113.7:47984/serverinfo";
+        qInfo() << "peer [2001:db8::5]:47989 session session-cust-1";
+        QJsonObject attributes = stepAttributes;
+        attributes.insert(QStringLiteral("address"), QStringLiteral("203.0.113.7"));
+        attributes.insert(QStringLiteral("endpoint"), QStringLiteral("203.0.113.7:47984"));
+        attributes.insert(QStringLiteral("peer"), QStringLiteral("2001:db8::5"));
+        attributes.insert(QStringLiteral("port"), 47989);
+        SeatHubTelemetry::emitDiagnostic(QStringLiteral("play.step from 203.0.113.7"),
+                                         LogLevel::Warning, attributes);
+    }
     else if (scenario == QLatin1String("play-step")) {
         // ADR-0072 item 2: the local diagnostic a real failure would carry, PIN and all. It is
         // built HERE and handed to nothing - the emission below receives only vocabulary tokens
@@ -532,7 +561,8 @@ int runDiagChild(int argc, char* argv[])
         emitStreamDiagnostics();
         SeatHubTelemetry::noteLaunch();
     }
-    else if (scenario == QLatin1String("offline-queue")) {
+    else if (scenario == QLatin1String("offline-queue")
+             || scenario == QLatin1String("sdk-offline-queue")) {
         QElapsedTimer emission;
         emission.start();
         emitStep(QStringLiteral("pair_handshake"), QStringLiteral("failed"),
@@ -540,7 +570,8 @@ int runDiagChild(int argc, char* argv[])
         emitStreamDiagnostics();
         fprintf(stdout, "EMISSION_MS=%lld\n", static_cast<long long>(emission.elapsed()));
     }
-    else if (scenario == QLatin1String("offline-drain")) {
+    else if (scenario == QLatin1String("offline-drain")
+             || scenario == QLatin1String("sdk-offline-drain")) {
         // Startup adopts the previous process's spool before this scenario reaches the exit drain.
         SeatHubTelemetry::noteLaunch();
     }
@@ -557,15 +588,29 @@ int runDiagChild(int argc, char* argv[])
     }
 
     LogShipper::instance().drainBeforeSignOut();
+    // The SDK-offline scenarios need one real, FAILED WinHTTP request to finish before this process
+    // exits. The send to a closed loopback port takes ~2.1 s (four measured runs: 2163, 2187, 2205 ms
+    // until db/cache appeared) before `WinHttpSendRequest` reports the failure, because the client
+    // opens with WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    // (build/sentry-native-0.17.1/src/src/transports/sentry_http_transport_winhttp.c:128) and that
+    // proxy resolution costs about that long here; its own resolve/connect timeouts are 15 s (:148).
+    // At the old 2000 ms budget `flush()` expired every time, and the cache write - the
+    // `sentry__retry_enqueue()` that lands `db/cache/<ts>-00-<uuid>.envelope`
+    // (src/sentry_retry.c:345-367) - only happened because the child lingered a few tens of ms past
+    // the flush. This child never calls `sentry_close()` (the product never does, telemetry.cpp:936),
+    // so an envelope still in flight when it exits is lost, and a second envelope is sent only after
+    // the first returns. 15000 covers the transport's own timeouts; the parent requires FLUSH_OK=1.
+    const bool offlineSdk = scenario == QLatin1String("sdk-offline-queue")
+        || scenario == QLatin1String("sdk-offline-drain");
+    const uint64_t flushBudgetMs = offlineSdk ? 15000 : 2000;
     const qint64 flushStartedAt = QDateTime::currentMSecsSinceEpoch();
-    const bool flushed = SeatHubTelemetry::flush(2000);
+    const bool flushed = SeatHubTelemetry::flush(flushBudgetMs);
     const qint64 flushElapsed = QDateTime::currentMSecsSinceEpoch() - flushStartedAt;
-    if (scenario == QLatin1String("flush")) {
-        // The parent reads this: the call must return inside its 2000 ms budget.
-        fprintf(stdout, "FLUSH_MS=%lld FLUSH_OK=%d\n", static_cast<long long>(flushElapsed),
-                flushed ? 1 : 0);
-        fflush(stdout);
-    }
+    // The parent reads this for every scenario: `flush` must return inside its 2000 ms budget, and
+    // the offline scenarios must return true before the cache is read.
+    fprintf(stdout, "FLUSH_MS=%lld FLUSH_OK=%d\n", static_cast<long long>(flushElapsed),
+            flushed ? 1 : 0);
+    fflush(stdout);
     LogShipper::instance().stop();
     // A marker after the one call that can block on another thread, so a parent that reports a
     // child "still running" can tell where it stopped rather than guessing.
@@ -575,6 +620,30 @@ int runDiagChild(int argc, char* argv[])
 }
 
 // --- the fake Sentry endpoint --------------------------------------------------------------
+
+/// The loopback port the offline tests point a DSN at: nothing accepts a connection on it now, and
+/// nothing can appear on it while the child runs. The candidates sit below the Windows dynamic port
+/// range (49152-65535 by default), so no other process's `listen(0)` is handed one in between.
+/// `listen(0)` + `close()`, the shape the older offline test uses, returns its port to that dynamic
+/// range: a process that claims it in the gap turns the expected network failure into an HTTP
+/// answer, which caches nothing (`cache_keep` is unset), or into a silent listener that stalls the
+/// send past the flush budget. Only "nothing accepts the connect" is checked, never the error code:
+/// this Qt/Windows build answers a refused loopback connect with `SocketTimeoutError`, so the code
+/// proves nothing about the peer.
+bool findUnusedLoopbackPort(quint16* port)
+{
+    for (quint16 candidate = 4711; candidate <= 4781; ++candidate) {
+        QTcpSocket probe;
+        probe.connectToHost(QHostAddress::LocalHost, candidate);
+        const bool connected = probe.waitForConnected(500);
+        probe.abort();
+        if (!connected) {
+            *port = candidate;
+            return true;
+        }
+    }
+    return false;
+}
 
 /// Wires `server` to answer every request with `200 {}` and record the request line's path in
 /// `receivedPaths`. Only the request line is parsed - crashpad's real POST bodies are chunked and
@@ -677,6 +746,7 @@ struct ParsedLogItem
     QString body;
     QString level;
     QJsonObject attributes;
+    QJsonValue timestamp;
 };
 
 ParsedLogItem parseFirstLogItem(const QByteArray& envelopeBody)
@@ -823,6 +893,7 @@ QList<ParsedLogItem> parseLogItems(const QByteArray& envelopeBody)
             parsed.body = log.value(QStringLiteral("body")).toString();
             parsed.level = log.value(QStringLiteral("level")).toString();
             parsed.attributes = log.value(QStringLiteral("attributes")).toObject();
+            parsed.timestamp = log.value(QStringLiteral("timestamp"));
             items.append(parsed);
         }
     }
@@ -2109,11 +2180,37 @@ private slots:
                  QStringLiteral("pin_rejected"));
 
         // The child built an `engineError` holding the PIN sentinel `4821`; the emission never
-        // receives it, so not one byte of it may appear anywhere in what was sent
-        // (ADR-0072 item 2, T-06.7-35). The wider hostile fixture over every emitter is plan 22.
-        for (const QByteArray& envelope : envelopes) {
-            QVERIFY2(!envelope.contains("4821"),
-                     "the PIN sentinel reached the envelope bytes");
+        // receives it, so neither the sentinel phrase nor the PIN may appear in what was sent
+        // (ADR-0072 item 2, T-06.7-35). The key allow-list above cannot catch a value, so check
+        // the decoded attribute values and the body, where a leak would actually ride. The raw
+        // byte scan looks for the full phrase, not the bare digits: trace ids, timestamps and the
+        // ephemeral port are random, and a four-digit coincidence failed release run 46475612553
+        // on a healthy envelope. The wider hostile fixture over every emitter is plan 22.
+        const QString pinPhrase = QStringLiteral("pairing PIN 4821");
+        const auto attributeValue = [](const QJsonValue& attribute) {
+            return attribute.toObject().value(QStringLiteral("value")).toVariant().toString();
+        };
+        for (auto it = item.attributes.constBegin(); it != item.attributes.constEnd(); ++it) {
+            // The bare digits are safe here: attribute values are fixed tokens and counts, unlike
+            // the envelope's hex trace id and decimal timestamps. `seathub.logged_at` is the one
+            // wall-clock value, so it is the one value a bare-digit scan could collide with. The
+            // shipper's scrub turns a PIN written as "PIN 4821" into "PIN REDACTED", so this
+            // checks the digits that would survive it.
+            if (it.key() == QLatin1String("seathub.logged_at")) {
+                continue;
+            }
+            const QString value = attributeValue(it.value());
+            QVERIFY2(!value.contains(QStringLiteral("4821")),
+                     qPrintable(QStringLiteral("attribute %1 carries the PIN: %2")
+                                    .arg(it.key(), value)));
+        }
+        QVERIFY2(!item.body.contains(QStringLiteral("4821")),
+                 qPrintable(QStringLiteral("the play.step body carries the PIN: %1").arg(item.body)));
+        for (int i = 0; i < envelopes.size(); ++i) {
+            const int at = envelopes.at(i).indexOf(pinPhrase.toUtf8());
+            QVERIFY2(at < 0,
+                     qPrintable(QStringLiteral("the PIN phrase reached envelope %1 at byte %2")
+                                    .arg(i).arg(at)));
         }
     }
 
@@ -2190,6 +2287,64 @@ private slots:
         }
         for (const auto& log : scan.logs) if (log.body.contains(QStringLiteral("[rig]"))) ++rigLines;
         QCOMPARE(rigLines, 3);
+    }
+
+    void noCustomerAddressEscapesTheRealEnvelope()
+    {
+        // T020/SC7/N1: the ordinary case - a customer dialling someone else's rig - with the
+        // real telemetry hand-off, a real envelope collected on the wire. Neither the body nor a
+        // diagnostic attribute may carry the address; the port, session and step facts stay.
+        QTemporaryDir db, spool, state;
+        QTcpServer server;
+        QList<QByteArray> envelopes;
+        wireEnvelopeCollector(&server, &envelopes);
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QProcess child;
+        child.setProgram(m_appPath);
+        child.setArguments({"--diag-child", "customer-address",
+            QStringLiteral("http://publickey@127.0.0.1:%1/1").arg(server.serverPort()),
+            db.path(), m_handlerPath, spool.path(), state.path()});
+        child.start();
+        QVERIFY(child.waitForStarted(5000));
+        QTRY_VERIFY_WITH_TIMEOUT(child.state() != QProcess::Running, 20000);
+        QCOMPARE(child.exitCode(), 0);
+        QVERIFY(!envelopes.isEmpty());
+
+        for (const auto& envelope : envelopes) {
+            QVERIFY2(!envelope.contains("203.0.113.7"), "a customer IPv4 reached the envelope");
+            QVERIFY2(!envelope.contains("2001:db8"), "a customer IPv6 reached the envelope");
+        }
+
+        const auto scan = scanEnvelopes(envelopes);
+        const ParsedLogItem* step = nullptr;
+        for (const auto& log : scan.logs) {
+            if (log.body.startsWith(QStringLiteral("play.step"))) step = &log;
+        }
+        QVERIFY2(step != nullptr, "the diagnostic log never reached the envelope");
+        // The Sentry log item carries each attribute in the SDK's own `{type, value}` wrapper.
+        const auto attrText = [](const QJsonObject& attributes, const QString& key) {
+            const QJsonValue wrapped = attributes.value(key);
+            if (wrapped.isObject()) return wrapped.toObject().value(QStringLiteral("value"));
+            return wrapped;
+        };
+        QVERIFY(!attrText(step->attributes, QStringLiteral("step")).toString().isEmpty());
+        QVERIFY(!attrText(step->attributes, QStringLiteral("address")).toString()
+                     .contains(QStringLiteral("203.0.113.7")));
+        QVERIFY(!attrText(step->attributes, QStringLiteral("peer")).toString()
+                     .contains(QStringLiteral("2001:db8")));
+        QVERIFY(attrText(step->attributes, QStringLiteral("endpoint")).toString()
+                    .endsWith(QStringLiteral(":47984")));
+        QCOMPARE(attrText(step->attributes, QStringLiteral("port")).toInt(), 47989);
+        // The retained-off-rig copy that carried this line is the spool the child held: prove the
+        // child's own last spool write is clean too (drainBeforeSignOut rewrites it before exit).
+        QDir spoolDir(spool.path());
+        for (const QString& name : spoolDir.entryList(QDir::Files)) {
+            QFile file(spoolDir.filePath(name));
+            if (!file.open(QIODevice::ReadOnly)) continue;
+            const QByteArray retained = file.readAll();
+            QVERIFY2(!retained.contains("203.0.113.7"), "a retained spool copy kept the address");
+            QVERIFY2(!retained.contains("2001:db8"), "a retained spool copy kept the IPv6 address");
+        }
     }
 
     void hostileFixtureEmissionsReachTheRealEnvelopeCollector()
@@ -2438,7 +2593,7 @@ private slots:
 
         const QList<QByteArray> hostileValues = {
             QByteArray(HostileFixtures::RigAddress), QByteArray(HostileFixtures::RigAddressWithPort),
-            QByteArray(HostileFixtures::Pin), QByteArray(HostileFixtures::Bearer),
+            QByteArray(HostileFixtures::Bearer),
             QByteArray(HostileFixtures::PemHeader), QByteArray(HostileFixtures::Email),
             QByteArray(HostileFixtures::Phone), QByteArray(HostileFixtures::PairingSecret),
             QByteArray(HostileFixtures::ResponseFragment),
@@ -2450,6 +2605,136 @@ private slots:
                                         .arg(QString::fromLatin1(hostile))));
             }
         }
+
+        // The PIN is four raw digits, so a byte scan over serialized JSON can match a random
+        // duration or trace fragment (LEARNINGS 168). Check only decoded string fields, where a
+        // real leak would appear as a value.
+        const QString pin = QString::fromLatin1(HostileFixtures::Pin);
+        bool pinLeaked = false;
+        for (const ParsedLogItem& log : scan.logs) {
+            if (log.body.contains(pin) || log.level.contains(pin)) {
+                pinLeaked = true;
+            }
+            for (auto it = log.attributes.constBegin(); it != log.attributes.constEnd(); ++it) {
+                const QJsonValue value = it.value().toObject().value(QStringLiteral("value"));
+                if (value.isString() && value.toString().contains(pin)) {
+                    pinLeaked = true;
+                }
+            }
+        }
+        for (const ParsedMetric& metric : scan.metrics) {
+            if (metric.name.contains(pin)) {
+                pinLeaked = true;
+            }
+            for (auto it = metric.attributes.constBegin(); it != metric.attributes.constEnd(); ++it) {
+                const QJsonValue value = it.value().toObject().value(QStringLiteral("value"));
+                if (value.isString() && value.toString().contains(pin)) {
+                    pinLeaked = true;
+                }
+            }
+        }
+        QVERIFY2(!pinLeaked, "hostile PIN reached a decoded diagnostics string");
+    }
+
+    void signedInOfflineSdkDiagnosticsSurviveAndDrainAfterRestart()
+    {
+        QTemporaryDir db, spool, runState;
+        QVERIFY(db.isValid() && spool.isValid() && runState.isValid());
+        QTcpServer collector;
+        // Real failed WinHTTP transport, no mock SDK hand-off - and a port that is guaranteed to
+        // refuse the child's connect when it flushes (see findUnusedLoopbackPort).
+        quint16 port = 0;
+        QVERIFY2(findUnusedLoopbackPort(&port),
+                 "every candidate loopback DSN port accepts a connection");
+        const QString dsn = QStringLiteral("http://publickey@127.0.0.1:%1/1").arg(port);
+        const auto arguments = [&](const QString& scenario) {
+            return QStringList{QStringLiteral("--diag-child"), scenario, dsn,
+                               db.path(), m_handlerPath, spool.path(), runState.path()};
+        };
+        QProcess offline;
+        offline.setProgram(m_appPath);
+        offline.setArguments(arguments(QStringLiteral("sdk-offline-queue")));
+        offline.start();
+        QVERIFY(offline.waitForStarted(5000));
+        QTRY_COMPARE_WITH_TIMEOUT(offline.state(), QProcess::NotRunning, 30000);
+        QCOMPARE(offline.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(offline.exitCode() == 0, offline.readAllStandardError().constData());
+        const QByteArray offlineReport = offline.readAllStandardOutput();
+        QVERIFY(offlineReport.contains("EMISSION_MS="));
+        // The child's own flush result, not a hopeful wait: only FLUSH_OK=1 says its failed send
+        // classified (and wrote the cache) before the process exited. The child never calls
+        // `sentry_close()`, so anything still in flight when it exits is gone.
+        const QRegularExpressionMatch flushMatch =
+            QRegularExpression(QStringLiteral("FLUSH_OK=(\\d+)")).match(QString::fromUtf8(offlineReport));
+        QVERIFY2(flushMatch.hasMatch(),
+                 qPrintable(QStringLiteral("no flush result in: %1").arg(QString::fromUtf8(offlineReport))));
+        QCOMPARE(flushMatch.captured(1), QStringLiteral("1"));
+        QVERIFY(QFile::exists(runState.path() + QStringLiteral("/profile/telemetry.json")));
+
+        QList<QByteArray> persisted;
+        QDir cache(db.path() + QStringLiteral("/cache"));
+        QStringList originals;
+        // FLUSH_OK=1 already guarantees the write completed before the child exited; the bounded
+        // retry only covers filesystem visibility of a file written moments earlier.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !(originals = cache.entryList({QStringLiteral("*.envelope")}, QDir::Files)).isEmpty(), 2000);
+        QVERIFY2(!originals.isEmpty(), "signed-in network failure must persist actual SDK envelopes");
+        for (const QString& fileName : originals) {
+            QFile file(cache.filePath(fileName));
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            persisted.append(file.readAll());
+        }
+        const EnvelopeScan before = scanEnvelopes(persisted);
+        QByteArray cacheEvidence;
+        for (const QByteArray& envelope : persisted) cacheEvidence += envelope.left(1200) + '\n';
+        const QStringList bodies{QStringLiteral("play.step"), QStringLiteral("stream.rollup"),
+                                 QStringLiteral("play.summary")};
+        for (const QString& body : bodies) {
+            const ParsedLogItem original = findLog(before, body);
+            QVERIFY2(original.found, qPrintable(body + QStringLiteral(" must be in SDK disk cache: ")
+                                               + QString::fromUtf8(cacheEvidence)));
+            QCOMPARE(original.attributes.value("user.id").toObject().value("value").toString(),
+                     QStringLiteral("acct-diag-child"));
+            QVERIFY(original.attributes.value("seathub.logged_at").toObject().value("value").toDouble() > 0);
+            QVERIFY(original.timestamp.toDouble() > 0);
+        }
+        // These originals have left LogShipper: replay must not be rescued by the
+        // signed-out JSONL path that the older offline test exercises.
+        for (const QString& fileName : QDir(spool.path()).entryList({QStringLiteral("*.jsonl")}, QDir::Files)) {
+            QFile file(QDir(spool.path()).filePath(fileName));
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QByteArray lines = file.readAll();
+            for (const QString& body : bodies) QVERIFY(!lines.contains(body.toUtf8()));
+        }
+
+        QList<QByteArray> delivered;
+        wireEnvelopeCollector(&collector, &delivered);
+        QVERIFY(collector.listen(QHostAddress::LocalHost, port)); // SAME DSN after restart
+        QProcess online;
+        online.setProgram(m_appPath);
+        online.setArguments(arguments(QStringLiteral("sdk-offline-drain")));
+        online.start();
+        QVERIFY(online.waitForStarted(5000));
+        QTRY_COMPARE_WITH_TIMEOUT(online.state(), QProcess::NotRunning, 30000);
+        QCOMPARE(online.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(online.exitCode(), 0);
+        // Same guarantee on the way back: the drain's own flush completed before it exited, so an
+        // undelivered original below is a real drain failure, not a process that quit too early.
+        const QByteArray onlineReport = online.readAllStandardOutput();
+        QVERIFY2(onlineReport.contains("FLUSH_OK=1"),
+                 qPrintable(QStringLiteral("drain flush did not complete: %1")
+                                .arg(QString::fromUtf8(onlineReport))));
+        for (const QString& body : bodies) QTRY_VERIFY_WITH_TIMEOUT(hasLog(delivered, body), 15000);
+        const EnvelopeScan after = scanEnvelopes(delivered);
+        for (const QString& body : bodies) {
+            const ParsedLogItem original = findLog(before, body);
+            const ParsedLogItem replayed = findLog(after, body);
+            QCOMPARE(replayed.body, original.body);
+            QCOMPARE(replayed.level, original.level);
+            QCOMPARE(replayed.attributes, original.attributes); // includes original logged_at and identity
+            QCOMPARE(replayed.timestamp, original.timestamp);
+        }
+        for (const QString& fileName : originals) QVERIFY(!QFile::exists(cache.filePath(fileName)));
     }
 
     void offlineDiagnosticsAreDeliveredByTheNextProcess()

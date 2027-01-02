@@ -261,8 +261,37 @@ PairingHandshakeResult runUpstreamWarmReturnCheck(const PairingTarget& target,
 
         // Paired, under the pin this run already held: the host record is completed the way a full
         // pairing completes it, and the engine streams from it. Nothing is persisted.
+        // A reconnect only resumes: with no app running on the PC, the engine would start a new one.
+        if (target.samePcOnly && host->computer()->currentGameId == 0) {
+            return result;
+        }
+
         host->pinCertificate(heldHostCertificatePem);
         host->fetchAppList();
+        if (host->appListUnreachable()) {
+            // WR-01: the server answered but its app list got no answer. For a reconnect this is a
+            // temporary no-answer (ask again inside the window), not a refusal or wrong PC.
+            result.ok = false;
+            result.unreachable = true;
+            result.clientIdentity.clear();
+            result.host.reset();
+            return result;
+        }
+        if (target.samePcOnly) {
+            // WR-05: resume only the game actually running on the PC; a nonzero id missing from the
+            // fetched list must not fall through to a different sole visible app.
+            const int runningId = host->computer()->currentGameId;
+            bool listed = false;
+            for (const NvApp& app : host->computer()->appList) {
+                if (app.id == runningId) {
+                    listed = true;
+                    break;
+                }
+            }
+            if (runningId == 0 || !listed) {
+                return result;
+            }
+        }
 
         result.clientIdentity = ownClientCertificateFingerprint();
         if (result.clientIdentity.isEmpty()) {
@@ -272,8 +301,16 @@ PairingHandshakeResult runUpstreamWarmReturnCheck(const PairingTarget& target,
         result.ok = true;
         return result;
     }
+    catch (const QtNetworkReplyException&) {
+        result.ok = false;
+        result.unreachable = true;
+        result.clientIdentity.clear();
+        result.host.reset();
+        qCInfo(seathubPairingHandshake) << "the warm-return check got no answer";
+        return result;
+    }
     catch (...) {
-        // A refused pin, an unreachable rig or an unreadable answer: the normal pairing decides.
+        // A refused pin or an unreadable answer: the normal pairing decides.
         result.ok = false;
         result.clientIdentity.clear();
         result.host.reset();
