@@ -22,6 +22,18 @@ QString body(quint64 minutes)
     return QStringLiteral("%1 h %2 min").arg(hours).arg(rest, 2, 10, QLatin1Char('0'));
 }
 
+// The same two parts as `body`, in the short words: `8m`, `10h 00m`.
+QString shortBody(quint64 minutes)
+{
+    const quint64 hours = minutes / 60;
+    const quint64 rest = minutes % 60;
+
+    if (hours == 0) {
+        return QStringLiteral("%1m").arg(rest);
+    }
+    return QStringLiteral("%1h %2m").arg(hours).arg(rest, 2, 10, QLatin1Char('0'));
+}
+
 } // namespace
 
 QString durationText(qint64 minutes)
@@ -36,4 +48,18 @@ QString signedDurationText(qint64 minutes)
         return body(0);
     }
     return (minutes > 0 ? QLatin1Char('+') : QLatin1Char('-')) + body(magnitude(minutes));
+}
+
+QString shortDurationText(qint64 minutes)
+{
+    const QString text = shortBody(magnitude(minutes));
+    return minutes < 0 ? QLatin1Char('-') + text : text;
+}
+
+QString signedShortDurationText(qint64 minutes)
+{
+    if (minutes == 0) {
+        return shortBody(0);
+    }
+    return (minutes > 0 ? QLatin1Char('+') : QLatin1Char('-')) + shortBody(magnitude(minutes));
 }

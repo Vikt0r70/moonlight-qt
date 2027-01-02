@@ -10068,6 +10068,20 @@ private slots:
         QCOMPARE(signedDurationText(minutes), signedText);
     }
 
+    // The short form the redrawn screens use (plan 10-03): `14h 20m`, and signed for an entry.
+    void shortDurationsAreTheDrawnForm()
+    {
+        QCOMPARE(shortDurationText(860), QStringLiteral("14h 20m"));
+        QCOMPARE(shortDurationText(8), QStringLiteral("8m"));
+        QCOMPARE(shortDurationText(0), QStringLiteral("0m"));
+        QCOMPARE(shortDurationText(600), QStringLiteral("10h 00m"));
+        QCOMPARE(shortDurationText(-134), QStringLiteral("-2h 14m"));
+
+        QCOMPARE(signedShortDurationText(600), QStringLiteral("+10h 00m"));
+        QCOMPARE(signedShortDurationText(-134), QStringLiteral("-2h 14m"));
+        QCOMPARE(signedShortDurationText(0), QStringLiteral("0m"));
+    }
+
     // --- Plan 15 (Task 2): the facade's own telemetry identity wiring --------------------------
 
     void identityAfterInteractiveSignInSetsUserAndIssuesOneTelemetryRequest()

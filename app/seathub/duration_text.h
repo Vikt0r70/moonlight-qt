@@ -9,8 +9,10 @@
 // draws as a duration: the balance element, the HUD's `Credit left`, a session's length, the
 // profile totals and every credit row (FLOW-09).
 //
-// Every client surface calls these two functions. A second formatter anywhere in `app/seathub/`
-// or `app/gui/` is a defect: two of them is how "35 min" and "0 h 35 min" end up on one screen.
+// Every client surface calls the functions here: the screens use the short form (`14h 20m`), the
+// figures over the picture the long one (`14 h 20 min`), both from this file. A formatter anywhere
+// else in `app/seathub/` or `app/gui/` is a defect: two of them is how "35 min" and "0 h 35 min"
+// end up on one screen.
 // The input is always a wallet or ledger fact the server sent; nothing here does arithmetic on it
 // beyond splitting it into hours and minutes.
 
@@ -24,3 +26,9 @@ QString durationText(qint64 minutes);
 /// The ledger-row form: a leading `+` for a credit, `-` for a debit, and a plain `0 min` for
 /// zero (`+1 h 00 min`, `-45 min`, `0 min`).
 QString signedDurationText(qint64 minutes);
+
+/// The short form of `durationText`: `14h 20m` / `8m` / `0m` / `10h 00m` / `-2h 14m`.
+QString shortDurationText(qint64 minutes);
+
+/// The short form of `signedDurationText`: `+10h 00m`, `-2h 14m`, `0m`.
+QString signedShortDurationText(qint64 minutes);
