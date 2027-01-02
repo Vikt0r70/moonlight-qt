@@ -68,6 +68,7 @@ Rectangle {
             variant: "quiet"
             size: "small"
             text: root.linkText
+            animate: root.client ? root.client.animationEffects !== false : true
             onClicked: root.linkActivated()
         }
     }

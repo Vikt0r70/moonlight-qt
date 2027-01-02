@@ -69,6 +69,7 @@ Item {
                 id: chooseButton
                 variant: "ghost"
                 text: qsTr("Choose file")
+                animate: root.client ? root.client.animationEffects !== false : true
                 onClicked: picker.open()
             }
 
