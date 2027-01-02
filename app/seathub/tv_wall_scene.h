@@ -63,6 +63,7 @@ public:
 
     // Advance by dt seconds (at most 0.05 is enforced by the caller; still mode passes 0).
     void update(double dt);
+    void upload(); // fills textureData() for the current state
 
     // Snapshot for the renderer.
     int tvCount() const { return m_tvCount; }
@@ -144,7 +145,6 @@ private:
     int pickHover() const;
     void buildView();
     void updateStill();
-    void upload();
     double random01();
 
     bool m_initialized = false;
