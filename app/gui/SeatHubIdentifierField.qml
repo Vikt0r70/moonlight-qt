@@ -55,7 +55,7 @@ Item {
     readonly property bool tagShown: root.mode === "phone"
     /// True when `typed` has the shape of an email address (what the website checks before it sends).
     readonly property bool looksLikeEmail: /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(root.typed)
-                                           && root.typed.length <= 254
+                                            && root.typed.length <= 254
 
     /// The country the customer picked, for the dial code a national number is completed with.
     readonly property var selectedCountry: root.countryFor(root.countryCode)
@@ -71,14 +71,14 @@ Item {
     property real reveal: root.tagShown ? 1.0 : 0.0
     Behavior on reveal {
         enabled: root.animate
-        NumberAnimation { duration: Metrics.motionBase; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: Look.fast; easing.type: Easing.OutCubic }
     }
 
     /// Enter was pressed in the input.
     signal accepted()
 
     implicitWidth: 360
-    implicitHeight: Metrics.touchTarget
+    implicitHeight: Look.fieldHeight
 
     function focusInput() {
         input.forceActiveFocus()
@@ -150,21 +150,77 @@ Item {
         id: frame
         objectName: "identifierFrame"
         anchors.fill: parent
-        radius: Metrics.radiusSm
-        color: Tokens.surface2Default
-        border.width: input.activeFocus || tagButton.activeFocus ? 2 : 1
-        border.color: root.errorText.length > 0 ? Tokens.destructiveDefault
-                      : (input.activeFocus || tagButton.activeFocus ? Tokens.focusDefault
-                                                                      : Tokens.borderDefault)
+        radius: Look.radiusControl
+        color: Look.input
+        border.width: 1
+        border.color: root.errorText.length > 0 ? Look.danger
+                      : (input.activeFocus || tagButton.activeFocus ? Look.accent : Look.outline)
+
+        // The focus ring, 1 outside the border.
+        Rectangle {
+            anchors.fill: parent
+            anchors.margins: -1
+            visible: input.activeFocus || tagButton.activeFocus
+            color: "transparent"
+            radius: Look.radiusControl + 1
+            border.width: 1
+            border.color: Look.accent
+        }
+
+        Text {
+            objectName: "identifierPlaceholder"
+            visible: input.text.length === 0
+            x: input.x
+            width: input.width
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
+            text: qsTr("you@example.com or 079...")
+            color: Look.faint
+            font.family: Look.textFamily
+            font.pointSize: Look.pt(14.5)
+            Accessible.ignored: true
+        }
+
+        TextInput {
+            id: input
+            objectName: "identifierInput"
+            // Discrete, never animated: the text simply sits after the tag while it is shown.
+            x: root.tagShown ? tagButton.x + tagButton.width + 10 : 12
+            width: frame.width - input.x - 12
+            anchors.verticalCenter: parent.verticalCenter
+            clip: true
+            selectByMouse: true
+            autoScroll: true
+            // A bare TextInput is not a tab stop (only the Controls' TextField is), so without this the
+            // keyboard could leave the field and never come back to it (`ui.md` §9, "every action
+            // reachable"). The country tag comes after it in the order.
+            activeFocusOnTab: true
+            enabled: root.enabled
+            color: Look.text
+            selectionColor: Look.accent
+            selectedTextColor: Look.onAccent
+            font.family: Look.textFamily
+            font.pointSize: Look.pt(14.5)
+            inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+            transform: Translate { x: (1 - root.reveal) * -8 }
+
+            Accessible.role: Accessible.EditableText
+            Accessible.name: qsTr("Email or phone")
+            Accessible.description: root.errorText
+
+            onAccepted: root.accepted()
+        }
 
         // The country tag, a sibling of the input. Its slot is laid out at its final width whenever
         // it is shown; it fades and slides in through opacity and a transform.
         Button {
             id: tagButton
             objectName: "countryTag"
-            x: Metrics.s2
+            x: 1
             anchors.verticalCenter: parent.verticalCenter
-            height: 28
+            height: frame.height - 2
+            leftPadding: 12
+            rightPadding: 10
             visible: root.reveal > 0
             opacity: root.reveal
             enabled: root.tagShown && root.enabled
@@ -175,25 +231,24 @@ Item {
             Accessible.name: qsTr("Country code: %1").arg(root.country.name)
 
             contentItem: Row {
-                spacing: Metrics.s1
+                spacing: 4
 
                 Text {
                     objectName: "tagIso"
                     anchors.verticalCenter: parent.verticalCenter
                     text: root.country.iso
-                    color: Tokens.foregroundDefault
-                    font.family: Tokens.fontSansDefault
-                    font.pixelSize: Metrics.fontSm
-                    font.weight: Font.DemiBold
+                    color: Look.text
+                    font.family: Look.monoFamily
+                    font.pointSize: Look.pt(12.5)
                 }
 
                 Text {
                     objectName: "tagDial"
                     anchors.verticalCenter: parent.verticalCenter
                     text: root.country.dial
-                    color: Tokens.foregroundDefault
-                    font.family: Tokens.fontMonoDefault
-                    font.pixelSize: Metrics.fontSm
+                    color: Look.text
+                    font.family: Look.monoFamily
+                    font.pointSize: Look.pt(12.5)
                 }
 
                 // The chevron: a glyph, the fork ships no icon set (WINDOWS #26), at the 20px inline
@@ -203,55 +258,28 @@ Item {
                     objectName: "tagChevron"
                     anchors.verticalCenter: parent.verticalCenter
                     text: "\u25be"
-                    color: Tokens.foregroundMutedDefault
-                    font.family: Tokens.fontSansDefault
-                    font.pixelSize: Metrics.s5
+                    color: Look.muted
+                    font.family: Look.textFamily
+                    font.pixelSize: 20
                     Accessible.ignored: true
                 }
             }
 
-            leftPadding: Metrics.s2
-            rightPadding: Metrics.s2
-
             background: Rectangle {
-                radius: Metrics.radiusXs
-                color: Tokens.surface3Default
+                radius: Look.radiusSmall
+                color: tagButton.hovered ? Look.raised3 : "transparent"
                 border.width: tagButton.activeFocus ? 2 : 0
-                border.color: Tokens.focusDefault
+                border.color: Look.accent
+
+                Rectangle {
+                    anchors.right: parent.right
+                    width: 1
+                    height: parent.height
+                    color: Look.hair
+                }
             }
 
             onClicked: root.openPicker()
-        }
-
-        TextInput {
-            id: input
-            objectName: "identifierInput"
-            // Discrete, never animated: the text simply sits after the tag while it is shown.
-            x: root.tagShown ? tagButton.x + tagButton.width + Metrics.s2 : Metrics.s3
-            width: frame.width - input.x - Metrics.s3
-            anchors.verticalCenter: parent.verticalCenter
-            clip: true
-            selectByMouse: true
-            autoScroll: true
-            // A bare TextInput is not a tab stop (only the Controls' TextField is), so without this the
-            // keyboard could leave the field and never come back to it (`ui.md` §9, "every action
-            // reachable"). The country tag, when it shows, comes first in the order: it is to the
-            // left of the text.
-            activeFocusOnTab: true
-            enabled: root.enabled
-            color: Tokens.foregroundDefault
-            selectionColor: Tokens.primaryDefault
-            selectedTextColor: Tokens.primaryForegroundDefault
-            font.family: Tokens.fontSansDefault
-            font.pixelSize: Metrics.fontBody
-            inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
-            transform: Translate { x: (1 - root.reveal) * -8 }
-
-            Accessible.role: Accessible.EditableText
-            Accessible.name: qsTr("Email or phone")
-            Accessible.description: root.errorText
-
-            onAccepted: root.accepted()
         }
     }
 
@@ -259,7 +287,7 @@ Item {
         id: pickerPopup
         parent: frame
         x: 0
-        y: frame.height + Metrics.s1
+        y: frame.height + 8
         width: 288
         padding: 0
         modal: false

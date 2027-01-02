@@ -8931,15 +8931,17 @@ private slots:
         QVERIFY(list->errorText().isEmpty());
 
         // Date and time in Jordan time, how it ended in the deck's short words, and the length.
-        QCOMPARE(cell(list, 0, CustomerListModel::WhenRole), QStringLiteral("Sat 12 Sep, 21:40"));
-        QCOMPARE(cell(list, 0, CustomerListModel::KindRole), QStringLiteral("You ended it"));
-        QCOMPARE(cell(list, 0, CustomerListModel::AmountRole), QStringLiteral("2 h 15 min"));
-        QCOMPARE(cell(list, 1, CustomerListModel::KindRole), QStringLiteral("Balance ran out"));
-        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("45 min"));
-        QCOMPARE(cell(list, 2, CustomerListModel::WhenRole), QStringLiteral("Fri 11 Sep, 13:00"));
-        QCOMPARE(cell(list, 2, CustomerListModel::KindRole),
+        QCOMPARE(cell(list, 0, CustomerListModel::DateRole),
+                 QStringLiteral("Sep 12, 2026 \u00B7 21:40"));
+        QCOMPARE(cell(list, 0, CustomerListModel::StatusRole), QStringLiteral("Completed"));
+        QCOMPARE(cell(list, 0, CustomerListModel::AmountRole), QStringLiteral("2h 15m"));
+        QCOMPARE(cell(list, 1, CustomerListModel::StatusRole), QStringLiteral("Balance ran out"));
+        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("45m"));
+        QCOMPARE(cell(list, 2, CustomerListModel::DateRole),
+                 QStringLiteral("Sep 11, 2026 \u00B7 13:00"));
+        QCOMPARE(cell(list, 2, CustomerListModel::StatusRole),
                  QStringLiteral("Not started in time, not charged"));
-        QCOMPARE(cell(list, 2, CustomerListModel::AmountRole), QStringLiteral("0 min"));
+        QCOMPARE(cell(list, 2, CustomerListModel::AmountRole), QStringLiteral("0m"));
 
         // The first page: a page of fifteen and no cursor at all.
         QCOMPARE(CustomerListModel::kPageSize, 15);
@@ -8976,10 +8978,10 @@ private slots:
         QVERIFY(!list->loadingMore());
         QVERIFY(!list->hasMore());
         // Appended after the two already there, in the order the server gave them.
-        QCOMPARE(cell(list, 0, CustomerListModel::AmountRole), QStringLiteral("10 min"));
-        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("20 min"));
-        QCOMPARE(cell(list, 2, CustomerListModel::AmountRole), QStringLiteral("30 min"));
-        QCOMPARE(cell(list, 3, CustomerListModel::AmountRole), QStringLiteral("40 min"));
+        QCOMPARE(cell(list, 0, CustomerListModel::AmountRole), QStringLiteral("10m"));
+        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("20m"));
+        QCOMPARE(cell(list, 2, CustomerListModel::AmountRole), QStringLiteral("30m"));
+        QCOMPARE(cell(list, 3, CustomerListModel::AmountRole), QStringLiteral("40m"));
         // Two rows arrived, once: what was on screen was not asked for again.
         QCOMPARE(inserted.count(), 1);
         QCOMPARE(m_fake->queriesFor(QStringLiteral("/api/sessions")),
@@ -9049,7 +9051,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(list->count(), 3, 15000);
         QVERIFY(!list->moreFailed());
         QVERIFY(list->errorText().isEmpty());
-        QCOMPARE(cell(list, 2, CustomerListModel::AmountRole), QStringLiteral("30 min"));
+        QCOMPARE(cell(list, 2, CustomerListModel::AmountRole), QStringLiteral("30m"));
     }
 
     void aPageThatNeverArrivedSaysTheDecksOfflineSentenceAndKeepsTheRows()
@@ -9186,8 +9188,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(list->status(), QStringLiteral("ready"), 15000);
         QTest::qWait(600);
         QCOMPARE(list->count(), 2);
-        QCOMPARE(cell(list, 0, CustomerListModel::AmountRole), QStringLiteral("10 min"));
-        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("20 min"));
+        QCOMPARE(cell(list, 0, CustomerListModel::AmountRole), QStringLiteral("10m"));
+        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("20m"));
     }
 
     // The other two lists' rows (D-15) -----------------------------------------------------------------
@@ -9207,10 +9209,10 @@ private slots:
         client.loadFirstPage(QStringLiteral("sessions"));
         QTRY_COMPARE_WITH_TIMEOUT(list->status(), QStringLiteral("ready"), 15000);
         QCOMPARE(list->count(), 2);
-        QCOMPARE(cell(list, 0, CustomerListModel::KindRole), QStringLiteral("Ended by your new Play"));
-        QCOMPARE(cell(list, 1, CustomerListModel::KindRole), QStringLiteral("Ended by your new Play"));
-        QCOMPARE(cell(list, 0, CustomerListModel::AmountRole), QStringLiteral("12 min"));
-        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("1 min"));
+        QCOMPARE(cell(list, 0, CustomerListModel::StatusRole), QStringLiteral("Ended by your new Play"));
+        QCOMPARE(cell(list, 1, CustomerListModel::StatusRole), QStringLiteral("Ended by your new Play"));
+        QCOMPARE(cell(list, 0, CustomerListModel::AmountRole), QStringLiteral("12m"));
+        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("1m"));
     }
 
     void creditHistoryRowsSayThePlainKindAndTheSignedAmount()
@@ -9238,19 +9240,22 @@ private slots:
         QCOMPARE(list->count(), 8);
 
         const QStringList kinds = { QStringLiteral("Top-up"), QStringLiteral("First top-up bonus"),
-                                    QStringLiteral("Played"), QStringLiteral("Refund"),
+                                    QStringLiteral("Session usage"), QStringLiteral("Refund"),
                                     QStringLiteral("Adjustment by support"),
                                     QStringLiteral("Unpaid minutes"),
                                     QStringLiteral("Minutes returned"),
                                     QStringLiteral("Held the PC") };
-        const QStringList amounts = { QStringLiteral("+5 h 00 min"), QStringLiteral("+1 h 00 min"),
-                                      QStringLiteral("-1 min"), QStringLiteral("+45 min"),
-                                      QStringLiteral("-1 h 30 min"), QStringLiteral("-5 min"),
-                                      QStringLiteral("+7 min"), QStringLiteral("-1 min") };
+        const QStringList amounts = { QStringLiteral("+5h 00m"), QStringLiteral("+1h 00m"),
+                                      QStringLiteral("-1m"), QStringLiteral("+45m"),
+                                      QStringLiteral("-1h 30m"), QStringLiteral("-5m"),
+                                      QStringLiteral("+7m"), QStringLiteral("-1m") };
         for (int row = 0; row < 8; ++row) {
-            QCOMPARE(cell(list, row, CustomerListModel::WhenRole), QStringLiteral("Sat 12 Sep, 21:40"));
-            QCOMPARE(cell(list, row, CustomerListModel::KindRole), kinds.at(row));
+            QCOMPARE(cell(list, row, CustomerListModel::DateRole), QStringLiteral("Sep 12, 2026"));
+            QCOMPARE(cell(list, row, CustomerListModel::TitleRole), kinds.at(row));
             QCOMPARE(cell(list, row, CustomerListModel::AmountRole), amounts.at(row));
+            // Minutes that came in are marked; minutes that went out are not.
+            QCOMPARE(cell(list, row, CustomerListModel::AmountToneRole),
+                     amounts.at(row).startsWith(QLatin1Char('+')) ? QStringLiteral("good") : QString());
             QVERIFY(cell(list, row, CustomerListModel::ToneRole).isEmpty());
         }
     }
@@ -9272,15 +9277,16 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(list->status(), QStringLiteral("ready"), 15000);
         QCOMPARE(list->count(), 2);
 
-        QCOMPARE(cell(list, 0, CustomerListModel::WhenRole), QStringLiteral("Sun 13 Sep, 12:00"));
-        QCOMPARE(cell(list, 0, CustomerListModel::KindRole), QStringLiteral("Waiting"));
-        QCOMPARE(cell(list, 0, CustomerListModel::ToneRole), QStringLiteral("waiting"));
-        QVERIFY2(cell(list, 0, CustomerListModel::AmountRole).isEmpty(),
-                 "no minutes are shown while the notice is open");
+        QCOMPARE(cell(list, 0, CustomerListModel::DateRole),
+                 QStringLiteral("Sep 13, 2026 \u00B7 CliQ"));
+        QCOMPARE(cell(list, 0, CustomerListModel::StatusRole), QStringLiteral("Waiting"));
+        QCOMPARE(cell(list, 0, CustomerListModel::ToneRole), QStringLiteral("faint"));
+        QVERIFY2(cell(list, 0, CustomerListModel::AmountRole) == QStringLiteral("-"),
+                 "no hours are shown while the notice is open");
 
-        QCOMPARE(cell(list, 1, CustomerListModel::KindRole), QStringLiteral("Credited"));
-        QCOMPARE(cell(list, 1, CustomerListModel::ToneRole), QStringLiteral("credited"));
-        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("+5 h 00 min"));
+        QCOMPARE(cell(list, 1, CustomerListModel::StatusRole), QStringLiteral("Hours added"));
+        QCOMPARE(cell(list, 1, CustomerListModel::ToneRole), QStringLiteral("good"));
+        QCOMPARE(cell(list, 1, CustomerListModel::AmountRole), QStringLiteral("+5h 00m"));
     }
 
     void noRowNamesARigEvenWhenTheBodyHandsOneOver()
@@ -9299,7 +9305,7 @@ private slots:
 
         QCOMPARE(list->count(), 2);
         const QHash<int, QByteArray> roles = list->roleNames();
-        QCOMPARE(roles.size(), 4);
+        QCOMPARE(roles.size(), 6);
         for (int row = 0; row < list->count(); ++row) {
             for (auto it = roles.constBegin(); it != roles.constEnd(); ++it) {
                 const QString text = cell(list, row, it.key());
@@ -9336,6 +9342,97 @@ private slots:
                QStringLiteral("amountMinutes +"), QStringLiteral("creditedMinutes +") }) {
             QVERIFY2(!source.contains(forbidden), qPrintable(forbidden));
         }
+    }
+
+    // The drawn columns (10-UI-SPEC.md S10) -------------------------------------------------------------
+
+    void theListsCarryTheDrawnColumns()
+    {
+        SeatHubClient client;
+        reachProfile(client);
+        // This year in Jordan, so that no year is written.
+        const QString year = QString::number(
+            QDateTime::currentDateTimeUtc().addSecs(3 * 60 * 60).date().year());
+
+        m_fake->answerList(
+            QStringLiteral("/api/sessions"), QString(), 200,
+            pageBody("sessions",
+                     { sessionRow(QStringLiteral("a"), 134, QStringLiteral("CUSTOMER_ENDED"),
+                                  year + QStringLiteral("-12-18T18:10:00Z")) },
+                     QString()));
+        m_fake->answerList(
+            QStringLiteral("/api/wallet/history"), QString(), 200,
+            pageBody("entries",
+                     { ledgerRowJson(QStringLiteral("l1"), QStringLiteral("session_debit"), -134,
+                                     year + QStringLiteral("-12-18T10:00:00Z")) },
+                     QString()));
+        QJsonObject notice = noticeRow(QStringLiteral("n1"), year + QStringLiteral("-12-15T09:00:00Z"),
+                                       year + QStringLiteral("-12-15T09:30:00Z"), 600);
+        notice.insert(QStringLiteral("package"), QStringLiteral("starter"));
+        m_fake->answerList(QStringLiteral("/api/topup-notices"), QString(), 200,
+                           pageBody("notices", { notice }, QString()));
+
+        client.loadFirstPage(QStringLiteral("sessions"));
+        client.loadFirstPage(QStringLiteral("credit"));
+        client.loadFirstPage(QStringLiteral("topups"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.sessionHistory()->count(), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.creditHistory()->count(), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.topupHistory()->count(), 1, 15000);
+
+        CustomerListModel* sessions = client.sessionHistory();
+        QCOMPARE(cell(sessions, 0, CustomerListModel::TitleRole), QStringLiteral("Cloud PC session"));
+        QCOMPARE(cell(sessions, 0, CustomerListModel::StatusRole), QStringLiteral("Completed"));
+        QCOMPARE(cell(sessions, 0, CustomerListModel::ToneRole), QStringLiteral("good"));
+        QCOMPARE(cell(sessions, 0, CustomerListModel::AmountRole), QStringLiteral("2h 14m"));
+        QCOMPARE(cell(sessions, 0, CustomerListModel::DateRole), QStringLiteral("Dec 18 \u00B7 21:10"));
+
+        CustomerListModel* credit = client.creditHistory();
+        QCOMPARE(cell(credit, 0, CustomerListModel::TitleRole), QStringLiteral("Session usage"));
+        QCOMPARE(cell(credit, 0, CustomerListModel::AmountRole), QStringLiteral("-2h 14m"));
+        QCOMPARE(cell(credit, 0, CustomerListModel::DateRole), QStringLiteral("Dec 18"));
+
+        CustomerListModel* topups = client.topupHistory();
+        QCOMPARE(cell(topups, 0, CustomerListModel::TitleRole),
+                 QStringLiteral("Starter \u00B7 10 hours"));
+        QCOMPARE(cell(topups, 0, CustomerListModel::StatusRole), QStringLiteral("Hours added"));
+        QCOMPARE(cell(topups, 0, CustomerListModel::ToneRole), QStringLiteral("good"));
+        QCOMPARE(cell(topups, 0, CustomerListModel::AmountRole), QStringLiteral("+10h 00m"));
+        QCOMPARE(cell(topups, 0, CustomerListModel::DateRole), QStringLiteral("Dec 15 \u00B7 CliQ"));
+    }
+
+    void aWaitingTopupNamesNoHours()
+    {
+        SeatHubClient client;
+        reachProfile(client);
+        QJsonObject named = noticeRow(QStringLiteral("n1"), QStringLiteral("2026-09-13T09:00:00Z"),
+                                      QString(), 0);
+        named.insert(QStringLiteral("package"), QStringLiteral("standard"));
+        const QJsonObject unnamed = noticeRow(QStringLiteral("n2"),
+                                              QStringLiteral("2026-09-10T09:00:00Z"), QString(), 0);
+        m_fake->answerList(QStringLiteral("/api/topup-notices"), QString(), 200,
+                           pageBody("notices", { named, unnamed }, QString()));
+
+        client.loadFirstPage(QStringLiteral("topups"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.topupHistory()->count(), 2, 15000);
+
+        CustomerListModel* topups = client.topupHistory();
+        QCOMPARE(cell(topups, 0, CustomerListModel::TitleRole), QStringLiteral("Regular"));
+        QCOMPARE(cell(topups, 0, CustomerListModel::StatusRole), QStringLiteral("Waiting"));
+        QCOMPARE(cell(topups, 0, CustomerListModel::AmountRole), QStringLiteral("-"));
+        QCOMPARE(cell(topups, 1, CustomerListModel::TitleRole), QStringLiteral("Top-up"));
+    }
+
+    void everyCreditRowHasAName()
+    {
+        QCOMPARE(::ledgerKindText(QStringLiteral("rate_adjustment")),
+                 QStringLiteral("Off-peak discount"));
+        QCOMPARE(::ledgerKindText(QStringLiteral("something_new")), QStringLiteral("Minutes"));
+    }
+
+    void aFailedStartIsNotCalledFree()
+    {
+        QCOMPARE(::endReasonShortText(QStringLiteral("CONNECT_FAILED")),
+                 QStringLiteral("Didn't start"));
     }
 
     // The totals (CUST-14, D-13) -----------------------------------------------------------------------
@@ -9555,7 +9652,7 @@ private slots:
         client.loadFirstPage(QStringLiteral("sessions"));
         QTRY_COMPARE_WITH_TIMEOUT(client.sessionHistory()->count(), 2, 15000);
         QCOMPARE(cell(client.sessionHistory(), 0, CustomerListModel::AmountRole),
-                 QStringLiteral("1 h 39 min"));
+                 QStringLiteral("1h 39m"));
         QTRY_COMPARE_WITH_TIMEOUT(client.hoursPlayedText(), QStringLiteral("3 h 20 min"), 15000);
     }
 
@@ -9589,11 +9686,13 @@ private slots:
                 QVERIFY2(meta->indexOfProperty(name) >= 0, name);
             }
             const QHash<int, QByteArray> roles = list->roleNames();
-            QCOMPARE(roles.size(), 4);
-            QCOMPARE(roles.value(CustomerListModel::WhenRole), QByteArrayLiteral("whenText"));
-            QCOMPARE(roles.value(CustomerListModel::KindRole), QByteArrayLiteral("kindText"));
-            QCOMPARE(roles.value(CustomerListModel::AmountRole), QByteArrayLiteral("amountText"));
+            QCOMPARE(roles.size(), 6);
+            QCOMPARE(roles.value(CustomerListModel::TitleRole), QByteArrayLiteral("titleText"));
+            QCOMPARE(roles.value(CustomerListModel::StatusRole), QByteArrayLiteral("statusText"));
             QCOMPARE(roles.value(CustomerListModel::ToneRole), QByteArrayLiteral("tone"));
+            QCOMPARE(roles.value(CustomerListModel::AmountRole), QByteArrayLiteral("amountText"));
+            QCOMPARE(roles.value(CustomerListModel::AmountToneRole), QByteArrayLiteral("amountTone"));
+            QCOMPARE(roles.value(CustomerListModel::DateRole), QByteArrayLiteral("dateText"));
         }
     }
 
@@ -9604,20 +9703,20 @@ private slots:
         QTest::addColumn<QString>("key");
         QTest::addColumn<QString>("text");
 
-        QTest::newRow("CUSTOMER_ENDED") << "CUSTOMER_ENDED" << "You ended it";
+        QTest::newRow("CUSTOMER_ENDED") << "CUSTOMER_ENDED" << "Completed";
         QTest::newRow("REPLACED_BY_PLAY") << "REPLACED_BY_PLAY" << "Ended by your new Play";
         QTest::newRow("SEAT_HELD") << "SEAT_HELD" << "Seat held";
-        QTest::newRow("CONNECT_FAILED") << "CONNECT_FAILED" << "Didn't start, not charged";
+        QTest::newRow("CONNECT_FAILED") << "CONNECT_FAILED" << "Didn't start";
         QTest::newRow("BALANCE_EXHAUSTED") << "BALANCE_EXHAUSTED" << "Balance ran out";
-        QTest::newRow("HOST_LOST") << "HOST_LOST" << "Lost contact with the rig";
+        QTest::newRow("HOST_LOST") << "HOST_LOST" << "Lost contact with the PC";
         QTest::newRow("CLIENT_SILENT") << "CLIENT_SILENT" << "Lost contact with your device";
         QTest::newRow("CONNECT_TIMEOUT") << "CONNECT_TIMEOUT" << "Not started in time, not charged";
-        QTest::newRow("READINESS_TIMEOUT") << "READINESS_TIMEOUT" << "Rig wasn't ready, not charged";
-        QTest::newRow("MODE_BOOT_TIMEOUT") << "MODE_BOOT_TIMEOUT" << "Rig didn't come back, not charged";
+        QTest::newRow("READINESS_TIMEOUT") << "READINESS_TIMEOUT" << "PC wasn't ready, not charged";
+        QTest::newRow("MODE_BOOT_TIMEOUT") << "MODE_BOOT_TIMEOUT" << "PC didn't come back, not charged";
         QTest::newRow("GRACE_EXPIRED") << "GRACE_EXPIRED" << "Couldn't reconnect";
         QTest::newRow("RECONNECT_LIMIT") << "RECONNECT_LIMIT" << "Dropped too often";
         QTest::newRow("CLIENT_ABSENT") << "CLIENT_ABSENT" << "Lost contact before start, not charged";
-        QTest::newRow("OWNER_RESERVATION") << "OWNER_RESERVATION" << "Owner reserved the rig";
+        QTest::newRow("OWNER_RESERVATION") << "OWNER_RESERVATION" << "Owner reserved the PC";
         QTest::newRow("TEARDOWN_TIMEOUT") << "TEARDOWN_TIMEOUT" << "Closed after a problem";
         QTest::newRow("OPERATOR_FORCED") << "OPERATOR_FORCED" << "Ended by support";
         QTest::newRow("a reason the deck has no form for") << "SESSION_LOST" << "Ended";
@@ -9640,15 +9739,16 @@ private slots:
 
         QTest::newRow("topup_credit") << "topup_credit" << "Top-up";
         QTest::newRow("first_bonus") << "first_bonus" << "First top-up bonus";
-        QTest::newRow("session_debit") << "session_debit" << "Played";
+        QTest::newRow("session_debit") << "session_debit" << "Session usage";
         QTest::newRow("refund") << "refund" << "Refund";
         QTest::newRow("adjustment") << "adjustment" << "Adjustment by support";
         QTest::newRow("shortfall") << "shortfall" << "Unpaid minutes";
         QTest::newRow("held_return") << "held_return" << "Minutes returned";
         QTest::newRow("hold_debit") << "hold_debit" << "Held the PC";
         QTest::newRow("cancel_minimum_debit") << "cancel_minimum_debit" << "Cancel minimum";
-        // The deck has no word for a kind it does not list, and a guess would be an invented string.
-        QTest::newRow("a kind the deck does not list") << "chargeback" << "";
+        QTest::newRow("rate_adjustment") << "rate_adjustment" << "Off-peak discount";
+        // A kind this app does not know still needs a name.
+        QTest::newRow("a kind the deck does not list") << "chargeback" << "Minutes";
     }
 
     void ledgerKindText()

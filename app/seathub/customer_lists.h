@@ -3,17 +3,17 @@
 // The profile's three histories, as list models the QML draws and pages through (Phase 5 plan 09,
 // CUST-14, D-14, D-15).
 //
-//   SessionListModel        finished sessions:   date and time | how it ended | length
-//   CreditHistoryModel      the ledger:          date | plain kind | signed amount
-//   TopupListModel          the top-up notices:  date sent | waiting or credited | minutes added
+//   SessionListModel        finished sessions:   session | how it ended | length | started
+//   CreditHistoryModel      the ledger:          entry | signed change | date
+//   TopupListModel          the top-up notices:  pack | hours added or waiting | hours | date
 //
 // Three rules the shape of these classes exists to hold:
 //
 //   * A row is already the text the screen draws. Dates are Jordan time (`jordan_time.h`), lengths
 //     and amounts go through the one duration formatter (`duration_text.h`), and how a session ended
 //     or what a ledger entry was are the copy deck's short words - a key from the server never
-//     reaches QML. Nothing here counts, adds or infers anything: every minute a row shows is a number
-//     the server sent, printed as it came (T-05-39).
+//     reaches QML. Nothing here adds or infers a number: every minute a row shows is a number the
+//     server sent (T-05-39), and a top-up's whole hours are that same number read in hours.
 //   * No row names a rig. The contract's session row has no such member, and nothing in this file
 //     reads one (CUST-01, T-05-37).
 //   * Paging appends. A page is asked for once: a second request while one is in flight is ignored,
@@ -34,14 +34,14 @@
 
 #include "control_plane_client.h"
 
-/// `copy.md` § Session end reasons, short forms (C6d): how a session ended in a few plain words. The
+/// How a session ended in a few plain words (10-UI-SPEC.md S10; `copy.md` C6d). The
 /// key is the server's `end_reason`; it is never shown. Any reason the deck has no form for reads
 /// `Ended`, and no reason at all reads `Ended` too.
 QString endReasonShortText(const QString& endReason);
 
 /// `copy.md` § Menu and profile, ledger kinds (C6e): what a ledger entry was, in plain words. The key
-/// is the server's `kind`; it is never shown. A kind the deck has no word for reads as nothing, not
-/// as a guess.
+/// is the server's `kind`; it is never shown. A kind the app does not know reads `Minutes`, so that
+/// no row is without a name.
 QString ledgerKindText(const QString& kind);
 
 class CustomerListModel : public QAbstractListModel
@@ -71,14 +71,18 @@ class CustomerListModel : public QAbstractListModel
 
 public:
     enum Role {
-        /// `Thu 12 Sep, 21:40`
-        WhenRole = Qt::UserRole + 1,
-        /// How it ended, what it was, or waiting/credited.
-        KindRole,
-        /// The length, the signed amount, or the minutes added (blank while waiting).
-        AmountRole,
-        /// "waiting" | "credited" for a top-up row's status dot; empty for every other row.
+        /// `Cloud PC session`, what the ledger entry was, or the pack (`Starter · 10 hours`).
+        TitleRole = Qt::UserRole + 1,
+        /// How a session ended, or `Waiting` / `Hours added`; empty for a ledger entry.
+        StatusRole,
+        /// "good" | "faint" for the status dot; empty where there is no status.
         ToneRole,
+        /// The length, the signed change, or the hours added (`-` while waiting).
+        AmountRole,
+        /// "good" for minutes that came in, otherwise empty.
+        AmountToneRole,
+        /// `Dec 18`, `Dec 18 · 21:10` for a session, `Dec 15 · CliQ` for a top-up.
+        DateRole,
     };
     Q_ENUM(Role)
 
@@ -125,10 +129,12 @@ protected:
     /// One row as the screen draws it.
     struct Row
     {
-        QString when;
-        QString kind;
-        QString amount;
+        QString title;
+        QString status;
         QString tone;
+        QString amount;
+        QString amountTone;
+        QString date;
     };
 
     explicit CustomerListModel(ControlPlaneClient* plane, QObject* parent);

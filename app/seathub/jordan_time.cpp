@@ -18,6 +18,21 @@ QTimeZone jordanZone()
     return zone;
 }
 
+// Anything that is not an RFC 3339 instant is invalid.
+QDateTime instantOf(const QString& rfc3339)
+{
+    if (rfc3339.isEmpty()) {
+        return QDateTime();
+    }
+    QDateTime instant = QDateTime::fromString(rfc3339, Qt::ISODate);
+    // A timestamp with no zone at all is not RFC 3339, but every instant the database holds is UTC
+    // (AGENTS.md), so it is read as UTC; Qt would otherwise read it as the machine's local time.
+    if (instant.isValid() && instant.timeSpec() == Qt::LocalTime) {
+        instant.setTimeZone(QTimeZone::utc());
+    }
+    return instant;
+}
+
 } // namespace
 
 QString jordanDateTimeText(const QDateTime& instant)
@@ -37,14 +52,22 @@ QString jordanMomentText(const QDateTime& instant)
 
 QString jordanDateTimeText(const QString& rfc3339)
 {
-    if (rfc3339.isEmpty()) {
+    return jordanDateTimeText(instantOf(rfc3339));
+}
+
+QString jordanDayText(const QString& rfc3339, bool withTime)
+{
+    const QDateTime instant = instantOf(rfc3339);
+    if (!instant.isValid()) {
         return QString();
     }
-    QDateTime instant = QDateTime::fromString(rfc3339, Qt::ISODate);
-    // A timestamp with no zone at all is not RFC 3339, but every instant the database holds is UTC
-    // (AGENTS.md), so it is read as UTC; Qt would otherwise read it as the machine's local time.
-    if (instant.isValid() && instant.timeSpec() == Qt::LocalTime) {
-        instant.setTimeZone(QTimeZone::utc());
+    const QDateTime local = instant.toTimeZone(jordanZone());
+    const int thisYear = QDateTime::currentDateTimeUtc().toTimeZone(jordanZone()).date().year();
+    const QString day = QLocale::c().toString(
+        local, local.date().year() == thisYear ? QStringLiteral("MMM dd")
+                                               : QStringLiteral("MMM dd, yyyy"));
+    if (!withTime) {
+        return day;
     }
-    return jordanDateTimeText(instant);
+    return day + QStringLiteral(" \u00B7 ") + QLocale::c().toString(local, QStringLiteral("HH:mm"));
 }

@@ -9,8 +9,8 @@
 
 namespace {
 
-// `copy.md` § Session end reasons, short forms (C6d). Verbatim; the key is the server's and is never
-// drawn. Every key has its own form, as the deck's table has it.
+// The short words of 10-UI-SPEC.md S10 (`copy.md` § Session end reasons, C6d). Verbatim; the key is
+// the server's and is never drawn. Every key has its own form.
 struct EndReasonForm
 {
     const char* key;
@@ -18,20 +18,20 @@ struct EndReasonForm
 };
 
 const EndReasonForm kEndReasonForms[] = {
-    { "CUSTOMER_ENDED", "You ended it" },
+    { "CUSTOMER_ENDED", "Completed" },
     { "REPLACED_BY_PLAY", "Ended by your new Play" },
     { "SEAT_HELD", "Seat held" },
-    { "CONNECT_FAILED", "Didn't start, not charged" },
+    { "CONNECT_FAILED", "Didn't start" },
     { "BALANCE_EXHAUSTED", "Balance ran out" },
-    { "HOST_LOST", "Lost contact with the rig" },
+    { "HOST_LOST", "Lost contact with the PC" },
     { "CLIENT_SILENT", "Lost contact with your device" },
     { "CONNECT_TIMEOUT", "Not started in time, not charged" },
-    { "READINESS_TIMEOUT", "Rig wasn't ready, not charged" },
-    { "MODE_BOOT_TIMEOUT", "Rig didn't come back, not charged" },
+    { "READINESS_TIMEOUT", "PC wasn't ready, not charged" },
+    { "MODE_BOOT_TIMEOUT", "PC didn't come back, not charged" },
     { "GRACE_EXPIRED", "Couldn't reconnect" },
     { "RECONNECT_LIMIT", "Dropped too often" },
     { "CLIENT_ABSENT", "Lost contact before start, not charged" },
-    { "OWNER_RESERVATION", "Owner reserved the rig" },
+    { "OWNER_RESERVATION", "Owner reserved the PC" },
     { "TEARDOWN_TIMEOUT", "Closed after a problem" },
     { "OPERATOR_FORCED", "Ended by support" },
 };
@@ -40,7 +40,7 @@ const EndReasonForm kEndReasonForms[] = {
 const EndReasonForm kLedgerKinds[] = {
     { "topup_credit", "Top-up" },
     { "first_bonus", "First top-up bonus" },
-    { "session_debit", "Played" },
+    { "session_debit", "Session usage" },
     { "refund", "Refund" },
     { "adjustment", "Adjustment by support" },
     { "shortfall", "Unpaid minutes" },
@@ -50,11 +50,37 @@ const EndReasonForm kLedgerKinds[] = {
     { "hold_debit", "Held the PC" },
     // ADR-0211 item 4b (copy.md, Menu and profile): the Cancel minimum is its own row, never play time.
     { "cancel_minimum_debit", "Cancel minimum" },
+    { "rate_adjustment", "Off-peak discount" },
 };
 
-// `copy.md` § Menu and profile: a top-up's status in a row.
-const char* kTopupWaiting = "Waiting";
-const char* kTopupCredited = "Credited";
+// The stored packs and the names a customer reads (10-UI-SPEC.md S10).
+const EndReasonForm kPackNames[] = {
+    { "starter", "Starter" },
+    { "standard", "Regular" },
+    { "extended", "Hardcore" },
+};
+
+const QString kDot = QStringLiteral(" \u00B7 ");
+
+// `Starter \u00B7 10 hours`: the pack, and the hours the credit added once there is one.
+QString topupTitle(const QString& package, qint64 creditedMinutes)
+{
+    QString name = QStringLiteral("Top-up");
+    for (const EndReasonForm& form : kPackNames) {
+        if (package == QLatin1String(form.key)) {
+            name = QString::fromLatin1(form.text);
+        }
+    }
+    if (creditedMinutes < 0) {
+        return name;
+    }
+    if (creditedMinutes % 60 != 0) {
+        return name + kDot + shortDurationText(creditedMinutes);
+    }
+    const qint64 hours = creditedMinutes / 60;
+    return name + kDot
+           + (hours == 1 ? QStringLiteral("1 hour") : QStringLiteral("%1 hours").arg(hours));
+}
 
 // Runs `fn` on `owner`'s thread: at once when this already is it, queued otherwise. The control
 // plane client answers on its own thread once a stream has begun.
@@ -88,8 +114,8 @@ QString ledgerKindText(const QString& kind)
             return QString::fromLatin1(form.text);
         }
     }
-    // The deck has no word for a kind it does not list, and a guess would be an invented string.
-    return QString();
+    // A kind this app does not know yet still needs a name.
+    return QStringLiteral("Minutes");
 }
 
 // ---------------------------------------------------------------- the shared paging behaviour
@@ -126,14 +152,18 @@ QVariant CustomerListModel::data(const QModelIndex& index, int role) const
     }
     const Row& row = m_rows.at(index.row());
     switch (role) {
-    case WhenRole:
-        return row.when;
-    case KindRole:
-        return row.kind;
-    case AmountRole:
-        return row.amount;
+    case TitleRole:
+        return row.title;
+    case StatusRole:
+        return row.status;
     case ToneRole:
         return row.tone;
+    case AmountRole:
+        return row.amount;
+    case AmountToneRole:
+        return row.amountTone;
+    case DateRole:
+        return row.date;
     default:
         return QVariant();
     }
@@ -142,10 +172,12 @@ QVariant CustomerListModel::data(const QModelIndex& index, int role) const
 QHash<int, QByteArray> CustomerListModel::roleNames() const
 {
     return {
-        { WhenRole, "whenText" },
-        { KindRole, "kindText" },
-        { AmountRole, "amountText" },
+        { TitleRole, "titleText" },
+        { StatusRole, "statusText" },
         { ToneRole, "tone" },
+        { AmountRole, "amountText" },
+        { AmountToneRole, "amountTone" },
+        { DateRole, "dateText" },
     };
 }
 
@@ -310,8 +342,11 @@ bool SessionListModel::parsePage(const QJsonObject& body, QVector<Row>* rows,
     }
     for (const CustomerSessionRow& row : page.rows) {
         // The length is the server's own billed-minutes count for the session.
-        rows->append({ jordanDateTimeText(row.requestedAt), endReasonShortText(row.endReason),
-                       durationText(row.minutesBilled), QString() });
+        const bool completed = row.endReason == QLatin1String("CUSTOMER_ENDED");
+        rows->append({ QStringLiteral("Cloud PC session"), endReasonShortText(row.endReason),
+                       completed ? QStringLiteral("good") : QStringLiteral("faint"),
+                       shortDurationText(row.minutesBilled), QString(),
+                       jordanDayText(row.requestedAt, true) });
     }
     *nextCursor = page.nextCursor;
     return true;
@@ -336,8 +371,10 @@ bool CreditHistoryModel::parsePage(const QJsonObject& body, QVector<Row>* rows,
     }
     for (const LedgerRow& row : page.rows) {
         // The amount is the server's own signed number; its sign is the whole meaning of the row.
-        rows->append({ jordanDateTimeText(row.createdAt), ledgerKindText(row.kind),
-                       signedDurationText(row.amountMinutes), QString() });
+        rows->append({ ledgerKindText(row.kind), QString(), QString(),
+                       signedShortDurationText(row.amountMinutes),
+                       row.amountMinutes > 0 ? QStringLiteral("good") : QString(),
+                       jordanDayText(row.createdAt, false) });
     }
     *nextCursor = page.nextCursor;
     return true;
@@ -363,13 +400,16 @@ bool TopupListModel::parsePage(const QJsonObject& body, QVector<Row>* rows,
     for (const TopupNoticeRow& row : page.rows) {
         // Closed by an operator's credit, which stamps `credited_at`; the minutes are the ones that
         // credit added, exactly as the operator granted them, and are blank while the notice is open.
+        // Every entry is a CliQ transfer.
         const bool credited = !row.creditedAt.isEmpty();
-        const QString minutes = credited && row.creditedMinutes >= 0
-                                    ? signedDurationText(row.creditedMinutes)
-                                    : QString();
-        rows->append({ jordanDateTimeText(row.sentAt),
-                       QString::fromLatin1(credited ? kTopupCredited : kTopupWaiting), minutes,
-                       QString::fromLatin1(credited ? "credited" : "waiting") });
+        const qint64 minutes = credited ? row.creditedMinutes : -1;
+        const QString day = jordanDayText(row.sentAt, false);
+        rows->append({ topupTitle(row.package, minutes),
+                       credited ? QStringLiteral("Hours added") : QStringLiteral("Waiting"),
+                       credited ? QStringLiteral("good") : QStringLiteral("faint"),
+                       minutes >= 0 ? signedShortDurationText(minutes) : QStringLiteral("-"),
+                       minutes >= 0 ? QStringLiteral("good") : QString(),
+                       day.isEmpty() ? day : day + kDot + QStringLiteral("CliQ") });
     }
     *nextCursor = page.nextCursor;
     return true;

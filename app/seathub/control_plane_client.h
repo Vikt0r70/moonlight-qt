@@ -443,6 +443,8 @@ struct TopupNoticeRow
     QString creditedAt;
     /// The whole minutes the operator's credit added, or -1 while the notice is open.
     qint64 creditedMinutes = -1;
+    /// The stored pack (`standard`, ...), empty when the server names none.
+    QString package;
 
     static bool parse(const QJsonObject& body, TopupNoticeRow* out);
 };

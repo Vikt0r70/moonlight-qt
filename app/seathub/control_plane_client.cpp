@@ -513,6 +513,7 @@ bool TopupNoticeRow::parse(const QJsonObject& body, TopupNoticeRow* out)
     // `credited_minutes` is null while the notice is open; only a number is a count.
     const QJsonValue minutes = body.value(QStringLiteral("credited_minutes"));
     row.creditedMinutes = minutes.isDouble() ? static_cast<qint64>(minutes.toDouble()) : -1;
+    row.package = body.value(QStringLiteral("package")).toString();
 
     *out = row;
     return true;

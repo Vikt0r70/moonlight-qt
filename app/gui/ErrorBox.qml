@@ -10,6 +10,10 @@ Rectangle {
     property string text: ""
     property string reference: ""
     property string linkText: ""
+    /// The link's object name, for a screen that has more than one kind of link.
+    property string linkName: ""
+    /// The mark after a link that leaves the app.
+    property string linkGlyph: ""
 
     signal linkActivated()
 
@@ -64,11 +68,13 @@ Rectangle {
         }
 
         SeatHubButton {
+            objectName: root.linkName
             visible: root.linkText !== ""
             variant: "quiet"
             size: "small"
             text: root.linkText
             animate: root.client ? root.client.animationEffects !== false : true
+            glyph: root.linkGlyph
             onClicked: root.linkActivated()
         }
     }

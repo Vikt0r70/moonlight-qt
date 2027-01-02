@@ -16,7 +16,11 @@ Item {
     implicitWidth: 560
     implicitHeight: Math.round(560 * 520 / 600)
 
+    /// False on a computer that cannot draw the wall.
+    readonly property bool available: tv.available
+
     TvWall {
+        id: tv
         objectName: "tvWall"
         anchors.centerIn: parent
         width: Math.min(560, view.width > 0 ? view.width : 560)

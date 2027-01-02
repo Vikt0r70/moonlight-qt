@@ -3,6 +3,8 @@
  * The stand-ins and helpers are in `ui_fixture.h`.
  *****************************************************************************/
 
+#include <functional>
+
 #include "ui_fixture.h"
 #include "seathub/tv_wall_item.h"
 
@@ -29,6 +31,9 @@ private slots:
     void signOutBackAndTheWebsiteLinkFromTheProfileReachTheFacade();
     void theEmptyActionsGoWhereTheirWordsSay();
     void theProfileFitsItsWindowAndKeepsTheListWideEnough();
+    void theProfileIsTheDrawnOne();
+    void eachListSaysWhatItIsDoing();
+    void theProfileStatesAreDrawnForThePictures();
     void restoreSplashShowsItsLineAndNeverTheSignInForm();
     void signInScreenShowsOneFieldAndOnePasswordAndNoCodeStep();
     void identifierFieldShowsTheTagAtThreeDigitsAndHidesItOnALetter();
@@ -48,6 +53,21 @@ private slots:
     void signInOpensTheWebsiteForSignupAndResetAndHasNoScreenOfItsOwn();
     void theSignInPasswordKeepsItsNameWhileAccessibilityIsActive();
     void accountScreensHaveSpecStates();
+    void theSplashIsTheDrawnOne();
+    void signInHasTheDrawnPartsInOrder();
+    void aMissingValueIsSaidAboveItsField();
+    void aRefusalStandsAboveTheFirstField();
+    void aDisabledAccountCanWriteToUs();
+    void signInOpensTermsAndPrivacy();
+    void theSignInStatesAreDrawnForThePictures();
+    void theWaitingScreenKeepsItsPlaces();
+    void lineFiveShowsTheLowestMessage();
+    void aMissingContactLeavesTheRow();
+    void theNumberIsCopied();
+    void withoutContactDetailsWhatsAppStillOpens();
+    void aReadAgainKeepsTheWaitingScreen();
+    void theBlockedScreenUsesTheSamePlaces();
+    void theAccountStatesAreDrawnForThePictures();
 
 private:
     // The per-screen halves of the spec-states test, each run at both desktop sizes. A QVERIFY
@@ -62,6 +82,9 @@ void TstUiAccount::initTestCase()
     QVERIFY2(!guiDir().isEmpty(), "app/gui could not be located from the test binary");
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     qmlRegisterType<seathub::TvWallItem>("SeatHub.Look", 1, 0, "TvWall");
+    // The wall draws on a graphics card and is not what these tests look at. The picture test
+    // switches it on again.
+    seathub::TvWallItem::setUnavailableForTests(true);
 }
 
 void TstUiAccount::restoreSplashShowsItsLineAndNeverTheSignInForm()
@@ -74,9 +97,9 @@ void TstUiAccount::restoreSplashShowsItsLineAndNeverTheSignInForm()
     QScopedPointer<QObject> splash(instantiate(&engine, QStringLiteral("RestoreSplash.qml"), &error));
     QVERIFY2(splash, qPrintable(error));
 
-    // copy.md C2, verbatim.
-    QVERIFY2(findVisibleTextItem(splash.data(), QStringLiteral("Signing you in…")),
-             "the restore splash must show copy.md's line");
+    // 10-UI-SPEC.md, S1, verbatim.
+    QVERIFY2(findVisibleTextItem(splash.data(), QStringLiteral("Confirming your session…")),
+             "the restore splash must show the contract's line");
 
     // No form, no field, no button, and no balance element (there is no balance before sign-in).
     for (QObject* item : splash->findChildren<QObject*>()) {
@@ -109,12 +132,13 @@ void TstUiAccount::signInScreenShowsOneFieldAndOnePasswordAndNoCodeStep()
              "the identifier field is on screen from the start");
     QVERIFY2(findVisibleTextItem(screen.data(), QStringLiteral("Password")),
              "the password is on screen from the start, not behind a Continue step");
-    QVERIFY2(findVisibleTextItem(screen.data(), QStringLiteral("Show password")), "the reveal control");
+    QVERIFY2(findVisibleTextItem(screen.data(), QStringLiteral("Show")), "the reveal control");
     QVERIFY2(!findVisibleTextItem(screen.data(), QStringLiteral("Continue")), "no Continue step remains");
     QVERIFY2(!findVisibleTextItem(screen.data(), QStringLiteral("Enter the 6-digit code")),
              "no code step remains");
-    QVERIFY2(!findVisibleTextItem(screen.data(), QStringLiteral("Create an account on the website")),
-             "the sign-up offer belongs to a no-account answer");
+    QObject* offer = screen->findChild<QObject*>(QStringLiteral("noAccountSignUp"));
+    QVERIFY2(!offer || !offer->property("visible").toBool(),
+             "the sign-up offer in the red box belongs to a no-account answer");
 
     // Nothing in the screen's source talks to a code route, and it never builds a phone number.
     const QString source = readSource(guiDir() + QStringLiteral("/SignInScreen.qml"));
@@ -132,7 +156,8 @@ void TstUiAccount::signInScreenShowsOneFieldAndOnePasswordAndNoCodeStep()
              "a refusal must show the control plane's reason (audit F2)");
     QObject* codeItem = findVisibleTextItem(screen.data(), QStringLiteral("SH-4F7KQ2"));
     QVERIFY2(codeItem, "the ADR-0008 reference must be rendered");
-    QCOMPARE(codeItem->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
+    QCOMPARE(codeItem->property("font").value<QFont>().family(),
+             engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look")->property("monoFamily").toString());
 }
 
 namespace {
@@ -348,7 +373,7 @@ void TstUiAccount::theTagRevealsThroughOpacityAndATransformNeverALayoutProperty(
     const QString field = readSource(guiDir() + QStringLiteral("/SeatHubIdentifierField.qml"));
     QVERIFY(field.contains(QStringLiteral("opacity: root.reveal")));
     QVERIFY(field.contains(QStringLiteral("Translate { x: (1 - root.reveal) * -8 }")));
-    QVERIFY(field.contains(QStringLiteral("duration: Metrics.motionBase")));
+    QVERIFY(field.contains(QStringLiteral("duration: Look.fast")));
     QVERIFY(field.contains(QStringLiteral("Easing.OutCubic")));
     // With Windows' animation effects off there is no transition.
     QVERIFY(field.contains(QStringLiteral("enabled: root.animate")));
@@ -533,8 +558,7 @@ void TstUiAccount::signInSendsAPhoneAsTypedWithThePickedRegionThroughThePassword
     QVERIFY2(fx.load(), qPrintable(fx.error));
     QVERIFY(fx.field());
     QVERIFY(fx.sees(QStringLiteral("Email or phone")));
-    QVERIFY(fx.sees(QStringLiteral(
-        "Enter an email address, or pick your country and enter your phone number.")));
+    QVERIFY(fx.sees(QStringLiteral("you@example.com or 079...")));
     QVERIFY(fx.sees(QStringLiteral("Password")));
     QVERIFY(fx.sees(QStringLiteral("Sign in")));
     QVERIFY(!fx.sees(QStringLiteral("Continue")));
@@ -596,10 +620,14 @@ void TstUiAccount::signInAnEmailSendsNoRegionAndHidesTheCountryTag()
     QObject* password = fx.child("passwordField");
     QVERIFY(password);
     QCOMPARE(password->property("echoMode").toInt(), kEchoPassword);
-    QVERIFY(fx.sees(QStringLiteral("Show password")));
+    QObject* reveal = fx.child("revealPassword");
+    QVERIFY(reveal);
+    QVERIFY(fx.sees(QStringLiteral("Show")));
+    QCOMPARE(accessibleName(reveal), QStringLiteral("Show password"));
     fx.click("revealPassword");
     QCOMPARE(password->property("echoMode").toInt(), kEchoNormal);
-    QVERIFY(fx.sees(QStringLiteral("Hide password")));
+    QVERIFY(fx.sees(QStringLiteral("Hide")));
+    QCOMPARE(accessibleName(reveal), QStringLiteral("Hide password"));
     fx.click("revealPassword");
     QCOMPARE(password->property("echoMode").toInt(), kEchoPassword);
 
@@ -672,13 +700,15 @@ void TstUiAccount::signInShowsARefusalVerbatimAndClearsThePassword()
     QVERIFY2(fx.sees(sentence), "the server's own sentence, word for word");
     QObject* reference = findVisibleTextItem(fx.screen.data(), QStringLiteral("SH-5M8NP3"));
     QVERIFY2(reference, "the ADR-0008 reference must be shown");
-    QCOMPARE(reference->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
+    QCOMPARE(reference->property("font").value<QFont>().family(),
+             fx.engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look")->property("monoFamily").toString());
     // The password is held for one attempt only, and the control is usable again.
     QVERIFY(password->property("text").toString().isEmpty());
     QVERIFY(!fx.child("primaryAction")->property("busy").toBool());
     QVERIFY(fx.child("primaryAction")->property("enabled").toBool());
-    // A refusal that is not "no account" offers no sign-up page.
-    QVERIFY(!fx.sees(QStringLiteral("Create an account on the website")));
+    // A refusal that is not "no account" offers no sign-up page in its box.
+    QObject* offer = fx.child("noAccountSignUp");
+    QVERIFY(!offer || !offer->property("visible").toBool());
 
     // The offline sentence is a refusal like any other.
     const QString offline = QStringLiteral("We couldn't reach RentaPC. Try again in a moment.");
@@ -696,13 +726,17 @@ void TstUiAccount::signInOffersTheWebsiteSignUpWhenNoAccountMatches()
     fx.child("passwordField")->setProperty("text", QStringLiteral("hunter22hunter"));
     fx.call("signInWithPassword");
 
-    // The server's sentence, word for word, and now the offer to create an account on the website.
+    // The server's sentence, word for word, and now the offer to create an account on the website,
+    // inside the red box. The same words also stand under the button at all times.
     const QString sentence = QStringLiteral("No account uses that email or phone.");
-    QVERIFY(!fx.sees(QStringLiteral("Create an account on the website")));
+    const auto offered = [&fx] {
+        QObject* offer = fx.child("noAccountSignUp");
+        return offer && offer->property("visible").toBool();
+    };
+    QVERIFY(!offered());
     fx.client.deliverPasswordRejected(sentence, QStringLiteral("SH-3K2XQ1"), true);
     QVERIFY(fx.sees(sentence));
-    QVERIFY2(fx.sees(QStringLiteral("Create an account on the website")),
-             "C-SIGNIN: nothing matched, so the website's sign-up page is offered");
+    QVERIFY2(offered(), "C-SIGNIN: nothing matched, so the website's sign-up page is offered");
     QVERIFY(fx.screen->property("noAccount").toBool());
 
     // It is a real control that asks the facade to open the sign-up page; no address, no credential.
@@ -711,12 +745,12 @@ void TstUiAccount::signInOffersTheWebsiteSignUpWhenNoAccountMatches()
 
     // The offer belongs to this answer: a different identifier is a different question.
     fx.type(QStringLiteral("0791111111"));
-    QVERIFY(!fx.sees(QStringLiteral("Create an account on the website")));
+    QVERIFY(!offered());
     QVERIFY(!fx.sees(sentence));
     QVERIFY(!fx.screen->property("noAccount").toBool());
 
-    // SeatHub never creates an account: the offer is the only place the sign-up page is named from a
-    // refusal, and the screen holds no control that makes one.
+    // SeatHub never creates an account: both offers open the website's sign-up page, and the screen
+    // holds no control that makes one.
     const QString source = readSource(guiDir() + QStringLiteral("/SignInScreen.qml"));
     QVERIFY(source.contains(QStringLiteral("Create an account on the website")));
     QVERIFY(!source.contains(QStringLiteral("createAccount(")));
@@ -739,8 +773,8 @@ void TstUiAccount::signInKeepsTheWidthOfTheBusyControl()
     QVERIFY(primary->property("busy").toBool());
     QVERIFY(!primary->property("enabled").toBool());
     QCOMPARE(primary->property("width").toDouble(), idleWidth);
-    // The label stays put while it is busy: the width does not move because the text does not.
-    QCOMPARE(primary->property("text").toString(), QStringLiteral("Sign in"));
+    // The button fills the form, so its width does not move when the busy label replaces the idle one.
+    QCOMPARE(primary->property("text").toString(), QStringLiteral("Signing in…"));
 }
 
 void TstUiAccount::signInOpensTheWebsiteForSignupAndResetAndHasNoScreenOfItsOwn()
@@ -748,8 +782,9 @@ void TstUiAccount::signInOpensTheWebsiteForSignupAndResetAndHasNoScreenOfItsOwn(
     SignInFixture fx;
     QVERIFY2(fx.load(), qPrintable(fx.error));
 
-    QVERIFY(fx.sees(QStringLiteral("New here? Create an account")));
-    QVERIFY(fx.sees(QStringLiteral("Forgot password?")));
+    QVERIFY(fx.sees(QStringLiteral("New to RentaPC?")));
+    QVERIFY(fx.sees(QStringLiteral("Create an account on the website")));
+    QVERIFY(fx.sees(QStringLiteral("Reset password")));
 
     fx.click("createAccountLink");
     fx.click("forgotPasswordLink");
@@ -769,19 +804,158 @@ void TstUiAccount::signInOpensTheWebsiteForSignupAndResetAndHasNoScreenOfItsOwn(
     QVERIFY(!main.contains(QStringLiteral("SignUp"), Qt::CaseInsensitive));
 }
 
+// A stand-in for the three list models as the drawn Profile reads them (`customer_lists.h`): the same
+// properties and the six row roles. `tst_facade_wiring` asserts the real models expose these names.
+class DrawnList : public QAbstractListModel
+{
+    Q_OBJECT
+    Q_PROPERTY(QString status READ status NOTIFY stateChanged)
+    Q_PROPERTY(bool loadingMore READ loadingMore NOTIFY stateChanged)
+    Q_PROPERTY(bool moreFailed READ moreFailed NOTIFY stateChanged)
+    Q_PROPERTY(bool hasMore READ hasMore NOTIFY stateChanged)
+    Q_PROPERTY(QString errorText READ errorText NOTIFY stateChanged)
+    Q_PROPERTY(QString errorReference READ errorReference NOTIFY stateChanged)
+    Q_PROPERTY(int count READ count NOTIFY countChanged)
+
+public:
+    struct Row
+    {
+        QString title;
+        QString status;
+        QString tone;
+        QString amount;
+        QString amountTone;
+        QString date;
+    };
+
+    QString status() const { return m_status; }
+    bool loadingMore() const { return m_loadingMore; }
+    bool moreFailed() const { return m_moreFailed; }
+    bool hasMore() const { return m_hasMore; }
+    QString errorText() const { return m_errorText; }
+    QString errorReference() const { return m_errorReference; }
+    int count() const { return m_rows.size(); }
+
+    int rowCount(const QModelIndex& parent = QModelIndex()) const override
+    {
+        return parent.isValid() ? 0 : m_rows.size();
+    }
+    QVariant data(const QModelIndex& index, int role) const override
+    {
+        if (!index.isValid() || index.row() >= m_rows.size()) {
+            return QVariant();
+        }
+        const Row& row = m_rows.at(index.row());
+        switch (role) {
+        case Qt::UserRole + 1: return row.title;
+        case Qt::UserRole + 2: return row.status;
+        case Qt::UserRole + 3: return row.tone;
+        case Qt::UserRole + 4: return row.amount;
+        case Qt::UserRole + 5: return row.amountTone;
+        case Qt::UserRole + 6: return row.date;
+        default: return QVariant();
+        }
+    }
+    QHash<int, QByteArray> roleNames() const override
+    {
+        return { { Qt::UserRole + 1, "titleText" },  { Qt::UserRole + 2, "statusText" },
+                 { Qt::UserRole + 3, "tone" },       { Qt::UserRole + 4, "amountText" },
+                 { Qt::UserRole + 5, "amountTone" }, { Qt::UserRole + 6, "dateText" } };
+    }
+
+    void setRows(const QList<Row>& rows)
+    {
+        beginResetModel();
+        m_rows = rows;
+        endResetModel();
+        emit countChanged();
+    }
+    void appendRows(const QList<Row>& rows)
+    {
+        beginInsertRows(QModelIndex(), m_rows.size(), m_rows.size() + rows.size() - 1);
+        m_rows.append(rows);
+        endInsertRows();
+        emit countChanged();
+    }
+    void setState(const QString& status, bool hasMore = false, bool loadingMore = false,
+                  bool moreFailed = false, const QString& errorText = QString(),
+                  const QString& errorReference = QString())
+    {
+        m_status = status;
+        m_hasMore = hasMore;
+        m_loadingMore = loadingMore;
+        m_moreFailed = moreFailed;
+        m_errorText = errorText;
+        m_errorReference = errorReference;
+        emit stateChanged();
+    }
+
+    /// `n` ordinary session rows. Nothing in them names a rig.
+    static QList<Row> plainRows(int n)
+    {
+        QList<Row> rows;
+        for (int i = 0; i < n; ++i) {
+            rows.append({ QStringLiteral("Cloud PC session"), QStringLiteral("Completed"),
+                          QStringLiteral("good"), QStringLiteral("%1m").arg(i + 1), QString(),
+                          QStringLiteral("Dec 18 · 21:%1").arg(i % 60, 2, 10, QLatin1Char('0')) });
+        }
+        return rows;
+    }
+
+signals:
+    void stateChanged();
+    void countChanged();
+
+private:
+    QList<Row> m_rows;
+    QString m_status = QStringLiteral("idle");
+    bool m_loadingMore = false;
+    bool m_moreFailed = false;
+    bool m_hasMore = false;
+    QString m_errorText;
+    QString m_errorReference;
+};
+
+// The facade stand-in with those lists in the place of the fixture's four-role ones.
+class ProfileClient : public UiFixture::FakeShellClient
+{
+    Q_OBJECT
+    Q_PROPERTY(QObject* sessionHistory READ sessionHistory CONSTANT)
+    Q_PROPERTY(QObject* creditHistory READ creditHistory CONSTANT)
+    Q_PROPERTY(QObject* topupHistory READ topupHistory CONSTANT)
+
+public:
+    QObject* sessionHistory() { return &m_sessions; }
+    QObject* creditHistory() { return &m_credit; }
+    QObject* topupHistory() { return &m_topups; }
+    DrawnList* sessions() { return &m_sessions; }
+    DrawnList* credit() { return &m_credit; }
+    DrawnList* topups() { return &m_topups; }
+
+private:
+    DrawnList m_sessions;
+    DrawnList m_credit;
+    DrawnList m_topups;
+};
+
 namespace {
 
-// `Text.WrapAnywhere` and `Text.AlignRight` as QML's properties report them.
+// `Text.WrapAnywhere` as QML's properties report it.
 const int QQuickText_WrapAnywhere = 3;
 
-const int QQuickText_AlignRight = 2;
+/// A family name as `Look` has it: the shipped font where the test run names the fonts folder, the
+/// fallback where it does not.
+QString familyOfLook(QQmlEngine& engine, const char* property)
+{
+    return engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look")->property(property).toString();
+}
 
 /// The profile screen on a stand-in facade, sized like the window under the header. It is created with
 /// the facade already set, because the screen asks for its first list as it completes.
 struct ProfileFixture
 {
     QQmlEngine engine;
-    FakeShellClient client;
+    ProfileClient client;
     QScopedPointer<QObject> screen;
     QString error;
 
@@ -831,24 +1005,11 @@ struct ProfileFixture
     /// Fills everything the profile reads with an ordinary signed-in customer.
     void ordinary()
     {
-        client.setAccount(QStringLiteral("lina"), QStringLiteral("lina@example.com"),
+        client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
                           QStringLiteral("+962790000000"), true);
         client.setTotals(QStringLiteral("ready"), QStringLiteral("2 h 15 min"), QStringLiteral("45 min"));
-        client.sessions()->setRows(FakeList::plainRows(3));
+        client.sessions()->setRows(DrawnList::plainRows(3));
         client.sessions()->setState(QStringLiteral("ready"));
-    }
-
-    QStringList cellTexts(const char* list, const char* cell) const
-    {
-        QStringList texts;
-        QObject* view = child(list);
-        if (!view) {
-            return texts;
-        }
-        for (QObject* item : deepChildren(view, QLatin1String(cell))) {
-            texts.append(item->property("text").toString());
-        }
-        return texts;
     }
 };
 
@@ -912,9 +1073,9 @@ void TstUiAccount::theProfileShowsTheThreeIdentityRowsReadOnlyWithTheEmailMarkIn
     QVERIFY(username && email && phone);
     QVERIFY(isShown(username) && isShown(email) && isShown(phone));
 
-    QCOMPARE(ProfileFixture::inRow(username, "value")->property("text").toString(), QStringLiteral("lina"));
+    QCOMPARE(ProfileFixture::inRow(username, "value")->property("text").toString(), QStringLiteral("player1"));
     QCOMPARE(ProfileFixture::inRow(email, "value")->property("text").toString(),
-             QStringLiteral("lina@example.com"));
+             QStringLiteral("player1@example.com"));
     QCOMPARE(ProfileFixture::inRow(phone, "value")->property("text").toString(),
              QStringLiteral("+962790000000"));
     QCOMPARE(ProfileFixture::inRow(username, "label")->property("text").toString(), QStringLiteral("Username"));
@@ -924,19 +1085,19 @@ void TstUiAccount::theProfileShowsTheThreeIdentityRowsReadOnlyWithTheEmailMarkIn
 
     // A phone number is mono; the two names are not.
     QCOMPARE(ProfileFixture::inRow(phone, "value")->property("font").value<QFont>().family(),
-             QString::fromLatin1(kMonoFamily));
+             familyOfLook(fx.engine, "monoFamily"));
     QCOMPARE(ProfileFixture::inRow(username, "value")->property("font").value<QFont>().family(),
-             QString::fromLatin1(kSansFamily));
+             familyOfLook(fx.engine, "textFamily"));
 
-    // The mark is a word as well as a colour: `Verified` with the success dot ...
+    // The mark is a word as well as a colour: `Verified` with the green dot ...
     QObject* mark = ProfileFixture::inRow(email, "mark");
     QVERIFY(mark && isShown(mark));
     QCOMPARE(ProfileFixture::inRow(email, "markWord")->property("text").toString(), QStringLiteral("Verified"));
     QVERIFY(!ProfileFixture::inRow(username, "mark")->property("visible").toBool());
     QVERIFY(!ProfileFixture::inRow(phone, "mark")->property("visible").toBool());
 
-    // ... and `Unverified` with the warn dot once the account says so. No banner, and nothing blocks.
-    fx.client.setAccount(QStringLiteral("lina"), QStringLiteral("lina@example.com"),
+    // ... and `Unverified` with the yellow dot once the account says so. No banner, and nothing blocks.
+    fx.client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
                          QStringLiteral("+962790000000"), false);
     QCOMPARE(ProfileFixture::inRow(fx.row("rowEmail"), "markWord")->property("text").toString(),
              QStringLiteral("Unverified"));
@@ -957,7 +1118,7 @@ void TstUiAccount::theProfileShowsTheThreeIdentityRowsReadOnlyWithTheEmailMarkIn
     }
     QVERIFY(!fx.sees(QStringLiteral("Change these on the website")));
     QVERIFY(!fx.sees(QStringLiteral("Edit")));
-    QVERIFY(!fx.sees(QStringLiteral("Change")));
+    QVERIFY(!fx.sees(QStringLiteral("Change these details")));
 }
 
 void TstUiAccount::aMissingEmailOrPhoneKeepsItsRowAndSaysNotAdded()
@@ -966,7 +1127,7 @@ void TstUiAccount::aMissingEmailOrPhoneKeepsItsRowAndSaysNotAdded()
     QVERIFY2(fx.load(), qPrintable(fx.error));
     fx.ordinary();
     // A phone-only account has no email; an account may have no phone.
-    fx.client.setAccount(QStringLiteral("lina"), QString(), QString(), false);
+    fx.client.setAccount(QStringLiteral("player1"), QString(), QString(), false);
 
     for (const char* name : { "rowEmail", "rowPhone" }) {
         QObject* row = fx.row(name);
@@ -975,7 +1136,7 @@ void TstUiAccount::aMissingEmailOrPhoneKeepsItsRowAndSaysNotAdded()
         QVERIFY(value && isShown(value));
         QCOMPARE(value->property("text").toString(), QStringLiteral("Not added"));
         // `Not added` is muted, and a missing email has no mark to hang on it.
-        QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#a3a3a3")));
+        QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#9ba1ab")));
         QVERIFY(!ProfileFixture::inRow(row, "mark")->property("visible").toBool());
     }
     // The label is still there: the row is what says `Email` and `Phone number`.
@@ -983,7 +1144,7 @@ void TstUiAccount::aMissingEmailOrPhoneKeepsItsRowAndSaysNotAdded()
     QVERIFY(fx.sees(QStringLiteral("Phone number")));
     // The rows that are present are unaffected.
     QCOMPARE(ProfileFixture::inRow(fx.row("rowUsername"), "value")->property("text").toString(),
-             QStringLiteral("lina"));
+             QStringLiteral("player1"));
 }
 
 void TstUiAccount::longIdentityValuesWrapInsideTheColumnInsteadOfBeingCut()
@@ -998,15 +1159,15 @@ void TstUiAccount::longIdentityValuesWrapInsideTheColumnInsteadOfBeingCut()
     for (const char* name : { "rowUsername", "rowEmail" }) {
         QObject* value = ProfileFixture::inRow(fx.row(name), "value");
         QVERIFY(value);
-        // Wrapped at any character, never truncated, and never wider than the 320px column.
+        // Wrapped at any character, never truncated, and never wider than the 272 the rail leaves.
         QVERIFY2(value->property("lineCount").toInt() > 1, name);
         QVERIFY2(!value->property("truncated").toBool(), name);
-        QVERIFY2(value->property("contentWidth").toReal() <= 320.0, name);
+        QVERIFY2(value->property("contentWidth").toReal() <= 272.0, name);
         QCOMPARE(value->property("wrapMode").toInt(), int(QQuickText_WrapAnywhere));
     }
     // The whole address is still there, in one piece.
     QCOMPARE(ProfileFixture::inRow(fx.row("rowEmail"), "value")->property("text").toString(), email);
-    // And the mark has moved under it rather than off the column.
+    // And the mark has moved under it rather than off the rail.
     QVERIFY(ProfileFixture::inRow(fx.row("rowEmail"), "mark")->property("y").toReal()
             >= ProfileFixture::inRow(fx.row("rowEmail"), "value")->property("height").toReal());
 }
@@ -1023,7 +1184,7 @@ void TstUiAccount::theIdentityBlockHasItsOwnLoadingAndErrorStates()
     QVERIFY(!fx.visible("identityRows"));
     QVERIFY(!fx.visible("identityError"));
     // The rest of the page does not notice.
-    QVERIFY(fx.sees(QStringLiteral("Hours played")));
+    QVERIFY(fx.sees(QStringLiteral("Time played")));
     QVERIFY(fx.sees(QStringLiteral("2 h 15 min")));
 
     // Error: the server's sentence, its reference in mono, and a way to try again.
@@ -1036,7 +1197,7 @@ void TstUiAccount::theIdentityBlockHasItsOwnLoadingAndErrorStates()
     QObject* reference = fx.child("identityErrorReference");
     QVERIFY(reference && isShown(reference));
     QCOMPARE(reference->property("text").toString(), QStringLiteral("SH-4F7KQ2"));
-    QCOMPARE(reference->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
+    QCOMPARE(reference->property("font").value<QFont>().family(), familyOfLook(fx.engine, "monoFamily"));
     QCOMPARE(reference->property("wrapMode").toInt(), int(QQuickText_NoWrap));
     fx.click("identityRetry");
     QVERIFY(fx.client.calls().contains(QStringLiteral("reloadAccount")));
@@ -1046,7 +1207,7 @@ void TstUiAccount::theIdentityBlockHasItsOwnLoadingAndErrorStates()
     QVERIFY(!fx.visible("identityErrorReference"));
 
     // Back to the rows once the identity is read.
-    fx.client.setAccount(QStringLiteral("lina"), QStringLiteral("lina@example.com"),
+    fx.client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
                          QStringLiteral("+962790000000"), true);
     QVERIFY(fx.visible("identityRows"));
     QVERIFY(!fx.visible("identityLoading"));
@@ -1067,48 +1228,43 @@ void TstUiAccount::theTwoTotalsAreDrawnFromTheServersNumbersAndHaveTheirOwnState
     QVERIFY2(fx.load(), qPrintable(fx.error));
     fx.ordinary();
 
-    // Two tiles, labelled as the deck words them, with the value the facade gave: the server's number
-    // formatted in C++, drawn in the mono face at heading size and tabular.
-    QObject* hours = fx.child("tileHours");
-    QObject* credit = fx.child("tileCredit");
-    QVERIFY(hours && credit);
-    QVERIFY(isShown(hours) && isShown(credit));
-    QCOMPARE(ProfileFixture::inRow(hours, "tileLabel")->property("text").toString(), QStringLiteral("Hours played"));
-    QCOMPARE(ProfileFixture::inRow(credit, "tileLabel")->property("text").toString(), QStringLiteral("Credit left"));
-    QObject* hoursValue = ProfileFixture::inRow(hours, "tileValue");
-    QObject* creditValue = ProfileFixture::inRow(credit, "tileValue");
-    QCOMPARE(hoursValue->property("text").toString(), QStringLiteral("2 h 15 min"));
-    QCOMPARE(creditValue->property("text").toString(), QStringLiteral("45 min"));
-    QCOMPARE(hoursValue->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
-    QCOMPARE(hoursValue->property("font").value<QFont>().pixelSize(), 32);
-
-    // At the 320px column two 32px mono values do not fit side by side, so they stack: each tile takes
-    // the whole column. They are two tiles of one width either way.
-    QObject* block = fx.child("totalsBlock");
-    QVERIFY(block);
-    QVERIFY(!block->property("sideBySide").toBool());
-    QCOMPARE(hours->property("width").toReal(), 320.0);
-    QCOMPARE(hours->property("width").toReal(), credit->property("width").toReal());
+    // Two boxes side by side, `Hours left` first, each with the text the facade gave, formatted in
+    // C++, drawn in the mono face.
+    QObject* played = fx.child("tileHours");
+    QObject* left = fx.child("tileCredit");
+    QVERIFY(played && left);
+    QVERIFY(isShown(played) && isShown(left));
+    QCOMPARE(ProfileFixture::inRow(left, "tileLabel")->property("text").toString(), QStringLiteral("Hours left"));
+    QCOMPARE(ProfileFixture::inRow(played, "tileLabel")->property("text").toString(), QStringLiteral("Time played"));
+    QObject* playedValue = ProfileFixture::inRow(played, "tileValue");
+    QObject* leftValue = ProfileFixture::inRow(left, "tileValue");
+    QCOMPARE(playedValue->property("text").toString(), QStringLiteral("2 h 15 min"));
+    QCOMPARE(leftValue->property("text").toString(), QStringLiteral("45 min"));
+    QCOMPARE(playedValue->property("font").value<QFont>().family(), familyOfLook(fx.engine, "monoFamily"));
+    QCOMPARE(playedValue->property("font").value<QFont>().pointSizeF(), 13.5);
+    // 272 less the gap of 10, halved.
+    QCOMPARE(left->property("width").toReal(), 131.0);
+    QCOMPARE(played->property("width").toReal(), 131.0);
 
     // A value that would not fit is shrunk, never cut.
     fx.client.setTotals(QStringLiteral("ready"), QStringLiteral("100 h 00 min"), QStringLiteral("100 h 00 min"));
-    QVERIFY(!hoursValue->property("truncated").toBool());
-    QVERIFY(hoursValue->property("contentWidth").toReal() <= hoursValue->property("width").toReal() + 0.5);
+    QVERIFY(!playedValue->property("truncated").toBool());
+    QVERIFY(playedValue->property("contentWidth").toReal() <= playedValue->property("width").toReal() + 0.5);
 
-    // Loading: skeleton tiles, and no numbers.
+    // Loading: skeleton boxes, and no numbers.
     fx.client.setTotals(QStringLiteral("loading"));
     QVERIFY(fx.visible("totalsLoading"));
     QVERIFY(!fx.visible("totalTiles"));
     QVERIFY(!fx.visible("totalsError"));
 
-    // Error: one tile with the server's sentence and reference and a way to try again; no number and
-    // certainly no zero.
+    // Error: one box across both with a way to try again; no number and certainly no zero.
     fx.client.setTotals(QStringLiteral("error"), QString(), QString(), QStringLiteral("We couldn't total that."),
                         QStringLiteral("SH-4F7KQ2"));
     QVERIFY(fx.visible("totalsError"));
     QVERIFY(!fx.visible("totalTiles"));
-    QVERIFY(fx.sees(QStringLiteral("◆ We couldn't total that.")));
+    QVERIFY(fx.sees(QStringLiteral("We couldn't load your totals")));
     QCOMPARE(fx.child("totalsErrorReference")->property("text").toString(), QStringLiteral("SH-4F7KQ2"));
+    QVERIFY(!fx.sees(QStringLiteral("0m")));
     QVERIFY(!fx.sees(QStringLiteral("0 min")));
     fx.click("totalsRetry");
     QVERIFY(fx.client.calls().contains(QStringLiteral("reloadTotals")));
@@ -1154,28 +1310,27 @@ void TstUiAccount::theTabsSelectByClickAndByArrowKeysAndOnlyTheSelectedOneIsATab
     };
     QVERIFY(tab(0) && tab(1) && tab(2));
 
-    // Three tabs, each a real button at least 40px tall, named as the deck words them.
+    // Three tabs, each a real button as high as the drawing, named as the deck words them.
     QCOMPARE(tab(0)->property("text").toString(), QStringLiteral("Sessions"));
     QCOMPARE(tab(1)->property("text").toString(), QStringLiteral("Credit history"));
     QCOMPARE(tab(2)->property("text").toString(), QStringLiteral("Top-ups"));
     for (int i = 0; i < 3; ++i) {
         QVERIFY(tab(i)->inherits("QQuickButton"));
-        QVERIFY(tab(i)->height() >= 40);
+        QVERIFY(tab(i)->height() >= 34);
     }
 
-    // The selected tab is marked by a fill AND by its text, not by colour alone: a fill the others
-    // lack, the semibold weight the others lack, and it is the only tab stop.
+    // The selected tab is marked by a fill AND by its brighter text, and it is the only tab stop.
     QCOMPARE(tabs->property("currentIndex").toInt(), 0);
-    auto weightOf = [&](int i) {
+    auto textColorOf = [&](int i) {
         QObject* label = tab(i)->property("contentItem").value<QObject*>();
-        return label->property("font").value<QFont>().weight();
+        return label->property("color").value<QColor>();
     };
     auto fillOf = [&](int i) {
         QObject* background = tab(i)->property("background").value<QObject*>();
         return background->property("color").value<QColor>();
     };
-    QCOMPARE(weightOf(0), QFont::DemiBold);
-    QCOMPARE(weightOf(1), QFont::Normal);
+    QCOMPARE(textColorOf(0), QColor(QStringLiteral("#ffffff")));
+    QCOMPARE(textColorOf(1), QColor(QStringLiteral("#9ba1ab")));
     QVERIFY(fillOf(0).alpha() > 0);
     QCOMPARE(fillOf(1).alpha(), 0);
     QVERIFY(tab(0)->property("activeFocusOnTab").toBool());
@@ -1187,8 +1342,8 @@ void TstUiAccount::theTabsSelectByClickAndByArrowKeysAndOnlyTheSelectedOneIsATab
     QCOMPARE(tabs->property("currentIndex").toInt(), 1);
     QCOMPARE(activated.count(), 1);
     QCOMPARE(activated.at(0).at(0).toInt(), 1);
-    QCOMPARE(weightOf(1), QFont::DemiBold);
-    QCOMPARE(weightOf(0), QFont::Normal);
+    QCOMPARE(textColorOf(1), QColor(QStringLiteral("#ffffff")));
+    QCOMPARE(textColorOf(0), QColor(QStringLiteral("#9ba1ab")));
     QTRY_VERIFY_WITH_TIMEOUT(tab(1)->hasActiveFocus(), 3000);
     QVERIFY(tab(1)->property("activeFocusOnTab").toBool());
     QVERIFY(!tab(0)->property("activeFocusOnTab").toBool());
@@ -1208,15 +1363,27 @@ void TstUiAccount::theTabsSelectByClickAndByArrowKeysAndOnlyTheSelectedOneIsATab
 
 namespace {
 
+/// The session columns, as `ProfileScreen.qml` hands them to its list.
+QVariantList sessionColumns()
+{
+    auto column = [](const char* heading, const char* role, double share) {
+        return QVariant(QVariantMap{ { QStringLiteral("heading"), QLatin1String(heading) },
+                                     { QStringLiteral("role"), QLatin1String(role) },
+                                     { QStringLiteral("share"), share } });
+    };
+    return { column("Session", "titleText", 1.4), column("Status", "statusText", 0.9),
+             column("Duration", "amountText", 0.7), column("Started", "dateText", 0.8) };
+}
+
 /// A list view of its own, with a stand-in list, sized like the region under the tabs.
 struct ListFixture
 {
     QQmlEngine engine;
-    FakeList list;
+    DrawnList list;
     QScopedPointer<QObject> view;
     QString error;
 
-    bool load(int width = 528, int height = 300, int loadingDelay = 0)
+    bool load(int width = 584, int height = 300, int loadingDelay = 0)
     {
         QQuickStyle::setStyle(QStringLiteral("Basic"));
         registerTokenSingletons(&engine);
@@ -1227,9 +1394,11 @@ struct ListFixture
               { QStringLiteral("width"), width },
               { QStringLiteral("height"), height },
               { QStringLiteral("loadingDelay"), loadingDelay },
+              { QStringLiteral("columns"), sessionColumns() },
               { QStringLiteral("loadingText"), QStringLiteral("Loading your sessions…") },
               { QStringLiteral("emptyText"), QStringLiteral("No sessions yet.") },
-              { QStringLiteral("emptyActionText"), QStringLiteral("Back to home") } }));
+              { QStringLiteral("emptyActionText"), QStringLiteral("Back to home") },
+              { QStringLiteral("errorTitle"), QStringLiteral("We couldn't load your sessions") } }));
         if (!view) {
             error = component.errorString();
             return false;
@@ -1237,6 +1406,7 @@ struct ListFixture
         return true;
     }
     QObject* child(const char* name) const { return deepChild(view.data(), QLatin1String(name)); }
+    QList<QObject*> all(const char* name) const { return deepChildren(view.data(), QLatin1String(name)); }
     bool visible(const char* name) const
     {
         QObject* item = child(name);
@@ -1253,15 +1423,16 @@ void TstUiAccount::aListDrawsEachOfItsStates()
     ListFixture fx;
     QVERIFY2(fx.load(), qPrintable(fx.error));
 
-    // Nothing asked for yet: nothing drawn.
+    // Nothing asked for yet: nothing drawn in the card.
     QVERIFY(!fx.visible("loadingState") && !fx.visible("emptyState") && !fx.visible("errorState")
-            && !fx.visible("rows"));
+            && !fx.visible("rows") && !fx.visible("headRow"));
 
-    // Loading: skeleton rows of the final shape, and the named line.
+    // Loading: the named line over shimmer rows of the final shape, under the heading row.
     fx.list.setState(QStringLiteral("loading"));
     QVERIFY(fx.visible("loadingState"));
+    QVERIFY(fx.visible("headRow"));
     QVERIFY(fx.sees(QStringLiteral("Loading your sessions…")));
-    QCOMPARE(deepChildren(fx.child("loadingState"), QStringLiteral("skeletonRows")).size() >= 0, true);
+    QCOMPARE(fx.all("shimmerBar").size(), 24);
     QVERIFY(!fx.visible("rows"));
 
     // Empty: one sentence and one action, no rows, no skeletons.
@@ -1276,98 +1447,112 @@ void TstUiAccount::aListDrawsEachOfItsStates()
     QCOMPARE(emptyAction.count(), 1);
     QVERIFY(!fx.visible("loadingState") && !fx.visible("errorState") && !fx.visible("rows"));
 
-    // Populated: the rows, each already display text; the cells are 44px tall.
-    fx.list.setRows({ { QStringLiteral("Sat 12 Sep, 21:40"), QStringLiteral("You ended it"),
-                        QStringLiteral("2 h 15 min"), QString() },
-                      { QStringLiteral("Fri 11 Sep, 13:00"), QStringLiteral("Balance ran out"),
-                        QStringLiteral("45 min"), QString() } });
+    // Populated: the rows, each already display text.
+    fx.list.setRows({ { QStringLiteral("Cloud PC session"), QStringLiteral("Completed"), QStringLiteral("good"),
+                        QStringLiteral("2h 14m"), QString(), QStringLiteral("Dec 18 · 21:10") },
+                      { QStringLiteral("Cloud PC session"), QStringLiteral("Didn't start"), QStringLiteral("faint"),
+                        QStringLiteral("0m"), QString(), QStringLiteral("Dec 17 · 13:00") } });
     fx.list.setState(QStringLiteral("ready"));
     fx.layout();
     QVERIFY(fx.visible("rows"));
     QVERIFY(!fx.visible("emptyState") && !fx.visible("loadingState") && !fx.visible("errorState"));
-    QCOMPARE(deepChildren(fx.child("rows"), QStringLiteral("whenCell")).size(), 2);
-    QObject* firstWhen = deepChildren(fx.child("rows"), QStringLiteral("whenCell")).first();
-    QCOMPARE(firstWhen->property("height").toInt(), 44);
-    QVERIFY(fx.sees(QStringLiteral("Sat 12 Sep, 21:40")));
-    QVERIFY(fx.sees(QStringLiteral("Balance ran out")));
-    QVERIFY(fx.sees(QStringLiteral("2 h 15 min")));
-    // Dates and lengths are mono; the words are not.
-    QCOMPARE(firstWhen->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
-    QObject* amount = deepChildren(fx.child("rows"), QStringLiteral("amountCell")).first();
-    QCOMPARE(amount->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
-    QCOMPARE(amount->property("horizontalAlignment").toInt(), int(QQuickText_AlignRight));
-    QObject* kind = deepChildren(fx.child("rows"), QStringLiteral("kindCell")).first();
-    QCOMPARE(kind->property("font").value<QFont>().family(), QString::fromLatin1(kSansFamily));
+    QCOMPARE(fx.all("cell_titleText").size(), 2);
+    QCOMPARE(fx.all("listRow").first()->property("height").toInt(), 46);
+    QVERIFY(fx.sees(QStringLiteral("Dec 18 · 21:10")));
+    QVERIFY(fx.sees(QStringLiteral("Didn't start")));
+    QVERIFY(fx.sees(QStringLiteral("2h 14m")));
+    // Durations and dates are mono; the words are not.
+    QCOMPARE(fx.all("cell_dateText").first()->property("font").value<QFont>().family(),
+             familyOfLook(fx.engine, "monoFamily"));
+    QCOMPARE(fx.all("cell_amountText").first()->property("font").value<QFont>().family(),
+             familyOfLook(fx.engine, "monoFamily"));
+    QCOMPARE(fx.all("cell_titleText").first()->property("font").value<QFont>().family(),
+             familyOfLook(fx.engine, "textFamily"));
+    // A status carries its dot: green for `good`, faint otherwise.
+    const QList<QObject*> dots = fx.all("statusDot");
+    int good = 0;
+    int faint = 0;
+    for (QObject* dot : dots) {
+        if (!dot->property("visible").toBool()) {
+            continue;
+        }
+        good += dot->property("color").value<QColor>() == QColor(QStringLiteral("#3fcf64")) ? 1 : 0;
+        faint += dot->property("color").value<QColor>() == QColor(QStringLiteral("#7f8590")) ? 1 : 0;
+    }
+    QCOMPARE(good, 1);
+    QCOMPARE(faint, 1);
 
-    // End of feed: the server has no more, so the closing line shows under the rows.
+    // End of the feed: the server has no more, so the closing line shows under the rows.
     QVERIFY2(fx.sees(QStringLiteral("You've reached the end.")), "the last page ends the list");
     QVERIFY(fx.visible("endOfFeed"));
-    QVERIFY(!fx.visible("footerLoading") && !fx.visible("footerError"));
+    QVERIFY(!fx.visible("footerMore") && !fx.visible("footerLoading") && !fx.visible("footerError"));
 
-    // Next page loading: the footer row with the named line; the rows stay.
+    // More to come: `Load more`.
+    QSignalSpy asked(fx.view.data(), SIGNAL(nextPageRequested()));
+    fx.list.setState(QStringLiteral("ready"), true);
+    fx.layout();
+    QVERIFY(fx.visible("footerMore"));
+    QVERIFY(!fx.visible("endOfFeed"));
+    QCOMPARE(fx.child("loadMore")->property("text").toString(), QStringLiteral("Load more"));
+    QVERIFY(QMetaObject::invokeMethod(fx.child("loadMore"), "clicked"));
+    QCOMPARE(asked.count(), 1);
+
+    // Next page loading: the footer says so; the rows stay.
     fx.list.setState(QStringLiteral("ready"), /*hasMore*/ true, /*loadingMore*/ true);
     fx.layout();
     QVERIFY(fx.visible("footerLoading"));
-    QVERIFY(!fx.visible("endOfFeed"));
-    QVERIFY(fx.sees(QStringLiteral("Loading your sessions…")));
-    QVERIFY(fx.sees(QStringLiteral("Sat 12 Sep, 21:40")));
+    QVERIFY(!fx.visible("footerMore") && !fx.visible("endOfFeed"));
+    QVERIFY(fx.sees(QStringLiteral("Loading more…")));
+    QVERIFY(fx.sees(QStringLiteral("Dec 18 · 21:10")));
 
-    // A later page failed: the same reason and reference in the footer row, every loaded row kept.
-    fx.list.setState(QStringLiteral("ready"), true, false, true, QStringLiteral("We couldn't load that page."),
+    // A later page failed: the same words and reference under the rows, every loaded row kept.
+    fx.list.setState(QStringLiteral("ready"), true, false, true, QStringLiteral("Server words."),
                      QStringLiteral("SH-4F7KQ2"));
     fx.layout();
     QVERIFY(fx.visible("footerError"));
-    QVERIFY(fx.sees(QStringLiteral("◆ We couldn't load that page.")));
+    QVERIFY(fx.sees(QStringLiteral("We couldn't load your sessions")));
+    QVERIFY(fx.sees(QStringLiteral("Try again in a moment.")));
     QCOMPARE(fx.child("footerErrorReference")->property("text").toString(), QStringLiteral("SH-4F7KQ2"));
-    QVERIFY(fx.sees(QStringLiteral("Sat 12 Sep, 21:40")));
-    QVERIFY(fx.sees(QStringLiteral("Balance ran out")));
+    QVERIFY(fx.sees(QStringLiteral("Dec 18 · 21:10")));
     QSignalSpy retry(fx.view.data(), SIGNAL(retryRequested()));
     QVERIFY(QMetaObject::invokeMethod(fx.child("footerRetry"), "clicked"));
     QCOMPARE(retry.count(), 1);
 
-    // The first page failed: the server's sentence, its reference in mono, a way to try again.
+    // The first page failed.
     fx.list.setRows({});
-    fx.list.setState(QStringLiteral("error"), false, false, false, QStringLiteral("We couldn't load your sessions."),
+    fx.list.setState(QStringLiteral("error"), false, false, false, QStringLiteral("Server words."),
                      QStringLiteral("SH-4F7KQ2"));
     QVERIFY(fx.visible("errorState"));
     QVERIFY(!fx.visible("rows") && !fx.visible("emptyState") && !fx.visible("loadingState"));
-    QVERIFY(fx.sees(QStringLiteral("◆ We couldn't load your sessions.")));
+    QVERIFY(fx.sees(QStringLiteral("We couldn't load your sessions")));
+    QVERIFY(fx.sees(QStringLiteral("Try again in a moment.")));
     QObject* reference = fx.child("errorReference");
     QVERIFY(reference && isShown(reference));
     QCOMPARE(reference->property("text").toString(), QStringLiteral("SH-4F7KQ2"));
-    QCOMPARE(reference->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
+    QCOMPARE(reference->property("font").value<QFont>().family(), familyOfLook(fx.engine, "monoFamily"));
     QCOMPARE(reference->property("wrapMode").toInt(), int(QQuickText_NoWrap));
     QVERIFY(QMetaObject::invokeMethod(fx.child("retryButton"), "clicked"));
     QCOMPARE(retry.count(), 2);
 
     // An error with no reference draws no reference.
-    fx.list.setState(QStringLiteral("error"), false, false, false, QStringLiteral("We couldn't reach RentaPC."));
+    fx.list.setState(QStringLiteral("error"));
     QVERIFY(!fx.visible("errorReference"));
 
-    // Overflow: a long word in a row wraps to a second line inside the 44px row, never off the region.
-    fx.list.setRows({ { QStringLiteral("Sat 12 Sep, 21:40"),
-                        QStringLiteral("Not started in time, not charged"), QStringLiteral("0 min"),
-                        QString() } });
+    // Overflow: a long status wraps inside its column and its row.
+    fx.list.setRows({ { QStringLiteral("Cloud PC session"), QStringLiteral("PC didn't come back, not charged"),
+                        QStringLiteral("faint"), QStringLiteral("0m"), QString(),
+                        QStringLiteral("Dec 18, 2026 · 21:10") } });
     fx.list.setState(QStringLiteral("ready"));
     fx.layout();
-    QObject* longKind = deepChildren(fx.child("rows"), QStringLiteral("kindCell")).first();
-    QVERIFY(longKind->property("contentWidth").toReal() <= longKind->property("width").toReal() + 0.5);
-    QVERIFY(longKind->property("contentHeight").toReal() <= 44.0);
-
-    // A top-up row carries its dot beside the word: the mark is never colour alone.
-    fx.list.setRows({ { QStringLiteral("Sun 13 Sep, 12:00"), QStringLiteral("Waiting"), QString(),
-                        QStringLiteral("waiting") },
-                      { QStringLiteral("Thu 10 Sep, 12:00"), QStringLiteral("Credited"),
-                        QStringLiteral("+5 h 00 min"), QStringLiteral("credited") } });
-    fx.list.setState(QStringLiteral("ready"));
-    fx.layout();
-    QVERIFY(fx.sees(QStringLiteral("Waiting")));
-    QVERIFY(fx.sees(QStringLiteral("Credited")));
-    QVERIFY(fx.sees(QStringLiteral("+5 h 00 min")));
+    for (const char* name : { "cell_statusText", "cell_dateText" }) {
+        QObject* cell = fx.all(name).first();
+        QVERIFY2(cell->property("contentWidth").toReal() <= cell->property("width").toReal() + 0.5, name);
+        QVERIFY2(cell->property("contentHeight").toReal() <= 46.0, name);
+    }
 
     // The skeleton waits for its delay: a fast answer never flashes it.
     ListFixture slow;
-    QVERIFY2(slow.load(528, 300, 300), qPrintable(slow.error));
+    QVERIFY2(slow.load(584, 300, 300), qPrintable(slow.error));
     slow.list.setState(QStringLiteral("loading"));
     QVERIFY(!slow.visible("loadingState"));
     QTRY_VERIFY_WITH_TIMEOUT(slow.visible("loadingState"), 3000);
@@ -1378,53 +1563,34 @@ void TstUiAccount::aListDrawsEachOfItsStates()
 void TstUiAccount::aListAsksForTheNextPageOnlyWhenItsRowsEnd()
 {
     ListFixture fx;
-    QVERIFY2(fx.load(528, 300), qPrintable(fx.error));
+    QVERIFY2(fx.load(), qPrintable(fx.error));
     QSignalSpy asked(fx.view.data(), SIGNAL(nextPageRequested()));
 
-    // Fifteen rows are taller than the 300px region and the server has more: nothing is asked for
-    // while the top of the list is showing.
-    fx.list.setRows(FakeList::plainRows(15));
+    // Fifteen rows are taller than the card and the server has more: `Load more` waits at the end of
+    // the rows, and nothing is asked for by scrolling there.
+    fx.list.setRows(DrawnList::plainRows(15));
     fx.list.setState(QStringLiteral("ready"), /*hasMore*/ true);
     fx.layout();
-    QCOMPARE(asked.count(), 0);
     QObject* rows = fx.child("rows");
     QVERIFY(rows->property("contentHeight").toReal() > rows->property("height").toReal());
-
-    // The scrollbar shows while there is more than fits.
-    QCOMPARE(rows->property("contentHeight").toReal() > rows->property("height").toReal(), true);
-
-    // Reaching the end asks for the next page.
     QVERIFY(QMetaObject::invokeMethod(rows, "positionViewAtEnd"));
-    QTRY_VERIFY_WITH_TIMEOUT(asked.count() >= 1, 3000);
+    QTest::qWait(150);
+    QCOMPARE(asked.count(), 0);
+    QVERIFY(fx.visible("footerMore"));
+    QVERIFY(QMetaObject::invokeMethod(fx.child("loadMore"), "clicked"));
+    QCOMPARE(asked.count(), 1);
 
-    // While a page is loading, or after one failed, it does not ask on its own.
-    asked.clear();
+    // While a page is loading, or after one failed, there is no `Load more` to press.
     fx.list.setState(QStringLiteral("ready"), true, /*loadingMore*/ true);
-    fx.layout();
-    QVERIFY(QMetaObject::invokeMethod(rows, "positionViewAtEnd"));
-    fx.list.setState(QStringLiteral("ready"), true, false, /*moreFailed*/ true,
-                     QStringLiteral("We couldn't load that page."));
-    fx.layout();
-    QVERIFY(QMetaObject::invokeMethod(rows, "positionViewAtEnd"));
-    QTest::qWait(150);
-    QCOMPARE(asked.count(), 0);
+    QVERIFY(!fx.visible("footerMore"));
+    fx.list.setState(QStringLiteral("ready"), true, false, /*moreFailed*/ true);
+    QVERIFY(!fx.visible("footerMore"));
 
-    // With no more to give, reaching the end asks for nothing.
+    // With no more to give there is none either.
     fx.list.setState(QStringLiteral("ready"), /*hasMore*/ false);
-    fx.layout();
-    QVERIFY(QMetaObject::invokeMethod(rows, "positionViewAtEnd"));
-    QTest::qWait(150);
-    QCOMPARE(asked.count(), 0);
-
-    // Three rows that do not fill the region, with more to come, ask for the next at once: there is
-    // no scrolling to reach an end that is already showing.
-    ListFixture short_;
-    QVERIFY2(short_.load(528, 600), qPrintable(short_.error));
-    QSignalSpy askedShort(short_.view.data(), SIGNAL(nextPageRequested()));
-    short_.list.setRows(FakeList::plainRows(3));
-    short_.list.setState(QStringLiteral("ready"), true);
-    short_.layout();
-    QTRY_VERIFY_WITH_TIMEOUT(askedShort.count() >= 1, 3000);
+    QVERIFY(!fx.visible("footerMore"));
+    QVERIFY(fx.visible("endOfFeed"));
+    QCOMPARE(asked.count(), 1);
 }
 
 void TstUiAccount::theProfileAsksOnlyForTheListItShowsAndTheOthersWaitForTheirTab()
@@ -1456,14 +1622,13 @@ void TstUiAccount::theProfileAsksOnlyForTheListItShowsAndTheOthersWaitForTheirTa
     QVERIFY(fx.sees(QStringLiteral("Credit history")));
     QVERIFY(fx.sees(QStringLiteral("Top-ups")));
 
-    // Reaching the end of a list asks the facade for that list's next page, by name.
-    fx.client.topups()->setRows(FakeList::plainRows(15));
+    // `Load more` asks the facade for that list's next page, by name.
+    fx.client.topups()->setRows(DrawnList::plainRows(15));
     fx.client.topups()->setState(QStringLiteral("ready"), true);
     QObject* view = fx.child("list_topups");
     QVERIFY(view);
-    QVERIFY(QMetaObject::invokeMethod(deepChild(view, QStringLiteral("rows")), "forceLayout"));
-    QVERIFY(QMetaObject::invokeMethod(deepChild(view, QStringLiteral("rows")), "positionViewAtEnd"));
-    QTRY_VERIFY_WITH_TIMEOUT(fx.client.calls().contains(QStringLiteral("loadNextPage:topups")), 3000);
+    QVERIFY(QMetaObject::invokeMethod(deepChild(view, QStringLiteral("loadMore")), "clicked"));
+    QVERIFY(fx.client.calls().contains(QStringLiteral("loadNextPage:topups")));
 
     // Each list's own `Try again`: a failed first page starts that list over; a failed later page asks
     // for that same page again.
@@ -1475,7 +1640,7 @@ void TstUiAccount::theProfileAsksOnlyForTheListItShowsAndTheOthersWaitForTheirTa
                                       "clicked"));
     QVERIFY(fx.client.calls().contains(QStringLiteral("reloadList:sessions")));
 
-    fx.client.sessions()->setRows(FakeList::plainRows(2));
+    fx.client.sessions()->setRows(DrawnList::plainRows(2));
     fx.client.sessions()->setState(QStringLiteral("ready"), true, false, true, QStringLiteral("Try later."));
     QVERIFY(QMetaObject::invokeMethod(deepChild(fx.child("list_sessions"), QStringLiteral("footerRetry")),
                                       "clicked"));
@@ -1487,8 +1652,8 @@ void TstUiAccount::oneListFailingLeavesTheOthersTheTotalsAndTheIdentityIntact()
     ProfileFixture fx;
     QVERIFY2(fx.load(), qPrintable(fx.error));
     fx.ordinary();
-    fx.client.credit()->setRows({ { QStringLiteral("Sat 12 Sep, 21:40"), QStringLiteral("Top-up"),
-                                    QStringLiteral("+5 h 00 min"), QString() } });
+    fx.client.credit()->setRows({ { QStringLiteral("Top-up"), QString(), QString(), QStringLiteral("+5h 00m"),
+                                    QStringLiteral("good"), QStringLiteral("Dec 12") } });
     fx.client.credit()->setState(QStringLiteral("ready"));
     fx.client.topups()->setRows({});
     fx.client.topups()->setState(QStringLiteral("ready"));
@@ -1496,29 +1661,29 @@ void TstUiAccount::oneListFailingLeavesTheOthersTheTotalsAndTheIdentityIntact()
     // Sessions fails.
     fx.client.sessions()->setRows({});
     fx.client.sessions()->setState(QStringLiteral("error"), false, false, false,
-                                   QStringLiteral("We couldn't load your sessions."), QStringLiteral("SH-4F7KQ2"));
+                                   QStringLiteral("Server words."), QStringLiteral("SH-4F7KQ2"));
     QVERIFY(fx.visible("list_sessions"));
-    QVERIFY(fx.sees(QStringLiteral("◆ We couldn't load your sessions.")));
+    QVERIFY(fx.sees(QStringLiteral("We couldn't load your sessions")));
 
-    // The identity block and both totals are intact.
+    // The identity block and both boxes are intact.
     QVERIFY(fx.visible("identityRows"));
-    QVERIFY(fx.sees(QStringLiteral("lina@example.com")));
+    QVERIFY(fx.sees(QStringLiteral("player1@example.com")));
     QVERIFY(fx.visible("totalTiles"));
     QVERIFY(fx.sees(QStringLiteral("2 h 15 min")));
 
     // And the other two lists are their own: credit history has its row, top-ups is empty.
     fx.selectTab(1);
-    QVERIFY(fx.sees(QStringLiteral("+5 h 00 min")));
-    QVERIFY(!fx.sees(QStringLiteral("We couldn't load your sessions.")));
+    QVERIFY(fx.sees(QStringLiteral("+5h 00m")));
+    QVERIFY(!fx.sees(QStringLiteral("We couldn't load your sessions")));
     fx.selectTab(2);
     QVERIFY(fx.sees(QStringLiteral("No top-ups yet.")));
-    QVERIFY(!fx.sees(QStringLiteral("We couldn't load your sessions.")));
+    QVERIFY(!fx.sees(QStringLiteral("We couldn't load your sessions")));
 
     // The reverse: the totals fail and every list and the identity carry on.
     fx.selectTab(1);
     fx.client.setTotals(QStringLiteral("error"), QString(), QString(), QStringLiteral("We couldn't total that."));
     QVERIFY(fx.visible("totalsError"));
-    QVERIFY(fx.sees(QStringLiteral("+5 h 00 min")));
+    QVERIFY(fx.sees(QStringLiteral("+5h 00m")));
     QVERIFY(fx.visible("identityRows"));
 
     // And the identity fails while the lists and totals carry on.
@@ -1526,30 +1691,28 @@ void TstUiAccount::oneListFailingLeavesTheOthersTheTotalsAndTheIdentityIntact()
     fx.client.setAccountState(QStringLiteral("error"), QStringLiteral("We couldn't load your details."));
     QVERIFY(fx.visible("identityError"));
     QVERIFY(fx.visible("totalTiles"));
-    QVERIFY(fx.sees(QStringLiteral("+5 h 00 min")));
+    QVERIFY(fx.sees(QStringLiteral("+5h 00m")));
 }
 
 void TstUiAccount::aRowNamesNoRigAndNoProfileFileCanReadOne()
 {
-    // CUST-01, T-05-37. Every row is built from the four roles the model gives it, and a delegate that
-    // asked for a fifth would fail to load: so what a row can show is what the model gave it.
+    // CUST-01, T-05-37. Every row is built from the six roles the model gives it, and a delegate that
+    // asked for a seventh would fail to load: so what a row can show is what the model gave it.
     ListFixture fx;
     QVERIFY2(fx.load(), qPrintable(fx.error));
-    fx.list.setRows(FakeList::plainRows(4));
+    fx.list.setRows(DrawnList::plainRows(4));
     fx.list.setState(QStringLiteral("ready"));
     fx.layout();
-    QObject* rows = fx.child("rows");
-    QVERIFY(rows);
     int cells = 0;
-    for (const char* name : { "whenCell", "kindCell", "amountCell" }) {
-        for (QObject* cell : deepChildren(rows, QLatin1String(name))) {
+    for (const char* name : { "cell_titleText", "cell_statusText", "cell_amountText", "cell_dateText" }) {
+        for (QObject* cell : fx.all(name)) {
             ++cells;
             const QString text = cell->property("text").toString();
             QVERIFY2(!text.contains(QStringLiteral("Rig"), Qt::CaseSensitive), qPrintable(text));
             QVERIFY2(!text.contains(QStringLiteral("host"), Qt::CaseInsensitive), qPrintable(text));
         }
     }
-    QCOMPARE(cells, 12);
+    QCOMPARE(cells, 16);
 
     // And none of the three files can read a machine: no host or rig-identity member in any of them.
     for (const QString& name : { QStringLiteral("ProfileScreen.qml"), QStringLiteral("SeatHubListView.qml"),
@@ -1575,12 +1738,12 @@ void TstUiAccount::signOutBackAndTheWebsiteLinkFromTheProfileReachTheFacade()
     QVERIFY2(fx.load(), qPrintable(fx.error));
     fx.ordinary();
 
-    // Sign out is here now, and it is the facade's own (it revokes, deletes the credential and lands
-    // on sign-in even offline: `tst_facade_wiring` proves those). No confirmation stands in between.
+    // Sign out is here, and it is the facade's own (it revokes, deletes the credential and lands on
+    // sign-in even offline: `tst_facade_wiring` proves those). No confirmation stands in between.
     QObject* signOut = fx.child("signOutButton");
     QVERIFY(signOut && isShown(signOut));
     QCOMPARE(signOut->property("text").toString(), QStringLiteral("Sign out"));
-    QCOMPARE(signOut->property("variant").toString(), QStringLiteral("ghost"));
+    QCOMPARE(signOut->property("variant").toString(), QStringLiteral("destructive"));
     fx.click("signOutButton");
     QCOMPARE(fx.client.signOuts(), 1);
 
@@ -1592,8 +1755,8 @@ void TstUiAccount::signOutBackAndTheWebsiteLinkFromTheProfileReachTheFacade()
     // `Open the website`, never as an instruction to change details there.
     QObject* link = fx.child("openWebsiteButton");
     QVERIFY(link && isShown(link));
-    QCOMPARE(link->property("text").toString(), QStringLiteral("Open the website"));
-    QCOMPARE(link->property("glyph").toString(), QStringLiteral("↗"));
+    QCOMPARE(link->property("text").toString(), QStringLiteral("Open the website ↗"));
+    QCOMPARE(spokenName(link), QStringLiteral("Open the website"));
     fx.click("openWebsiteButton");
     QCOMPARE(fx.client.opened(), QStringList{ QStringLiteral("home") });
     QVERIFY(!fx.sees(QStringLiteral("Change these on the website")));
@@ -1621,15 +1784,17 @@ void TstUiAccount::theEmptyActionsGoWhereTheirWordsSay()
     QVERIFY(fx.sees(QStringLiteral("No sessions yet.")));
     QObject* action = deepChild(fx.child("list_sessions"), QStringLiteral("emptyAction"));
     QCOMPARE(action->property("text").toString(), QStringLiteral("Back to home"));
+    QCOMPARE(action->property("glyph").toString(), QString());
     QVERIFY(QMetaObject::invokeMethod(action, "clicked"));
     QVERIFY(fx.client.calls().contains(QStringLiteral("closeProfile")));
     QCOMPARE(fx.client.topUps(), 0);
 
-    // Credit history and top-ups: one sentence and `Top up`, which opens the website.
+    // Credit history and top-ups: one sentence and `Top up ↗`, which opens the website.
     fx.selectTab(1);
     QVERIFY(fx.sees(QStringLiteral("No credit history yet.")));
     action = deepChild(fx.child("list_credit"), QStringLiteral("emptyAction"));
     QCOMPARE(action->property("text").toString(), QStringLiteral("Top up"));
+    QCOMPARE(action->property("glyph").toString(), QStringLiteral("↗"));
     QVERIFY(QMetaObject::invokeMethod(action, "clicked"));
     QCOMPARE(fx.client.topUps(), 1);
 
@@ -1653,37 +1818,242 @@ void TstUiAccount::theEmptyActionsGoWhereTheirWordsSay()
 
 void TstUiAccount::theProfileFitsItsWindowAndKeepsTheListWideEnough()
 {
-    // Default window under the header: 1100 x 656. Nothing in the left column scrolls, so Sign out is
-    // where it is always expected to be.
+    // Default window under the title bar and the header: 1100 x 622. Nothing in the rail scrolls.
     {
         ProfileFixture fx;
-        QVERIFY2(fx.load(1100, 656), qPrintable(fx.error));
+        QVERIFY2(fx.load(1100, 622), qPrintable(fx.error));
         fx.ordinary();
         QObject* left = fx.child("leftColumn");
         QVERIFY(left);
         QVERIFY2(left->property("contentHeight").toReal() <= left->property("height").toReal() + 0.5,
-                 "at the default size the left column fits without scrolling");
-        // About twelve 44px rows are visible at once in the list region (owner decision O7).
+                 "at the default size the rail fits without scrolling");
         QObject* right = fx.child("rightColumn");
         QVERIFY(right);
         QVERIFY(right->property("width").toReal() >= 528.0);
     }
-    // Smallest window under the header: 960 x 576. The list keeps the 528px the three row cells need,
-    // and whatever the left column cannot fit scrolls, so nothing is unreachable.
+    // Smallest window: 960 x 542. The table keeps its width, and whatever the rail cannot fit scrolls
+    // above Back and Sign out, so nothing is unreachable.
     {
         ProfileFixture fx;
-        QVERIFY2(fx.load(960, 576), qPrintable(fx.error));
+        QVERIFY2(fx.load(960, 542), qPrintable(fx.error));
         fx.ordinary();
         QObject* right = fx.child("rightColumn");
         QVERIFY(right);
-        QVERIFY2(right->property("width").toReal() >= 528.0, "the list is at least 528px wide at 960px");
-        QObject* left = fx.child("leftColumn");
-        const bool fits = left->property("contentHeight").toReal() <= left->property("height").toReal() + 0.5;
-        const bool scrolls = left->property("contentHeight").toReal() > left->property("height").toReal();
-        QVERIFY(fits || scrolls);
+        QVERIFY2(right->property("width").toReal() >= 528.0, "the table is at least 528px wide at 960px");
         QVERIFY(fx.visible("signOutButton"));
     }
 }
+
+void TstUiAccount::theProfileIsTheDrawnOne()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    ProfileClient client;
+    client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
+                      QStringLiteral("+962790000000"), true);
+    client.setTotals(QStringLiteral("ready"), QStringLiteral("42h 15m"), QStringLiteral("14h 20m"));
+    client.sessions()->setRows(DrawnList::plainRows(3));
+    client.sessions()->setState(QStringLiteral("ready"));
+
+    const QSize size(1100, 686);
+    Hosted host;
+    QString error;
+    QQmlComponent component(&engine, QUrl::fromLocalFile(guiDir() + QStringLiteral("/ProfileScreen.qml")));
+    QScopedPointer<QObject> screen(component.createWithInitialProperties(
+        { { QStringLiteral("client"), QVariant::fromValue(static_cast<QObject*>(&client)) },
+          { QStringLiteral("width"), size.width() },
+          { QStringLiteral("height"), size.height() - kSignedInHeaderPx },
+          { QStringLiteral("loadingDelay"), 0 } }));
+    QVERIFY2(screen, qPrintable(component.errorString()));
+    QVERIFY(host.show(screen.data(), size, kSignedInHeaderPx));
+    QVERIFY(!host.window.grabWindow().isNull());
+    auto child = [&](const char* name) { return deepChild(screen.data(), QLatin1String(name)); };
+
+    // The rail, 320 wide, with its parts in order.
+    QCOMPARE(child("rail")->property("width").toInt(), 320);
+    const char* const order[] = { "profileTitle", "rowUsername", "rowEmail", "rowPhone", "openWebsiteButton",
+                                  "totalTiles", "backButton", "signOutButton" };
+    for (int i = 1; i < 8; ++i) {
+        QVERIFY2(child(order[i - 1]) && child(order[i]), order[i]);
+        QVERIFY2(sceneTop(child(order[i - 1])) < sceneTop(child(order[i])), order[i]);
+    }
+    QCOMPARE(deepChild(child("rowEmail"), QStringLiteral("markWord"))->property("text").toString(),
+             QStringLiteral("Verified"));
+    // The two boxes are side by side.
+    QCOMPARE(sceneTop(child("tileCredit")), sceneTop(child("tileHours")));
+    QVERIFY(child("tileCredit")->property("x").toReal() < child("tileHours")->property("x").toReal());
+
+    // The headings of each tab.
+    const QList<QStringList> headings = {
+        { QStringLiteral("Session"), QStringLiteral("Status"), QStringLiteral("Duration"), QStringLiteral("Started") },
+        { QStringLiteral("Entry"), QStringLiteral("Change"), QStringLiteral("Date") },
+        { QStringLiteral("Pack"), QStringLiteral("Status"), QStringLiteral("Hours"), QStringLiteral("Date") }
+    };
+    const QStringList views = { QStringLiteral("list_sessions"), QStringLiteral("list_credit"),
+                                QStringLiteral("list_topups") };
+    for (int tab = 0; tab < 3; ++tab) {
+        QStringList drawn;
+        for (QObject* cell : deepChildren(deepChild(screen.data(), views.at(tab)), QStringLiteral("headCell"))) {
+            drawn.append(cell->property("text").toString());
+        }
+        QCOMPARE(drawn, headings.at(tab));
+    }
+
+    // The first tab takes the focus; left and right change the tab.
+    host.window.requestActivate();
+    QVERIFY(QTest::qWaitForWindowActive(&host.window));
+    QVERIFY(QMetaObject::invokeMethod(screen.data(), "focusPrimaryAction"));
+    QTRY_VERIFY(deepChild(screen.data(), QStringLiteral("tab0"))->property("activeFocus").toBool());
+    QTest::keyClick(&host.window, Qt::Key_Right);
+    QTRY_COMPARE(screen->property("currentTab").toInt(), 1);
+    QTest::keyClick(&host.window, Qt::Key_Left);
+    QTRY_COMPARE(screen->property("currentTab").toInt(), 0);
+}
+
+void TstUiAccount::eachListSaysWhatItIsDoing()
+{
+    ProfileFixture fx;
+    QVERIFY2(fx.load(1100, 622, 300), qPrintable(fx.error));
+    fx.ordinary();
+
+    const QStringList keys = { QStringLiteral("sessions"), QStringLiteral("credit"), QStringLiteral("topups") };
+    const QStringList names = { QStringLiteral("sessions"), QStringLiteral("credit history"),
+                                QStringLiteral("top-ups") };
+    const QStringList actions = { QStringLiteral("Back to home"), QStringLiteral("Top up"),
+                                  QStringLiteral("Top up") };
+    const QStringList empties = { QStringLiteral("No sessions yet."), QStringLiteral("No credit history yet."),
+                                  QStringLiteral("No top-ups yet.") };
+    for (int tab = 0; tab < 3; ++tab) {
+        fx.selectTab(tab);
+        DrawnList* list = tab == 0 ? fx.client.sessions() : (tab == 1 ? fx.client.credit() : fx.client.topups());
+        QObject* view = deepChild(fx.screen.data(), QStringLiteral("list_") + keys.at(tab));
+        QVERIFY(view);
+        auto part = [&](const char* name) { return deepChild(view, QLatin1String(name)); };
+        const QString loadingLine = QStringLiteral("Loading your ") + names.at(tab) + QStringLiteral("…");
+        const QString failed = QStringLiteral("We couldn't load your ") + names.at(tab);
+
+        list->setRows({});
+        list->setState(QStringLiteral("loading"));
+        QVERIFY2(!isShown(part("loadingState")), qPrintable(keys.at(tab)));
+        QTRY_VERIFY_WITH_TIMEOUT(isShown(part("loadingState")), 3000);
+        QCOMPARE(part("loadingLine")->property("text").toString(), loadingLine);
+
+        list->setState(QStringLiteral("ready"));
+        QVERIFY2(fx.sees(empties.at(tab)), qPrintable(keys.at(tab)));
+        QCOMPARE(part("emptyAction")->property("text").toString(), actions.at(tab));
+
+        list->setState(QStringLiteral("error"), false, false, false, QStringLiteral("Server words."),
+                       QStringLiteral("SH-4F7KQ2"));
+        QCOMPARE(part("errorText")->property("text").toString(), failed);
+        QVERIFY(fx.sees(QStringLiteral("Try again in a moment.")));
+        QCOMPARE(part("errorReference")->property("text").toString(), QStringLiteral("SH-4F7KQ2"));
+        QCOMPARE(part("retryButton")->property("text").toString(), QStringLiteral("Try again"));
+
+        list->setRows(DrawnList::plainRows(15));
+        list->setState(QStringLiteral("ready"), true);
+        QCOMPARE(part("loadMore")->property("text").toString(), QStringLiteral("Load more"));
+        QVERIFY(isShown(part("loadMore")));
+        QVERIFY(QMetaObject::invokeMethod(part("loadMore"), "clicked"));
+        QVERIFY(fx.client.calls().contains(QStringLiteral("loadNextPage:") + keys.at(tab)));
+
+        list->setState(QStringLiteral("ready"), false);
+        QVERIFY(isShown(part("endOfFeed")));
+        QCOMPARE(part("endOfFeed")->property("text").toString(), QStringLiteral("You've reached the end."));
+    }
+}
+
+void TstUiAccount::theProfileStatesAreDrawnForThePictures()
+{
+    struct Shot
+    {
+        QQmlEngine engine;
+        ProfileClient client;
+        LookWindow host;
+    };
+    const QList<DrawnList::Row> sessions = {
+        { QStringLiteral("Cloud PC session"), QStringLiteral("Completed"), QStringLiteral("good"),
+          QStringLiteral("2h 14m"), QString(), QStringLiteral("Dec 18 · 21:10") },
+        { QStringLiteral("Cloud PC session"), QStringLiteral("Lost contact with the PC"), QStringLiteral("faint"),
+          QStringLiteral("45m"), QString(), QStringLiteral("Dec 16 · 18:02") },
+        { QStringLiteral("Cloud PC session"), QStringLiteral("Didn't start"), QStringLiteral("faint"),
+          QStringLiteral("0m"), QString(), QStringLiteral("Dec 15 · 20:40") }
+    };
+    const QList<DrawnList::Row> credit = {
+        { QStringLiteral("Session usage"), QString(), QString(), QStringLiteral("-2h 14m"), QString(),
+          QStringLiteral("Dec 18") },
+        { QStringLiteral("Top-up"), QString(), QString(), QStringLiteral("+10h 00m"), QStringLiteral("good"),
+          QStringLiteral("Dec 15") }
+    };
+    const QList<DrawnList::Row> topups = {
+        { QStringLiteral("Starter · 10 hours"), QStringLiteral("Hours added"), QStringLiteral("good"),
+          QStringLiteral("+10h 00m"), QStringLiteral("good"), QStringLiteral("Dec 15 · CliQ") },
+        { QStringLiteral("Regular"), QStringLiteral("Waiting"), QStringLiteral("faint"), QStringLiteral("-"),
+          QString(), QStringLiteral("Dec 14 · CliQ") }
+    };
+    const QStringList states = { QStringLiteral("s10-good"), QStringLiteral("s10-history"),
+                                 QStringLiteral("s10-topups"), QStringLiteral("s10-loading"),
+                                 QStringLiteral("s10-empty"), QStringLiteral("s10-empty-history"),
+                                 QStringLiteral("s10-empty-topups"), QStringLiteral("s10-page"),
+                                 QStringLiteral("s10-more"), QStringLiteral("s10-end"),
+                                 QStringLiteral("s10-error"), QStringLiteral("s10-totals"),
+                                 QStringLiteral("s10-unverified") };
+
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    for (const QSize& size : customerDesktopSizes()) {
+        for (const QString& state : states) {
+            Shot shot;
+            registerTokenSingletons(&shot.engine);
+            ProfileClient& client = shot.client;
+            if (state != QStringLiteral("s10-loading")) {
+                client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
+                                  QStringLiteral("+962 79 000 0000"), state != QStringLiteral("s10-unverified"));
+                if (state == QStringLiteral("s10-totals")) {
+                    client.setTotals(QStringLiteral("error"), QString(), QString(),
+                                     QStringLiteral("Server words."), QStringLiteral("SH-4F7KQ2"));
+                } else {
+                    client.setTotals(QStringLiteral("ready"), QStringLiteral("42h 15m"), QStringLiteral("14h 20m"));
+                }
+            }
+            QVERIFY2(shot.host.show(shot.engine, &client,
+                                    "ProfileScreen { objectName: 'screenUnderTest'; anchors.fill: parent; "
+                                    "client: fake; loadingDelay: 0 }",
+                                    true, size),
+                     qPrintable(shot.host.error));
+            QObject* screen = shot.host.window->findChild<QObject*>(QStringLiteral("screenUnderTest"));
+            QVERIFY(screen);
+
+            const int tab = state.endsWith(QStringLiteral("history")) ? 1
+                            : (state.endsWith(QStringLiteral("topups")) ? 2 : 0);
+            QVERIFY(QMetaObject::invokeMethod(deepChild(screen, QStringLiteral("tabsBar")), "select",
+                                              Q_ARG(QVariant, tab)));
+            DrawnList* list = tab == 0 ? client.sessions() : (tab == 1 ? client.credit() : client.topups());
+            if (state == QStringLiteral("s10-loading")) {
+                list->setState(QStringLiteral("loading"));
+            } else if (state.startsWith(QStringLiteral("s10-empty"))) {
+                list->setState(QStringLiteral("ready"));
+            } else if (state == QStringLiteral("s10-error")) {
+                list->setState(QStringLiteral("error"), false, false, false, QStringLiteral("Server words."),
+                               QStringLiteral("SH-4F7KQ2"));
+            } else if (state == QStringLiteral("s10-page") || state == QStringLiteral("s10-more")
+                       || state == QStringLiteral("s10-end")) {
+                list->setRows(DrawnList::plainRows(15));
+                list->setState(QStringLiteral("ready"), state != QStringLiteral("s10-end"),
+                               state == QStringLiteral("s10-more"));
+                QObject* rows = deepChild(deepChild(screen, QStringLiteral("list_sessions")),
+                                          QStringLiteral("rows"));
+                QVERIFY(QMetaObject::invokeMethod(rows, "forceLayout"));
+                QVERIFY(QMetaObject::invokeMethod(rows, "positionViewAtEnd"));
+            } else {
+                list->setRows(tab == 0 ? sessions : (tab == 1 ? credit : topups));
+                list->setState(QStringLiteral("ready"));
+            }
+            QVERIFY(!shot.host.window->grabWindow().isNull());
+            savePicture(shot.host.window, state);
+        }
+    }
+}
+
 
 namespace {
 
@@ -1693,7 +2063,7 @@ QString accessibleDescription(QObject* item)
     return attached ? attached->property("description").toString() : QString();
 }
 
-QObject* hostedProfile(QQmlEngine* engine, FakeShellClient* client, const QSize& size, QString* error)
+QObject* hostedProfile(QQmlEngine* engine, ProfileClient* client, const QSize& size, QString* error)
 {
     QQmlComponent component(engine, QUrl::fromLocalFile(guiDir() + QStringLiteral("/ProfileScreen.qml")));
     QObject* root = component.createWithInitialProperties(
@@ -1707,7 +2077,7 @@ QObject* hostedProfile(QQmlEngine* engine, FakeShellClient* client, const QSize&
     return root;
 }
 
-FakeList* profileListFor(FakeShellClient& client, int tab)
+DrawnList* profileListFor(ProfileClient& client, int tab)
 {
     return tab == 0 ? client.sessions() : (tab == 1 ? client.credit() : client.topups());
 }
@@ -1742,18 +2112,16 @@ void TstUiAccount::checkSignInAt(const QSize& size)
         QObject* button = child(name);
         return button && QMetaObject::invokeMethod(button, "clicked");
     };
-    const QStringList emptyStops = { QStringLiteral("Email or phone"), QStringLiteral("Password"),
-                                     QStringLiteral("Show password"), QStringLiteral("Sign in"),
-                                     QStringLiteral("New here? Create an account"),
-                                     QStringLiteral("Forgot password?") };
+    const QStringList emptyStops = { QStringLiteral("Email or phone"), QStringLiteral("Reset password"),
+                                     QStringLiteral("Password"), QStringLiteral("Show password"),
+                                     QStringLiteral("Sign in"),
+                                     QStringLiteral("Create an account on the website"),
+                                     QStringLiteral("Terms"), QStringLiteral("Privacy") };
 
-    // Empty: both labels, the helper and an enabled Sign in; the input takes focus; the order is the
-    // field, the password with its reveal control, the primary action, then the two links to the
+    // Empty: both labels and an enabled Sign in; the input takes focus; the order is the field, the
+    // reset link, the password with its reveal control, the primary action, then the links to the
     // website. The input is named after the field's label.
     QVERIFY2(sees(QStringLiteral("Email or phone")), qPrintable(where));
-    QVERIFY2(sees(QStringLiteral(
-                 "Enter an email address, or pick your country and enter your phone number.")),
-             qPrintable(where));
     QVERIFY2(sees(QStringLiteral("Password")), qPrintable(where));
     QObject* primary = child("primaryAction");
     QVERIFY(primary);
@@ -1761,19 +2129,6 @@ void TstUiAccount::checkSignInAt(const QSize& size)
     QVERIFY(!primary->property("busy").toBool());
     QCOMPARE(spokenName(primary), QStringLiteral("Sign in"));
     COMPARE_TABS(emptyStops);
-    // WINDOWS #26: the external-link arrow on the two website links, at the ui.md §8 inline size.
-    {
-        int shownArrows = 0;
-        for (QObject* glyph : deepChildren(screen.data(), QStringLiteral("buttonGlyph"))) {
-            if (isShown(glyph)) {
-                ++shownArrows;
-                expectInlineGlyph(glyph, where + QStringLiteral(", website link arrow"),
-                                  40.0);
-                QVERIFY2(!QTest::currentTestFailed(), qPrintable(where));
-            }
-        }
-        QVERIFY2(shownArrows == 2, qPrintable(where + QStringLiteral(": two website links carry the arrow")));
-    }
     QObject* input = child("identifierInput");
     QVERIFY(input);
     QCOMPARE(accessibleName(input), QStringLiteral("Email or phone"));
@@ -1801,9 +2156,6 @@ void TstUiAccount::checkSignInAt(const QSize& size)
         QVERIFY2(!errorGlyphs.isEmpty(), qPrintable(where));
         for (QObject* glyph : errorGlyphs) {
             QVERIFY2(accessibleIgnored(glyph), "the error mark is not read out");
-            if (isShown(glyph)) {
-                expectInlineGlyph(glyph, where + QStringLiteral(", error mark"));
-            }
         }
     }
 
@@ -1832,12 +2184,13 @@ void TstUiAccount::checkSignInAt(const QSize& size)
     QVERIFY2(!QTest::currentTestFailed(), qPrintable(where));
     QVERIFY2(!QTest::currentTestFailed(), qPrintable(where));
     COMPARE_TABS(
-             (QStringList{ QStringLiteral("Country code: United Kingdom"), QStringLiteral("Email or phone"),
-                           QStringLiteral("Password"), QStringLiteral("Show password"),
-                           QStringLiteral("Sign in"), QStringLiteral("New here? Create an account"),
-                           QStringLiteral("Forgot password?") }));
+             (QStringList{ QStringLiteral("Email or phone"), QStringLiteral("Country code: United Kingdom"),
+                           QStringLiteral("Reset password"), QStringLiteral("Password"),
+                           QStringLiteral("Show password"), QStringLiteral("Sign in"),
+                           QStringLiteral("Create an account on the website"), QStringLiteral("Terms"),
+                           QStringLiteral("Privacy") }));
 
-    // Loading: the pressed control keeps its label and its width and is busy.
+    // Loading: the pressed control says so, keeps its width and is busy.
     password->setProperty("text", QStringLiteral("a good password"));
     const qreal buttonWidth = qobject_cast<QQuickItem*>(primary)->width();
     QVERIFY(call("signInWithPassword"));
@@ -1845,45 +2198,49 @@ void TstUiAccount::checkSignInAt(const QSize& size)
     QCOMPARE(client.passwordAttempts().last().first, QStringLiteral("07911123456"));
     QCOMPARE(client.passwordRegions(), QStringList{ QStringLiteral("GB") });
     QVERIFY(primary->property("busy").toBool());
-    QCOMPARE(spokenName(primary), QStringLiteral("Sign in"));
+    QCOMPARE(spokenName(primary), QStringLiteral("Signing in…"));
     QCOMPARE(qobject_cast<QQuickItem*>(primary)->width(), buttonWidth);
 
-    // Error, a refusal that names no field: above the button, with the reference in mono.
+    // Error, a refusal that names no field: above the first field, with the reference in mono.
     client.deliverPasswordRejected(QStringLiteral("That password is wrong."), QStringLiteral("SH-4F7KQ2"));
     QVERIFY(!primary->property("busy").toBool());
     QVERIFY2(sees(QStringLiteral("That password is wrong.")), qPrintable(where));
     QObject* reference = findVisibleTextItem(screen.data(), QStringLiteral("SH-4F7KQ2"));
     QVERIFY2(reference, qPrintable(where));
-    QCOMPARE(reference->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
+    QCOMPARE(reference->property("font").value<QFont>().family(),
+             engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look")->property("monoFamily").toString());
     host.window.grabWindow();
-    QTRY_VERIFY2(sceneTop(child("refusalLine")) < sceneTop(primary), qPrintable(where));
-    QVERIFY2(!sees(QStringLiteral("Create an account on the website")), qPrintable(where));
+    QTRY_VERIFY2(sceneTop(child("refusalLine")) < sceneTop(child("identifierField")), qPrintable(where));
+    QVERIFY2(!child("noAccountSignUp") || !isShown(child("noAccountSignUp")), qPrintable(where));
 
-    // Offline: the deck's sentence above the button, and no reference row (none exists for it).
+    // Offline: the deck's sentence in the same box, and no reference row (none exists for it).
     client.deliverPasswordRejected(QStringLiteral("We couldn't reach RentaPC. Try again in a moment."),
                                    QString());
     QVERIFY2(sees(QStringLiteral("We couldn't reach RentaPC. Try again in a moment.")),
              qPrintable(where));
     QVERIFY2(!findVisibleTextItem(screen.data(), QStringLiteral("SH-4F7KQ2")), qPrintable(where));
 
-    // No account: the server's sentence and, beside it, the offer to create an account on the
-    // website. The offer is a Tab stop between the password and Sign in, with the external-link arrow.
+    // No account: the server's sentence and, under it, the offer to create an account on the
+    // website. The offer is a Tab stop before the first field, with the external-link arrow.
     password->setProperty("text", QStringLiteral("a good password"));
     QVERIFY(call("signInWithPassword"));
     client.deliverPasswordRejected(QStringLiteral("No account uses that email or phone."),
                                    QStringLiteral("SH-3K2XQ1"), true);
     QVERIFY2(sees(QStringLiteral("No account uses that email or phone.")), qPrintable(where));
-    QVERIFY2(sees(QStringLiteral("Create an account on the website")), qPrintable(where));
+    QVERIFY(child("noAccountSignUp"));
+    QVERIFY2(isShown(child("noAccountSignUp")), qPrintable(where));
     COMPARE_TABS(
-             (QStringList{ QStringLiteral("Country code: United Kingdom"), QStringLiteral("Email or phone"),
-                           QStringLiteral("Password"), QStringLiteral("Show password"),
+             (QStringList{ QStringLiteral("Copy reference"),
                            QStringLiteral("Create an account on the website"),
-                           QStringLiteral("Sign in"), QStringLiteral("New here? Create an account"),
-                           QStringLiteral("Forgot password?") }));
-    QMetaObject::invokeMethod(child("refusalLine")->parent(), "forceLayout");
+                           QStringLiteral("Email or phone"), QStringLiteral("Country code: United Kingdom"),
+                           QStringLiteral("Reset password"), QStringLiteral("Password"),
+                           QStringLiteral("Show password"), QStringLiteral("Sign in"),
+                           QStringLiteral("Create an account on the website"), QStringLiteral("Terms"),
+                           QStringLiteral("Privacy") }));
+    host.window.grabWindow();
     QTRY_VERIFY2(sceneTop(child("refusalLine")) < sceneTop(child("noAccountSignUp")),
-                 qPrintable(where + QStringLiteral(": the offer sits under the sentence")));
-    QTRY_VERIFY2(sceneTop(child("noAccountSignUp")) < sceneTop(primary), qPrintable(where));
+                 qPrintable(where + QStringLiteral(": the offer sits inside the box")));
+    QTRY_VERIFY2(sceneTop(child("noAccountSignUp")) < sceneTop(child("identifierField")), qPrintable(where));
     {
         int shownArrows = 0;
         for (QObject* glyph : deepChildren(screen.data(), QStringLiteral("buttonGlyph"))) {
@@ -1893,7 +2250,7 @@ void TstUiAccount::checkSignInAt(const QSize& size)
                 QVERIFY2(!QTest::currentTestFailed(), qPrintable(where));
             }
         }
-        QVERIFY2(shownArrows == 3, qPrintable(where + QStringLiteral(": the offer carries the arrow too")));
+        QVERIFY2(shownArrows == 1, qPrintable(where + QStringLiteral(": the offer in the box carries the arrow")));
     }
     QVERIFY(click("noAccountSignUp"));
     QCOMPARE(client.opened().last(), QStringLiteral("signup"));
@@ -1945,9 +2302,9 @@ void TstUiAccount::checkRestoreSplashAt(const QSize& size)
     QVERIFY2(screen, qPrintable(error));
     QVERIFY2(host.show(screen.data(), size, 0), qPrintable(where));
 
-    // The wordmark and `Signing you in…`: never the form, and nothing to press or tab to.
-    QVERIFY2(seesText(screen.data(), QStringLiteral("Signing you in…")), qPrintable(where));
-    QVERIFY2(seesText(screen.data(), QStringLiteral("RentaPC")), qPrintable(where));
+    // The logo and `Confirming your session…`: never the form, and nothing to press or tab to.
+    QVERIFY2(seesText(screen.data(), QStringLiteral("Confirming your session…")), qPrintable(where));
+    QVERIFY2(deepChild(screen.data(), QStringLiteral("splashLogo")), qPrintable(where));
     QVERIFY2(!seesText(screen.data(), QStringLiteral("Sign in")), qPrintable(where));
     QVERIFY2(!seesText(screen.data(), QStringLiteral("Continue")), qPrintable(where));
     QVERIFY2(controlsUnder(screen.data(), false).isEmpty(), qPrintable(where));
@@ -1962,7 +2319,7 @@ void TstUiAccount::checkProfileAt(const QSize& size)
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    FakeShellClient client;
+    ProfileClient client;
     Hosted host;
     QString error;
     QScopedPointer<QObject> screen(hostedProfile(&engine, &client, size, &error));
@@ -1981,6 +2338,9 @@ void TstUiAccount::checkProfileAt(const QSize& size)
                                      QStringLiteral("No top-ups yet.") };
     const QStringList emptyActions = { QStringLiteral("Back to home"), QStringLiteral("Top up"),
                                        QStringLiteral("Top up") };
+    const QStringList failedLines = { QStringLiteral("We couldn't load your sessions"),
+                                      QStringLiteral("We couldn't load your credit history"),
+                                      QStringLiteral("We couldn't load your top-ups") };
     const QString sentence = QStringLiteral("We couldn't reach RentaPC. Try again in a moment.");
 
     // Loading: every part loads on its own - skeletons and the named lines, the page not blank.
@@ -1990,31 +2350,32 @@ void TstUiAccount::checkProfileAt(const QSize& size)
     profileListFor(client, 0)->setState(QStringLiteral("loading"));
     QVERIFY2(sees(loadingLines.at(0)), qPrintable(where));
 
-    // Error, each part on its own: the server's sentence, its reference and Try again in that part's
-    // region, and nothing else blanked. The mark before a sentence is not read out with it.
+    // Error, each part on its own, and nothing else blanked. The mark before the identity sentence is
+    // not read out with it.
     client.setAccountState(QStringLiteral("error"), sentence, QStringLiteral("SH-4F7KQ2"));
     QVERIFY2(shown("identityError"), qPrintable(where));
     QCOMPARE(accessibleName(child("identityErrorText")), sentence);
     QCOMPARE(child("identityErrorReference")->property("text").toString(), QStringLiteral("SH-4F7KQ2"));
     QVERIFY(shown("identityRetry"));
     client.setTotals(QStringLiteral("ready"), QStringLiteral("2 h 15 min"), QStringLiteral("45 min"));
-    QVERIFY2(sees(QStringLiteral("Hours played")) && sees(QStringLiteral("Credit left")),
+    QVERIFY2(sees(QStringLiteral("Hours left")) && sees(QStringLiteral("Time played")),
              qPrintable(where + QStringLiteral(": one failing never blanks the others")));
     client.setTotals(QStringLiteral("error"), QString(), QString(), sentence, QStringLiteral("SH-9K2XQ1"));
     QVERIFY2(shown("totalsError"), qPrintable(where));
-    QCOMPARE(accessibleName(child("totalsErrorText")), sentence);
+    QCOMPARE(child("totalsErrorText")->property("text").toString(),
+             QStringLiteral("We couldn't load your totals"));
     QVERIFY(shown("totalsRetry"));
-    client.setAccount(QStringLiteral("lina"), QStringLiteral("lina@example.com"),
+    client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
                       QStringLiteral("+962790000000"), true);
     client.setTotals(QStringLiteral("ready"), QStringLiteral("2 h 15 min"), QStringLiteral("45 min"));
     QVERIFY2(shown("identityRows") && sees(QStringLiteral("Verified")), qPrintable(where));
     // A missing email or phone keeps its row and says so.
-    client.setAccount(QStringLiteral("lina"), QString(), QString(), false);
+    client.setAccount(QStringLiteral("player1"), QString(), QString(), false);
     QCOMPARE(deepChild(child("rowEmail"), QStringLiteral("value"))->property("text").toString(),
              QStringLiteral("Not added"));
     QCOMPARE(deepChild(child("rowPhone"), QStringLiteral("value"))->property("text").toString(),
              QStringLiteral("Not added"));
-    client.setAccount(QStringLiteral("lina"), QStringLiteral("lina@example.com"),
+    client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
                       QStringLiteral("+962790000000"), true);
 
     // Each list in each state, on its own tab. The tabs name themselves; the region of rows is named
@@ -2022,7 +2383,7 @@ void TstUiAccount::checkProfileAt(const QSize& size)
     for (int tab = 0; tab < 3; ++tab) {
         const QString which = where + QStringLiteral(", ") + titles.at(tab);
         QVERIFY(QMetaObject::invokeMethod(child("tabsBar"), "select", Q_ARG(QVariant, tab)));
-        FakeList* list = profileListFor(client, tab);
+        DrawnList* list = profileListFor(client, tab);
         const QString objectName = QStringLiteral("list_")
                                    + (tab == 0 ? QStringLiteral("sessions")
                                                : (tab == 1 ? QStringLiteral("credit") : QStringLiteral("topups")));
@@ -2044,32 +2405,32 @@ void TstUiAccount::checkProfileAt(const QSize& size)
         QCOMPARE(emptyStops.last(), emptyActions.at(tab));
 
         list->setState(QStringLiteral("error"), false, false, false, sentence, QStringLiteral("SH-4F7KQ2"));
-        QCOMPARE(accessibleName(deepChild(view, QStringLiteral("errorText"))), sentence);
+        QCOMPARE(deepChild(view, QStringLiteral("errorText"))->property("text").toString(), failedLines.at(tab));
         QCOMPARE(deepChild(view, QStringLiteral("errorReference"))->property("text").toString(),
                  QStringLiteral("SH-4F7KQ2"));
         QCOMPARE(spokenName(deepChild(view, QStringLiteral("retryButton"))), QStringLiteral("Try again"));
 
-        list->setRows(FakeList::plainRows(15));
+        list->setRows(DrawnList::plainRows(15));
         list->setState(QStringLiteral("ready"), true);
         QVERIFY2(isShown(deepChild(view, QStringLiteral("rows"))), qPrintable(which));
-        // Next page loading: a footer row with the named line; the loaded rows stay.
+        QVERIFY2(isShown(deepChild(view, QStringLiteral("loadMore"))), qPrintable(which));
+        // Next page loading: the footer says so; the loaded rows stay.
         list->setState(QStringLiteral("ready"), true, true);
         QVERIFY2(isShown(deepChild(view, QStringLiteral("footerLoading"))), qPrintable(which));
         QCOMPARE(view->property("rowCount").toInt(), 15);
         // A later page failing keeps the loaded rows and offers Try again in the footer.
         list->setState(QStringLiteral("ready"), true, false, true, sentence, QStringLiteral("SH-4F7KQ2"));
         QVERIFY2(isShown(deepChild(view, QStringLiteral("footerError"))), qPrintable(which));
-        QCOMPARE(accessibleName(deepChild(view, QStringLiteral("footerErrorText"))), sentence);
+        QCOMPARE(deepChild(view, QStringLiteral("footerErrorText"))->property("text").toString(),
+                 failedLines.at(tab));
         QCOMPARE(view->property("rowCount").toInt(), 15);
         // End of the feed.
         list->setState(QStringLiteral("ready"), false);
         QVERIFY2(sees(QStringLiteral("You've reached the end.")), qPrintable(which));
-        QVERIFY2(accessibleIgnored(deepChild(view, QStringLiteral("endOfFeedMark"))), qPrintable(which));
 
-        // The order is the left column's three actions, the tabs, and the region of rows last (named
-        // after its tab). The selected tab is always a stop; a tab selected earlier can remain one in a
-        // shown window (`SeatHubTabs.qml` is outside this task's files, noted in the task Log), so the
-        // tabs are held to being in order and including the selected one.
+        // The order is the rail's three actions, the tabs, and the region of rows last (named after
+        // its tab). The selected tab is always a stop; a tab selected earlier can remain one in a
+        // shown window, so the tabs are held to being in order and including the selected one.
         {
             const QStringList stops = host.tabOrder();
             const QString order = where + QStringLiteral(", ") + titles.at(tab) + QStringLiteral(": ")
@@ -2089,16 +2450,16 @@ void TstUiAccount::checkProfileAt(const QSize& size)
         }
     }
 
-    // Credit history with the ledger as the server sends it (C15-13): one `Played -1 min` row per
-    // billed minute stays one row per minute - paged 15 at a time, never collapsed or summed by the
-    // client - and each row is read out as its date, its plain kind and its signed amount.
+    // Credit history with the ledger as the server sends it (C15-13): one row per billed minute stays
+    // one row per minute - paged 15 at a time, never collapsed or summed by the client - and each row
+    // is read out as its plain name, its signed amount and its date.
     {
         QVERIFY(QMetaObject::invokeMethod(child("tabsBar"), "select", Q_ARG(QVariant, 1)));
-        FakeList* credit = profileListFor(client, 1);
-        QList<FakeList::Row> minuteRows;
+        DrawnList* credit = profileListFor(client, 1);
+        QList<DrawnList::Row> minuteRows;
         for (int i = 0; i < 15; ++i) {
-            minuteRows.append({ QStringLiteral("Sat 12 Sep, 21:%1").arg(59 - i, 2, 10, QLatin1Char('0')),
-                                QStringLiteral("Played"), QStringLiteral("-1 min"), QString() });
+            minuteRows.append({ QStringLiteral("Session usage"), QString(), QString(), QStringLiteral("-1m"),
+                                QString(), QStringLiteral("Dec %1").arg(15 - i) });
         }
         credit->setRows(minuteRows);
         credit->setState(QStringLiteral("ready"), true);
@@ -2110,46 +2471,47 @@ void TstUiAccount::checkProfileAt(const QSize& size)
         QObject* rows = deepChild(view, QStringLiteral("rows"));
         QVERIFY(rows);
         QCOMPARE(rows->property("count").toInt(), 30);
-        QList<QObject*> amounts = deepChildren(view, QStringLiteral("amountCell"));
+        const QList<QObject*> amounts = deepChildren(view, QStringLiteral("cell_amountText"));
         QVERIFY(!amounts.isEmpty());
         for (QObject* amount : amounts) {
-            QCOMPARE(amount->property("text").toString(), QStringLiteral("-1 min"));
+            QCOMPARE(amount->property("text").toString(), QStringLiteral("-1m"));
         }
-        for (QObject* kind : deepChildren(view, QStringLiteral("kindCell"))) {
-            QCOMPARE(kind->property("text").toString(), QStringLiteral("Played"));
+        for (QObject* name : deepChildren(view, QStringLiteral("cell_titleText"))) {
+            QCOMPARE(name->property("text").toString(), QStringLiteral("Session usage"));
         }
-        // A row's accessible name reads its three parts, in order.
-        QQuickItem* firstRow = qobject_cast<QQuickItem*>(deepChildren(view, QStringLiteral("amountCell")).first())
-                                   ->parentItem()->parentItem();
-        QVERIFY(firstRow);
-        QCOMPARE(accessibleName(firstRow), QStringLiteral("Sat 12 Sep, 21:59, Played, -1 min"));
+        QVERIFY(QMetaObject::invokeMethod(rows, "positionViewAtBeginning"));
+        QVERIFY(QMetaObject::invokeMethod(rows, "forceLayout"));
+        QStringList spoken;
+        for (QObject* row : deepChildren(view, QStringLiteral("listRow"))) {
+            spoken.append(accessibleName(row));
+        }
+        QVERIFY2(spoken.contains(QStringLiteral("Session usage, -1m, Dec 15")), qPrintable(spoken.join(" / ")));
     }
 
-    // Sessions list success state: a row shows how the session ended in its `copy.md` C6d short form
-    // (the facade turns the key into these words; the screen draws the kind text it is given).
+    // Sessions list success state: a row shows how the session ended in the words the facade gives.
     {
         QVERIFY(QMetaObject::invokeMethod(child("tabsBar"), "select", Q_ARG(QVariant, 0)));
-        FakeList* sessions = profileListFor(client, 0);
-        sessions->setRows({ { QStringLiteral("Sat 12 Sep, 21:59"), QStringLiteral("Dropped too often"),
-                              QStringLiteral("23 min"), QString() } });
+        DrawnList* sessions = profileListFor(client, 0);
+        sessions->setRows({ { QStringLiteral("Cloud PC session"), QStringLiteral("Dropped too often"),
+                              QStringLiteral("faint"), QStringLiteral("23m"), QString(),
+                              QStringLiteral("Dec 12 · 21:59") } });
         sessions->setState(QStringLiteral("ready"), false);
         QObject* view = deepChild(screen.data(), QStringLiteral("list_sessions"));
         QVERIFY(view);
-        const QList<QObject*> kinds = deepChildren(view, QStringLiteral("kindCell"));
-        QVERIFY2(!kinds.isEmpty(), qPrintable(where));
-        QCOMPARE(kinds.first()->property("text").toString(), QStringLiteral("Dropped too often"));
-        QQuickItem* sessionRow = qobject_cast<QQuickItem*>(deepChildren(view, QStringLiteral("amountCell")).first())
-                                     ->parentItem()->parentItem();
-        QVERIFY(sessionRow);
-        QCOMPARE(accessibleName(sessionRow),
-                 QStringLiteral("Sat 12 Sep, 21:59, Dropped too often, 23 min"));
+        const QList<QObject*> states = deepChildren(view, QStringLiteral("cell_statusText"));
+        QVERIFY2(!states.isEmpty(), qPrintable(where));
+        QCOMPARE(states.first()->property("text").toString(), QStringLiteral("Dropped too often"));
+        const QList<QObject*> rows = deepChildren(view, QStringLiteral("listRow"));
+        QVERIFY(!rows.isEmpty());
+        QCOMPARE(accessibleName(rows.first()),
+                 QStringLiteral("Cloud PC session, Dropped too often, 23m, Dec 12 · 21:59"));
     }
 
     // Keyboard: the rows take focus with Tab and move with the arrow keys; focus is visible (a ring).
     {
         QVERIFY(QMetaObject::invokeMethod(child("tabsBar"), "select", Q_ARG(QVariant, 0)));
-        FakeList* sessions = profileListFor(client, 0);
-        sessions->setRows(FakeList::plainRows(15));
+        DrawnList* sessions = profileListFor(client, 0);
+        sessions->setRows(DrawnList::plainRows(15));
         sessions->setState(QStringLiteral("ready"), false);
         QObject* view = deepChild(screen.data(), QStringLiteral("list_sessions"));
         QObject* rows = deepChild(view, QStringLiteral("rows"));
@@ -2173,7 +2535,7 @@ void TstUiAccount::checkProfileAt(const QSize& size)
     }
 
     // Sign out and the website link are named; nothing on the page is unnamed; nothing runs outside the
-    // window sideways (the left column scrolls at the smallest size, so the bottom is not checked).
+    // window sideways (the rail scrolls at the smallest size, so the bottom is not checked).
     QVERIFY2(unnamedControls(screen.data(), true).isEmpty(),
              qPrintable(where + QStringLiteral(": ") + unnamedControls(screen.data(), true).join(", ")));
     QVERIFY2(host.textsOutsideWindow(screen.data(), false).isEmpty(),
@@ -2240,6 +2602,591 @@ void TstUiAccount::accountScreensHaveSpecStates()
         QVERIFY2(!QTest::currentTestFailed(), "§22 Restore on launch");
         checkProfileAt(size);
         QVERIFY2(!QTest::currentTestFailed(), "§27 Profile");
+    }
+}
+
+// --- The drawn splash and sign-in (10-UI-SPEC.md, S1 and S2) ---
+
+namespace {
+
+// One account screen inside the app's own window, under the title bar, for the tests that look at it
+// and for its pictures.
+struct DrawnScreen
+{
+    QQmlEngine engine;
+    FakeShellClient client;
+    LookWindow host;
+    QObject* screen = nullptr;
+
+    bool load(const QByteArray& source, const QSize& size)
+    {
+        QQuickStyle::setStyle(QStringLiteral("Basic"));
+        registerTokenSingletons(&engine);
+        if (!host.show(engine, &client, source, false, size)) {
+            return false;
+        }
+        screen = host.window->findChild<QObject*>(QStringLiteral("screenUnderTest"));
+        return screen != nullptr;
+    }
+
+    QObject* child(const char* name) const { return deepChild(screen, QLatin1String(name)); }
+    bool sees(const QString& text) const { return seesText(screen, text); }
+
+    // Types both values and presses the one action.
+    void signIn(const QString& identifier, const QString& password)
+    {
+        child("identifierField")->setProperty("text", identifier);
+        child("passwordField")->setProperty("text", password);
+        QVERIFY(QMetaObject::invokeMethod(screen, "signInWithPassword"));
+    }
+};
+
+const QByteArray kSignInSource =
+    QByteArrayLiteral("SignInScreen { objectName: 'screenUnderTest'; anchors.fill: parent; client: fake }");
+const QByteArray kSplashSource =
+    QByteArrayLiteral("RestoreSplash { objectName: 'screenUnderTest'; anchors.fill: parent }");
+
+const QString kWrongPassword = QStringLiteral("That password is wrong, so try again or reset it.");
+
+} // namespace
+
+void TstUiAccount::theSplashIsTheDrawnOne()
+{
+    for (const QSize& size : customerDesktopSizes()) {
+        const QString where = QStringLiteral("Splash at ") + sizeLabel(size);
+        DrawnScreen drawn;
+        QVERIFY2(drawn.load(kSplashSource, size), qPrintable(where + QStringLiteral(": ") + drawn.host.error));
+        QVERIFY2(drawn.child("splashLogo"), qPrintable(where));
+        QVERIFY2(drawn.sees(QStringLiteral("Confirming your session…")), qPrintable(where));
+        QCOMPARE(deepChildren(drawn.screen, QStringLiteral("splashBar")).size(), 7);
+        QObject* bars = drawn.child("splashBars");
+        QVERIFY2(bars, qPrintable(where));
+        QTRY_COMPARE(bars->property("width").toReal(), 140.0);
+        // Nothing to press, so nothing takes the keyboard.
+        QVERIFY2(controlsUnder(drawn.screen, false).isEmpty(), qPrintable(where));
+    }
+}
+
+void TstUiAccount::signInHasTheDrawnPartsInOrder()
+{
+    for (const QSize& size : customerDesktopSizes()) {
+        const QString where = QStringLiteral("Sign in at ") + sizeLabel(size);
+        QQuickStyle::setStyle(QStringLiteral("Basic"));
+        QQmlEngine engine;
+        registerTokenSingletons(&engine);
+        FakeShellClient client;
+        Hosted host;
+        QQmlComponent component(&engine, QUrl::fromLocalFile(guiDir() + QStringLiteral("/SignInScreen.qml")));
+        QScopedPointer<QObject> screen(component.createWithInitialProperties(
+            { { QStringLiteral("client"), QVariant::fromValue(static_cast<QObject*>(&client)) } }));
+        QVERIFY2(screen, qPrintable(component.errorString()));
+        // The title bar takes the top 34.
+        QVERIFY2(host.show(screen.data(), size, 34), qPrintable(where));
+        host.window.grabWindow();
+
+        auto child = [&](const char* name) { return deepChild(screen.data(), QLatin1String(name)); };
+        for (const QString& text : { QStringLiteral("Sign in"), QStringLiteral("Email or phone"),
+                                     QStringLiteral("you@example.com or 079..."), QStringLiteral("Password"),
+                                     QStringLiteral("Reset password"), QStringLiteral("Show"),
+                                     QStringLiteral("New to RentaPC?"),
+                                     QStringLiteral("Create an account on the website"),
+                                     QStringLiteral("Terms"), QStringLiteral("Privacy"),
+                                     QStringLiteral("Your gaming PC is ready when you are.") }) {
+            QVERIFY2(seesText(screen.data(), text), qPrintable(where + QStringLiteral(": ") + text));
+        }
+        QCOMPARE(child("passwordField")->property("placeholderText").toString(),
+                 QStringLiteral("Enter your password"));
+
+        // Top to bottom on the left.
+        const char* const order[] = { "signInLogo", "signInTitle", "identifierField", "passwordField",
+                                      "primaryAction", "createAccountLink", "termsLink" };
+        for (int i = 1; i < 7; ++i) {
+            QVERIFY2(sceneTop(child(order[i - 1])) < sceneTop(child(order[i])),
+                     qPrintable(where + QStringLiteral(": ") + QLatin1String(order[i])));
+        }
+
+        // The form is no wider than 360, and the wall's panel stands to its right.
+        auto* form = qobject_cast<QQuickItem*>(child("signInForm"));
+        auto* panel = qobject_cast<QQuickItem*>(child("tvWallPanel"));
+        QVERIFY(form);
+        QVERIFY(panel);
+        QVERIFY2(form->width() <= 360.0, qPrintable(where));
+        QVERIFY2(panel->mapToScene(QPointF(0, 0)).x() >= form->mapToScene(QPointF(form->width(), 0)).x(),
+                 qPrintable(where));
+        // No graphics card for the wall (switched off above): the panel keeps its headline only.
+        QVERIFY2(!isShown(child("wallHint")), qPrintable(where));
+
+        child("identifierField")->setProperty("text", QStringLiteral("0790000000"));
+        COMPARE_TABS(
+            (QStringList{ QStringLiteral("Email or phone"), QStringLiteral("Country code: Jordan"),
+                          QStringLiteral("Reset password"), QStringLiteral("Password"),
+                          QStringLiteral("Show password"), QStringLiteral("Sign in"),
+                          QStringLiteral("Create an account on the website"), QStringLiteral("Terms"),
+                          QStringLiteral("Privacy") }));
+        QVERIFY2(host.textsOutsideWindow(screen.data(), true).isEmpty(),
+                 qPrintable(where + QStringLiteral(": ")
+                            + host.textsOutsideWindow(screen.data(), true).join(QStringLiteral(" | "))));
+    }
+}
+
+void TstUiAccount::aMissingValueIsSaidAboveItsField()
+{
+    for (const QSize& size : customerDesktopSizes()) {
+        DrawnScreen drawn;
+        QVERIFY2(drawn.load(kSignInSource, size), qPrintable(drawn.host.error));
+        QVERIFY(QMetaObject::invokeMethod(drawn.screen, "signInWithPassword"));
+        QVERIFY(drawn.sees(QStringLiteral("Enter your email or phone number.")));
+        QVERIFY(drawn.sees(QStringLiteral("Enter your password.")));
+        drawn.host.window->grabWindow();
+        QTRY_VERIFY(sceneTop(drawn.child("fieldErrorLine")) < sceneTop(drawn.child("identifierField")));
+        QTRY_VERIFY(sceneTop(drawn.child("passwordErrorLine")) < sceneTop(drawn.child("passwordField")));
+        QVERIFY(drawn.client.passwordAttempts().isEmpty());
+    }
+}
+
+void TstUiAccount::aRefusalStandsAboveTheFirstField()
+{
+    for (const QSize& size : customerDesktopSizes()) {
+        DrawnScreen drawn;
+        QVERIFY2(drawn.load(kSignInSource, size), qPrintable(drawn.host.error));
+        drawn.signIn(QStringLiteral("player1@example.com"), QStringLiteral("not-the-password"));
+        drawn.client.deliverPasswordRejected(kWrongPassword, QStringLiteral("SH-4F7KQ2"));
+
+        QVERIFY(drawn.sees(kWrongPassword));
+        QVERIFY(drawn.sees(QStringLiteral("SH-4F7KQ2")));
+        QVERIFY(isShown(drawn.child("refusalLine")));
+        QObject* password = drawn.child("passwordField");
+        QVERIFY(password->property("text").toString().isEmpty());
+        QTRY_VERIFY(password->property("activeFocus").toBool());
+        drawn.host.window->grabWindow();
+        QTRY_VERIFY(sceneTop(drawn.child("refusalLine")) < sceneTop(drawn.child("identifierField")));
+    }
+}
+
+void TstUiAccount::aDisabledAccountCanWriteToUs()
+{
+    DrawnScreen drawn;
+    QVERIFY2(drawn.load(kSignInSource, customerDesktopSizes().first()), qPrintable(drawn.host.error));
+    drawn.signIn(QStringLiteral("player1@example.com"), QStringLiteral("a good password"));
+    drawn.client.setSignInRefusalCode(QStringLiteral("account_disabled"));
+    drawn.client.deliverPasswordRejected(QStringLiteral("That account is disabled."),
+                                         QStringLiteral("SH-5M8NP3"));
+
+    QVERIFY(drawn.sees(QStringLiteral("This account is disabled, so contact RentaPC support.")));
+    QObject* link = drawn.child("supportLink");
+    QVERIFY(link);
+    QVERIFY(isShown(link));
+    QCOMPARE(link->property("text").toString(), QStringLiteral("Contact support"));
+    QVERIFY(QMetaObject::invokeMethod(link, "clicked"));
+    QCOMPARE(drawn.client.supportOpens(), 1);
+    QVERIFY(drawn.client.opened().isEmpty());
+}
+
+void TstUiAccount::signInOpensTermsAndPrivacy()
+{
+    SignInFixture fx;
+    QVERIFY2(fx.load(), qPrintable(fx.error));
+    fx.click("termsLink");
+    fx.click("privacyLink");
+    QCOMPARE(fx.client.opened(), (QStringList{ QStringLiteral("terms"), QStringLiteral("privacy") }));
+}
+
+// The states of the drawing, saved as pictures when SEATHUB_LOOK_DIR is set. Each state is also checked
+// for its own sentence, so the test means something without the pictures.
+void TstUiAccount::theSignInStatesAreDrawnForThePictures()
+{
+    const bool pictures = !qEnvironmentVariable("SEATHUB_LOOK_DIR").isEmpty();
+    // The wall may draw in these pictures where the machine has a graphics card for it.
+    seathub::TvWallItem::setUnavailableForTests(!pictures);
+    const auto restore = qScopeGuard([] { seathub::TvWallItem::setUnavailableForTests(true); });
+    bool wallExpected = pictures;
+
+    struct State
+    {
+        const char* name;
+        QString sentence;
+        std::function<void(DrawnScreen&)> reach;
+    };
+    const QString email = QStringLiteral("player1@example.com");
+    const QString secret = QStringLiteral("a good password");
+    const auto refuse = [&](DrawnScreen& drawn, const QString& sentence, bool noAccount) {
+        drawn.signIn(email, secret);
+        drawn.client.deliverPasswordRejected(sentence, QStringLiteral("SH-3K2XQ1"), noAccount);
+    };
+    const QString noAccount = QStringLiteral("No account uses that email or phone.");
+    const QString offline = QStringLiteral("We couldn't reach RentaPC. Try again in a moment.");
+
+    const QList<State> states = {
+        { "s2-empty", QStringLiteral("New to RentaPC?"), [](DrawnScreen&) {} },
+        { "s2-phone", QStringLiteral("JO"),
+          [](DrawnScreen& drawn) {
+              drawn.child("identifierField")->setProperty("text", QStringLiteral("0790000000"));
+          } },
+        { "s2-sending", QStringLiteral("Signing in…"),
+          [&](DrawnScreen& drawn) { drawn.signIn(email, secret); } },
+        { "s2-id-empty", QStringLiteral("Enter your email or phone number."),
+          [&](DrawnScreen& drawn) { drawn.signIn(QString(), secret); } },
+        { "s2-pw-empty", QStringLiteral("Enter your password."),
+          [&](DrawnScreen& drawn) { drawn.signIn(email, QString()); } },
+        { "s2-no-account", noAccount, [&](DrawnScreen& drawn) { refuse(drawn, noAccount, true); } },
+        { "s2-wrong-pw", kWrongPassword,
+          [&](DrawnScreen& drawn) { refuse(drawn, kWrongPassword, false); } },
+        { "s2-disabled", QStringLiteral("This account is disabled, so contact RentaPC support."),
+          [&](DrawnScreen& drawn) {
+              drawn.client.setSignInRefusalCode(QStringLiteral("account_disabled"));
+              refuse(drawn, QStringLiteral("That account is disabled."), false);
+          } },
+        { "s2-refused", offline, [&](DrawnScreen& drawn) { refuse(drawn, offline, false); } },
+    };
+
+    for (const QSize& size : customerDesktopSizes()) {
+        {
+            DrawnScreen splash;
+            QVERIFY2(splash.load(kSplashSource, size), qPrintable(splash.host.error));
+            savePicture(splash.host.window, QStringLiteral("s1-loading"));
+        }
+        for (const State& state : states) {
+            DrawnScreen drawn;
+            QVERIFY2(drawn.load(kSignInSource, size), qPrintable(drawn.host.error));
+            state.reach(drawn);
+            QVERIFY2(drawn.sees(state.sentence), state.name);
+            // The wall opens on its own thread: give it a moment, and stop waiting for the rest of the
+            // pictures once it has not come.
+            if (wallExpected) {
+                QObject* panel = drawn.child("tvWallPanel");
+                QVERIFY(panel);
+                wallExpected = QTest::qWaitFor([panel] { return panel->property("wallShown").toBool(); },
+                                               3000);
+                if (wallExpected) {
+                    QTest::qWait(1500);
+                }
+            }
+            savePicture(drawn.host.window, QString::fromLatin1(state.name));
+            QVERIFY2(!QTest::currentTestFailed(), state.name);
+        }
+    }
+}
+
+const QByteArray kWaitingSource =
+    QByteArrayLiteral("WaitingScreen { objectName: 'screenUnderTest'; anchors.fill: parent; client: fake }");
+const QByteArray kBlockedSource =
+    QByteArrayLiteral("BlockedScreen { objectName: 'screenUnderTest'; anchors.fill: parent; client: fake }");
+const QString kDiscordAddress = QStringLiteral("https://discord.gg/example");
+const QString kCallNumber = QStringLiteral("+962 7 0000 0000");
+const QString kLongReason =
+    QStringLiteral("This account shared its sign-in with other people.\n").repeated(12);
+
+QVariantMap readyContact(const QString& discord = kDiscordAddress, const QString& number = kCallNumber)
+{
+    return { { QStringLiteral("status"), QStringLiteral("ready") },
+             { QStringLiteral("discord_url"), discord },
+             { QStringLiteral("call_number"), number } };
+}
+
+QVariantMap contactState(const QString& status)
+{
+    return { { QStringLiteral("status"), status } };
+}
+
+void giveAccount(FakeShellClient& client)
+{
+    client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
+                      QStringLiteral("+962 79 000 0000"), true);
+}
+
+qreal sceneLeft(QObject* object)
+{
+    auto* item = qobject_cast<QQuickItem*>(object);
+    return item ? item->mapToScene(QPointF(0, 0)).x() : 0;
+}
+
+qreal widthOf(QObject* object) { return object->property("width").toReal(); }
+qreal heightOf(QObject* object) { return object->property("height").toReal(); }
+
+// Each named part stands at its y of the drawing (window coordinates, title bar included).
+void expectPlaces(DrawnScreen& drawn, const QList<QPair<const char*, int>>& places, const QString& where)
+{
+    drawn.host.window->grabWindow();
+    for (const auto& place : places) {
+        QObject* part = drawn.child(place.first);
+        QVERIFY2(part, qPrintable(where + QStringLiteral(": no ") + QLatin1String(place.first)));
+        QVERIFY2(qAbs(sceneTop(part) - place.second) <= 1.0,
+                 qPrintable(where + QStringLiteral(": %1 stands at %2, drawn at %3")
+                                        .arg(QLatin1String(place.first))
+                                        .arg(sceneTop(part))
+                                        .arg(place.second)));
+    }
+}
+
+void TstUiAccount::theWaitingScreenKeepsItsPlaces()
+{
+    for (const QSize& size : customerDesktopSizes()) {
+        const bool tall = size.height() == 720;
+        const QList<QPair<const char*, int>> places = {
+            { "waitingTitle", tall ? 160 : 120 },      { "waitingMessage", tall ? 252 : 212 },
+            { "waitingDetails", tall ? 320 : 280 },    { "waitingRow", tall ? 460 : 420 },
+            { "waitingStatusLine", tall ? 514 : 474 }, { "waitingSignOut", tall ? 572 : 532 },
+        };
+
+        DrawnScreen drawn;
+        giveAccount(drawn.client);
+        drawn.client.setContact(readyContact());
+        QVERIFY2(drawn.load(kWaitingSource, size), qPrintable(drawn.host.error));
+        QCOMPARE(drawn.client.callCount(QStringLiteral("loadContact")), 1);
+        QVERIFY(drawn.sees(QStringLiteral("Your account is waiting for activation")));
+        QVERIFY(drawn.sees(QStringLiteral("player1")));
+        QVERIFY(drawn.sees(QStringLiteral("+962 79 000 0000")));
+        QVERIFY(drawn.sees(QStringLiteral("Call +962 7 0000 0000")));
+
+        expectPlaces(drawn, places, sizeLabel(size) + QStringLiteral(" normal"));
+        if (QTest::currentTestFailed())
+            return;
+        QCOMPARE(heightOf(drawn.child("waitingTitle")), 68.0);
+        QCOMPARE(widthOf(drawn.child("waitingMessage")), 360.0);
+        QCOMPARE(sceneLeft(drawn.child("waitingMessage")), 48.0);
+        QCOMPARE(heightOf(drawn.child("waitingDetails")), 122.0);
+
+        // The tab order, from the one strong button.
+        auto* stop = qobject_cast<QQuickItem*>(drawn.child("waitingMessage"));
+        for (const char* next : { "waitingDiscord", "waitingCopyNumber", "waitingSignOut" }) {
+            QVERIFY(stop);
+            stop = stop->nextItemInFocusChain(true);
+            QCOMPARE(static_cast<QObject*>(stop), drawn.child(next));
+        }
+
+        drawn.client.setContact(contactState(QStringLiteral("error")));
+        expectPlaces(drawn, places, sizeLabel(size) + QStringLiteral(" contact failed"));
+        drawn.client.setLiveUpdatesPaused(true);
+        expectPlaces(drawn, places, sizeLabel(size) + QStringLiteral(" live lost"));
+        if (QTest::currentTestFailed())
+            return;
+    }
+}
+
+void TstUiAccount::lineFiveShowsTheLowestMessage()
+{
+    const QString failed = QStringLiteral("We couldn't load the contact details. Try again in a moment.");
+    const QString normal = QStringLiteral("This page opens by itself when your account is active.");
+    DrawnScreen drawn;
+    giveAccount(drawn.client);
+    QVERIFY2(drawn.load(kWaitingSource, QSize(1100, 720)), qPrintable(drawn.host.error));
+    QVERIFY(drawn.sees(normal));
+
+    drawn.client.setContact(contactState(QStringLiteral("error")));
+    QTRY_VERIFY(drawn.sees(failed));
+    QVERIFY(!drawn.sees(normal));
+
+    drawn.client.setLiveUpdatesPaused(true);
+    QTRY_VERIFY(drawn.sees(QStringLiteral("Reconnecting to RentaPC")));
+    QVERIFY(!drawn.sees(failed));
+    QObject* tryNow = drawn.child("waitingTryNow");
+    QVERIFY(tryNow);
+    QVERIFY(isShown(tryNow));
+    QVERIFY(QMetaObject::invokeMethod(tryNow, "clicked"));
+    QCOMPARE(drawn.client.retryNows(), 1);
+}
+
+void TstUiAccount::aMissingContactLeavesTheRow()
+{
+    DrawnScreen drawn;
+    giveAccount(drawn.client);
+    drawn.client.setContact(readyContact(QString()));
+    QVERIFY2(drawn.load(kWaitingSource, QSize(1100, 720)), qPrintable(drawn.host.error));
+    drawn.host.window->grabWindow();
+    QObject* discord = drawn.child("waitingDiscord");
+    QObject* call = drawn.child("waitingCall");
+    QObject* copy = drawn.child("waitingCopyNumber");
+    QVERIFY(discord && call && copy);
+    QVERIFY(!isShown(discord));
+    QVERIFY(isShown(call));
+    QVERIFY(isShown(copy));
+    // Still centred on the column, which runs from 48 to 408.
+    QTRY_VERIFY(qAbs((sceneLeft(call) + sceneLeft(copy) + widthOf(copy)) / 2 - 228) <= 1.0);
+
+    drawn.client.setContact(readyContact(kDiscordAddress, QString()));
+    QTRY_VERIFY(isShown(discord));
+    QVERIFY(!isShown(call));
+    QVERIFY(!isShown(copy));
+
+    drawn.client.setContact(readyContact(QString(), QString()));
+    QTRY_VERIFY(!isShown(discord));
+    QVERIFY(!isShown(call));
+    expectPlaces(drawn, { { "waitingRow", 460 }, { "waitingSignOut", 572 } },
+                 QStringLiteral("empty row"));
+    if (QTest::currentTestFailed())
+        return;
+    QCOMPARE(heightOf(drawn.child("waitingRow")), 36.0);
+}
+
+void TstUiAccount::theNumberIsCopied()
+{
+    DrawnScreen drawn;
+    giveAccount(drawn.client);
+    drawn.client.setContact(readyContact());
+    QVERIFY2(drawn.load(kWaitingSource, QSize(1100, 720)), qPrintable(drawn.host.error));
+    drawn.host.window->grabWindow();
+    QObject* copy = drawn.child("waitingCopyNumber");
+    QVERIFY(copy);
+    QCOMPARE(copy->property("text").toString(), QStringLiteral("Copy number"));
+    const qreal width = widthOf(copy);
+
+    QVERIFY(QMetaObject::invokeMethod(copy, "clicked"));
+    QCOMPARE(drawn.client.copied(), QStringList{ kCallNumber });
+    QCOMPARE(copy->property("text").toString(), QStringLiteral("Copied"));
+    drawn.host.window->grabWindow();
+    QCOMPARE(widthOf(copy), width);
+    QTRY_COMPARE_WITH_TIMEOUT(copy->property("text").toString(), QStringLiteral("Copy number"), 4000);
+}
+
+void TstUiAccount::withoutContactDetailsWhatsAppStillOpens()
+{
+    DrawnScreen drawn;
+    giveAccount(drawn.client);
+    QVERIFY2(drawn.load(kWaitingSource, QSize(1100, 720)), qPrintable(drawn.host.error));
+    QObject* message = drawn.child("waitingMessage");
+    QVERIFY(message);
+    // The address is not known yet: off, and the focus asked for now arrives when it is on.
+    QVERIFY(!message->property("enabled").toBool());
+    QVERIFY(QMetaObject::invokeMethod(drawn.screen, "focusPrimaryAction"));
+
+    drawn.client.setContact(contactState(QStringLiteral("error")));
+    QTRY_VERIFY(message->property("enabled").toBool());
+    QTRY_VERIFY(message->property("activeFocus").toBool());
+    QVERIFY(QMetaObject::invokeMethod(message, "clicked"));
+    QCOMPARE(drawn.client.activationOpens(), 1);
+
+    QObject* retry = drawn.child("waitingContactRetry");
+    QVERIFY(retry);
+    QVERIFY(isShown(retry));
+    QCOMPARE(retry->property("text").toString(), QStringLiteral("Try again"));
+    QVERIFY(QMetaObject::invokeMethod(retry, "clicked"));
+    QCOMPARE(drawn.client.callCount(QStringLiteral("loadContact")), 2);
+}
+
+void TstUiAccount::aReadAgainKeepsTheWaitingScreen()
+{
+    const QString title = QStringLiteral("Your account is waiting for activation");
+    {
+        DrawnScreen drawn;
+        giveAccount(drawn.client);
+        QVERIFY2(drawn.load(kWaitingSource, QSize(1100, 720)), qPrintable(drawn.host.error));
+        QVERIFY(drawn.sees(title));
+        drawn.client.setAccountState(QStringLiteral("loading"));
+        QTest::qWait(400);
+        QVERIFY(drawn.sees(title));
+        QVERIFY(drawn.sees(QStringLiteral("player1")));
+        QVERIFY(!isShown(drawn.child("waitingSkeleton")));
+    }
+    // No username yet: blank for 300 ms, then the shimmer bars.
+    DrawnScreen drawn;
+    QVERIFY2(drawn.load(kWaitingSource, QSize(1100, 720)), qPrintable(drawn.host.error));
+    QVERIFY(!drawn.sees(title));
+    QObject* skeleton = drawn.child("waitingSkeleton");
+    QVERIFY(skeleton);
+    QTRY_VERIFY(isShown(skeleton));
+    QCOMPARE(accessibleName(skeleton), QStringLiteral("Checking your account"));
+    QVERIFY(!drawn.sees(title));
+}
+
+void TstUiAccount::theBlockedScreenUsesTheSamePlaces()
+{
+    for (const QSize& size : customerDesktopSizes()) {
+        const int up = size.height() == 720 ? 0 : 40;
+        {
+            DrawnScreen drawn;
+            drawn.client.setBlocked(kLongReason, QStringLiteral("SH-7D3MKE"));
+            QVERIFY2(drawn.load(kBlockedSource, size), qPrintable(drawn.host.error));
+            expectPlaces(drawn,
+                         { { "blockedSupport", 252 - up },
+                           { "blockedDetails", 320 - up },
+                           { "blockedRow", 460 - up },
+                           { "blockedStatusLine", 514 - up },
+                           { "blockedOtherAccount", 572 - up } },
+                         sizeLabel(size));
+            if (QTest::currentTestFailed())
+                return;
+            // One line, at the bottom of the title's 68.
+            QObject* title = drawn.child("blockedTitle");
+            QVERIFY(title);
+            QVERIFY(qAbs(sceneTop(title) + heightOf(title) - (228 - up)) <= 1.0);
+            QCOMPARE(heightOf(drawn.child("blockedDetails")), 122.0);
+            QObject* scroll = drawn.child("blockedReasonScroll");
+            QVERIFY(scroll);
+            QVERIFY(heightOf(scroll) <= 122.0);
+            QVERIFY(scroll->property("contentHeight").toReal() > heightOf(scroll));
+            QVERIFY(drawn.sees(QStringLiteral("Reason")));
+            QVERIFY(drawn.sees(QStringLiteral("SH-7D3MKE")));
+
+            QVERIFY(QMetaObject::invokeMethod(drawn.screen, "focusPrimaryAction"));
+            QTRY_VERIFY(drawn.child("blockedSupport")->property("activeFocus").toBool());
+        }
+        {
+            DrawnScreen drawn;
+            drawn.client.setBlocked(QStringLiteral("<b>x</b>"), QString());
+            QVERIFY2(drawn.load(kBlockedSource, size), qPrintable(drawn.host.error));
+            QVERIFY(drawn.sees(QStringLiteral("<b>x</b>")));
+            QVERIFY(!isShown(drawn.child("blockedReference")));
+        }
+        DrawnScreen drawn;
+        drawn.client.setBlocked(QString(), QString());
+        QVERIFY2(drawn.load(kBlockedSource, size), qPrintable(drawn.host.error));
+        QVERIFY(!isShown(drawn.child("blockedDetails")));
+        expectPlaces(drawn,
+                     { { "blockedSupport", 252 - up },
+                       { "blockedRow", 320 - up },
+                       { "blockedStatusLine", 374 - up },
+                       { "blockedOtherAccount", 432 - up } },
+                     sizeLabel(size) + QStringLiteral(" no reason"));
+        if (QTest::currentTestFailed())
+            return;
+    }
+}
+
+void TstUiAccount::theAccountStatesAreDrawnForThePictures()
+{
+    struct State
+    {
+        const char* name;
+        QByteArray source;
+        std::function<void(FakeShellClient&)> give;
+    };
+    const auto waiting = [](const QVariantMap& contact) {
+        return [contact](FakeShellClient& client) {
+            giveAccount(client);
+            client.setContact(contact);
+        };
+    };
+    const QList<State> states = {
+        { "s4-good", kWaitingSource, waiting(readyContact()) },
+        { "s4-loading", kWaitingSource, [](FakeShellClient&) {} },
+        { "s4-contact-loading", kWaitingSource, waiting(contactState(QStringLiteral("loading"))) },
+        { "s4-norows", kWaitingSource, waiting(readyContact(QString(), QString())) },
+        { "s4-nocontact", kWaitingSource, waiting(contactState(QStringLiteral("error"))) },
+        { "s4-live", kWaitingSource,
+          [](FakeShellClient& client) {
+              giveAccount(client);
+              client.setContact(readyContact());
+              client.setLiveUpdatesPaused(true);
+          } },
+        { "s5-reason", kBlockedSource,
+          [](FakeShellClient& client) {
+              client.setBlocked(QStringLiteral("This account shared its sign-in with other people."),
+                                QStringLiteral("SH-7D3MKE"));
+          } },
+        { "s5-noreason", kBlockedSource,
+          [](FakeShellClient& client) { client.setBlocked(QString(), QString()); } },
+    };
+
+    for (const QSize& size : customerDesktopSizes()) {
+        for (const State& state : states) {
+            DrawnScreen drawn;
+            state.give(drawn.client);
+            QVERIFY2(drawn.load(state.source, size), qPrintable(drawn.host.error));
+            // Past the 300 ms a skeleton waits.
+            QTest::qWait(400);
+            savePicture(drawn.host.window, QString::fromLatin1(state.name));
+            QVERIFY2(!QTest::currentTestFailed(), state.name);
+        }
     }
 }
 

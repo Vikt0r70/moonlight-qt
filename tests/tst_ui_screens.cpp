@@ -2281,6 +2281,9 @@ void TstUiScreens::aWaitingAccountGetsItsOwnScreenWithoutAHeader()
     QQmlEngine engine;
     registerTokenSingletons(&engine);
     FakeShellClient client;
+    // Without a username the screen still reads the account and shows nothing yet.
+    client.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"),
+                      QStringLiteral("+962 79 000 0000"), true);
     engine.rootContext()->setContextProperty(QStringLiteral("fake"), &client);
 
     QScopedPointer<QObject> owner;

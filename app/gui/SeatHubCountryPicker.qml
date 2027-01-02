@@ -1,14 +1,15 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Effects
 import SeatHub.Tokens 1.0
 
 // The country list behind the sign-in field's tag (`docs/spec/screens.md` §22, 05-UI-SPEC SeatHubCountryPicker).
 //
-// The panel a popup wraps: a search box at the top and a scrolling list under it, each row the
-// country's name with its dial code to the right, the current country marked, a sentence when
-// nothing matches. It behaves the way the website's picker does (`country-picker.tsx`): a query
-// matches a name anywhere in it, or the digits a dial code starts with, and `+962`, `962` and
-// `00962` all mean the dial code.
+// The panel a popup wraps, drawn like the account menu: a search box at the top and a scrolling list
+// under it, Jordan first, each row the country's name with its dial code to the right, the current
+// country marked, a sentence when nothing matches. It behaves the way the website's picker does
+// (`country-picker.tsx`): a query matches a name anywhere in it, or the digits a dial code starts
+// with, and `+962`, `962` and `00962` all mean the dial code.
 //
 // Its data is the `model` it is handed - the bundled list the facade exposes (`SeatHubClient.countries`).
 // It fetches nothing and knows nothing about the network, so the picker is as available offline as
@@ -29,7 +30,7 @@ Item {
     /// What the search box holds. Set it to search from code; typing sets it for the customer.
     property string query: ""
 
-    /// The rows the query leaves, in the same order.
+    /// The rows the query leaves: Jordan first, the others in the same order.
     readonly property var matches: root.filter(root.model, root.query)
     readonly property bool noMatches: root.matches.length === 0
     /// How many rows the query leaves, and which (their ISO codes, comma-joined, in list order).
@@ -57,12 +58,17 @@ Item {
     }
 
     function filter(rows, query) {
-        var out = []
+        var first = []
+        var rest = []
         for (var i = 0; i < rows.length; ++i) {
-            if (root.rowMatches(rows[i], query))
-                out.push(rows[i])
+            if (root.rowMatches(rows[i], query)) {
+                if (rows[i].iso === "JO")
+                    first.push(rows[i])
+                else
+                    rest.push(rows[i])
+            }
         }
-        return out
+        return first.concat(rest)
     }
 
     /// Clears the search, puts the highlight on the country in force and focuses the search box.
@@ -89,37 +95,47 @@ Item {
     Rectangle {
         id: box
         anchors.fill: parent
-        implicitHeight: content.implicitHeight + Metrics.s2 * 2
-        radius: Metrics.radiusSm
-        color: Tokens.surface1Default
+        implicitHeight: content.implicitHeight + 12
+        radius: Look.radiusMenu
+        color: Look.card
         border.width: 1
-        border.color: Tokens.borderDefault
+        border.color: Look.lineStrong
+
+        RectangularShadow {
+            anchors.fill: parent
+            z: -1
+            radius: Look.radiusMenu
+            offset.y: 18
+            blur: 44
+            color: Qt.rgba(0, 0, 0, 0.65)
+        }
 
         Column {
             id: content
-            x: Metrics.s2
-            y: Metrics.s2
-            width: parent.width - Metrics.s2 * 2
-            spacing: Metrics.s2
+            x: 6
+            y: 6
+            width: parent.width - 12
+            spacing: 6
 
             TextField {
                 id: search
                 objectName: "countrySearch"
                 width: parent.width
-                height: Metrics.pointerTarget
+                height: Look.fieldHeight
+                leftPadding: 10
                 placeholderText: qsTr("Search countries")
-                placeholderTextColor: Tokens.foregroundMutedDefault
-                color: Tokens.foregroundDefault
-                font.family: Tokens.fontSansDefault
-                font.pixelSize: Metrics.fontBody
+                placeholderTextColor: Look.faint
+                color: Look.text
+                font.family: Look.textFamily
+                font.pointSize: Look.pt(13.5)
                 inputMethodHints: Qt.ImhNoPredictiveText
                 Accessible.name: qsTr("Search countries")
 
                 background: Rectangle {
-                    radius: Metrics.radiusXs
-                    color: Tokens.surface2Default
-                    border.width: search.activeFocus ? 2 : 1
-                    border.color: search.activeFocus ? Tokens.focusDefault : Tokens.borderDefault
+                    radius: Look.radiusBadge
+                    color: Look.input
+                    border.width: 1
+                    border.color: search.activeFocus ? Look.accent : Look.outline
                 }
 
                 onTextChanged: {
@@ -154,7 +170,7 @@ Item {
 
                     objectName: "countryRow"
                     width: list.width
-                    height: Metrics.pointerTarget
+                    height: Look.fieldHeight
 
                     readonly property bool isSelected: row.modelData.iso === root.selectedIso
 
@@ -165,8 +181,8 @@ Item {
 
                     Rectangle {
                         anchors.fill: parent
-                        radius: Metrics.radiusXs
-                        color: row.ListView.isCurrentItem ? Tokens.surface3Default : "transparent"
+                        radius: Look.radiusBadge
+                        color: row.ListView.isCurrentItem ? Look.raised2 : "transparent"
                     }
 
                     // The selected row's mark. A glyph beside the colour (the fork ships no icon set),
@@ -174,14 +190,14 @@ Item {
                     Text {
                         id: mark
                         objectName: "selectedMark"
-                        x: Metrics.s2
+                        x: 8
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Metrics.s5
+                        width: 20
                         visible: row.isSelected
                         text: "\u2713"
-                        color: Tokens.foregroundDefault
-                        font.family: Tokens.fontSansDefault
-                        font.pixelSize: Metrics.s5
+                        color: Look.text
+                        font.family: Look.textFamily
+                        font.pixelSize: 20
                         // The row's `Accessible.selected` already says it; the mark is not read.
                         Accessible.ignored: true
                     }
@@ -189,27 +205,28 @@ Item {
                     Text {
                         id: dial
                         anchors.right: parent.right
-                        anchors.rightMargin: Metrics.s2
+                        anchors.rightMargin: 10
                         anchors.verticalCenter: parent.verticalCenter
                         text: row.modelData.dial
-                        color: Tokens.foregroundMutedDefault
-                        font.family: Tokens.fontMonoDefault
-                        font.pixelSize: Metrics.fontSm
+                        color: Look.muted
+                        font.family: Look.monoFamily
+                        font.pointSize: Look.pt(12.5)
                     }
 
                     Text {
                         objectName: "countryName"
                         anchors.left: mark.right
-                        anchors.leftMargin: Metrics.s1
+                        anchors.leftMargin: 4
                         anchors.right: dial.left
-                        anchors.rightMargin: Metrics.s3
+                        anchors.rightMargin: 12
                         anchors.verticalCenter: parent.verticalCenter
                         text: row.modelData.name
                         elide: Text.ElideRight
                         wrapMode: Text.NoWrap
-                        color: Tokens.foregroundDefault
-                        font.family: Tokens.fontSansDefault
-                        font.pixelSize: Metrics.fontBody
+                        color: Look.text
+                        font.family: Look.textFamily
+                        font.weight: Font.Medium
+                        font.pointSize: Look.pt(13.5)
                     }
 
                     MouseArea {
@@ -224,15 +241,15 @@ Item {
             Text {
                 objectName: "noMatchLine"
                 width: parent.width
-                height: Metrics.pointerTarget
+                height: Look.fieldHeight
                 visible: root.noMatches
                 verticalAlignment: Text.AlignVCenter
                 horizontalAlignment: Text.AlignHCenter
                 // docs/spec/screens.md §22 and the website's own line.
                 text: qsTr("No country matches that.")
-                color: Tokens.foregroundMutedDefault
-                font.family: Tokens.fontSansDefault
-                font.pixelSize: Metrics.fontSm
+                color: Look.muted
+                font.family: Look.textFamily
+                font.pointSize: Look.pt(13.5)
             }
         }
     }

@@ -2,58 +2,60 @@ import QtQuick
 import QtQuick.Controls
 import SeatHub.Tokens 1.0
 
-// One of the profile's three histories, drawn inside a region of its own (`05-UI-SPEC` "Profile",
-// `screens.md` §27; CUST-14, D-14, D-15).
+// One of the profile's three histories: a table in a card (10-UI-SPEC S10).
 //
 // It draws a list model the facade owns (`SessionListModel` and its two siblings in
-// `customer_lists.h`) and does nothing else: no request, no arithmetic, no formatting. Every row is
-// already display text - a date in Jordan time, how it ended or what it was in plain words, the length
-// or the signed amount - so this file only lays it out: date and time (mono) on the left, the words in
-// the middle, the number (mono, right-aligned) on the right, in rows 44px tall with a hairline between
-// them. Nothing here can name a rig, because nothing it is given does.
+// `customer_lists.h`) and does nothing else: no request, no arithmetic on what a row says, no
+// formatting. Every row is already display text - a title, a status word with its tone, an amount and
+// a date - and `columns` says which of them this list shows, under which heading, and how wide.
+// Nothing here can name a rig, because nothing it is given does.
 //
-// The region is a fixed box: the list scrolls inside it (with a scrollbar that shows while there is
-// more than fits) and the page around it does not. When the customer reaches the end and the server
-// said there is more, it asks for the next page through `nextPageRequested()`; the facade decides
-// whether that means anything (a request already out, or no cursor left, and it does not).
+// The card is a fixed box: a heading row that stays, and the rows that scroll under it. When the
+// server said there is more, the rows end with `Load more`.
 //
 // Every state is its own, independent of the other two lists and of the rest of the profile:
 //
-//   loading      the first page is out. After 300 ms (a fast answer never flashes it): skeleton rows of
-//                the final shape and the named line (`loadingText`).
+//   loading      the first page is out. After 300 ms (a fast answer never flashes it): the named
+//                line (`loadingText`) over shimmer rows.
 //   empty        the list answered and is empty: one sentence and one action.
-//   populated    the rows.
-//   loading more a footer row with a spinner and the same named line; the rows stay.
-//   end of feed  a hairline, a check mark and `You've reached the end.`
-//   error        the server's sentence, its reference (mono) and `Try again`, in the region; a failure of
-//                a later page shows the same in the footer row and keeps every loaded row.
-//
-// The two marks that carry meaning beside their words (a top-up's status dot) are never colour alone:
-// the word is always next to the dot.
+//   populated    the rows, then `Load more` or `You've reached the end.`
+//   loading more `Loading more…` with its ring; the rows stay.
+//   error        `errorTitle`, `Try again in a moment.`, `Try again` and the reference; a failure of
+//                a later page shows the same under the loaded rows.
 Item {
     id: root
 
     objectName: "seatHubListView"
 
     /// The list model from the facade (a `CustomerListModel`): `status`, `count`, `hasMore`,
-    /// `loadingMore`, `moreFailed`, `errorText`, `errorReference`, and the four row roles.
+    /// `loadingMore`, `moreFailed`, `errorReference`, and the six row roles.
     property var list: null
+
+    /// The facade, for one thing: whether the customer turned animations off.
+    property var client: null
 
     /// The list's own name (`Sessions`, `Credit history`, `Top-ups`): what a screen reader calls the
     /// region of rows when focus lands on it.
     property string title: ""
 
-    /// The named loading line for this list (copy.md § Menu and profile).
+    /// The columns, left to right: `{ heading, role, share }`.
+    property var columns: []
+
+    /// The named loading line for this list.
     property string loadingText: ""
 
     /// The empty state's one sentence and its one action.
     property string emptyText: ""
     property string emptyActionText: ""
+    property string emptyActionGlyph: ""
+
+    /// What the error state is headed.
+    property string errorTitle: ""
 
     /// How long a first page may take before its skeleton shows. A fast answer never flashes it.
     property int loadingDelay: 300
 
-    /// The customer reached the end of the rows and the server has more.
+    /// The customer pressed `Load more`.
     signal nextPageRequested()
 
     /// `Try again`: the first page failed and is asked for again, or a later page did and is.
@@ -70,8 +72,6 @@ Item {
     readonly property bool hasMore: root.list ? root.list.hasMore === true : false
     readonly property bool loadingMore: root.list ? root.list.loadingMore === true : false
     readonly property bool moreFailed: root.list ? root.list.moreFailed === true : false
-    readonly property string errorText: root.list && root.list.errorText
-                                        ? String(root.list.errorText) : ""
     readonly property string errorReference: root.list && root.list.errorReference
                                              ? String(root.list.errorReference) : ""
 
@@ -83,9 +83,21 @@ Item {
     /// True once a first page has been out for longer than `loadingDelay`.
     property bool pastLoadingDelay: false
 
-    // The fixed widths of the two mono cells; the words in the middle take what is left.
-    readonly property int whenWidth: 152
-    readonly property int amountWidth: 116
+    readonly property int headHeight: 44
+    readonly property int rowHeight: 46
+    readonly property int cellGap: 12
+    readonly property int cellPadding: 18
+
+    /// The width of column `index`: its share of what the padding and the gaps leave.
+    function columnWidth(index) {
+        let total = 0
+        for (let i = 0; i < root.columns.length; ++i)
+            total = total + root.columns[i].share
+        if (total <= 0)
+            return 0
+        const room = root.width - 2 - root.cellPadding * 2 - root.cellGap * (root.columns.length - 1)
+        return Math.max(0, Math.floor(room * root.columns[index].share / total))
+    }
 
     function restartDelay() {
         root.pastLoadingDelay = root.showLoading && root.loadingDelay <= 0
@@ -104,55 +116,136 @@ Item {
         onTriggered: root.pastLoadingDelay = root.showLoading
     }
 
-    // Asks for the next page when the rows end and there is one. Never while a request is out, and
-    // never on its own after a failed page: `Try again` is the customer's to press.
-    function maybeRequestMore() {
-        if (root.showRows && root.hasMore && !root.loadingMore && !root.moreFailed
-                && rows.atYEnd)
-            root.nextPageRequested()
+    component Shimmer: Rectangle {
+        id: bar
+
+        property bool animate: true
+
+        radius: Look.radiusBadge
+        color: Look.raised2
+
+        SequentialAnimation on opacity {
+            running: bar.animate && bar.visible
+            loops: Animation.Infinite
+            NumberAnimation { to: 0.5; duration: Look.shimmer / 2 }
+            NumberAnimation { to: 1; duration: Look.shimmer / 2 }
+        }
     }
 
-    // The box the region is drawn in. The empty state swaps it for a dashed outline.
+    component Reference: Text {
+        visible: text.length > 0
+        wrapMode: Text.NoWrap
+        color: Look.muted
+        font.family: Look.monoFamily
+        font.pointSize: Look.pt(12.5)
+    }
+
+    component Hint: Text {
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.Wrap
+        text: qsTr("Try again in a moment.")
+        color: Look.muted
+        font.family: Look.textFamily
+        font.pointSize: Look.pt(13.5)
+    }
+
+    component ErrorTitle: Text {
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.Wrap
+        color: Look.strong
+        font.family: Look.textFamily
+        font.pointSize: Look.pt(14.5)
+        font.weight: Font.Bold
+    }
+
     Rectangle {
-        id: frame
         anchors.fill: parent
-        radius: Metrics.radiusMd
-        color: Tokens.surface1Default
+        radius: Look.radiusCard
+        color: Look.card
         border.width: 1
-        border.color: Tokens.borderDefault
-        visible: !root.showEmpty
+        border.color: Look.hair
     }
 
-    // `ui.md` §9: the focus ring is always visible, 2px `--focus`. It sits above the rows and is a
-    // border only, so the box never changes size when the list takes focus.
+    // The focus ring sits above the rows and is a border only, so the box never changes size when the
+    // list takes focus.
     Rectangle {
         objectName: "listFocusRing"
         anchors.fill: parent
         z: 2
-        radius: Metrics.radiusMd
+        radius: Look.radiusCard
         color: "transparent"
         border.width: 2
-        border.color: Tokens.focusDefault
+        border.color: Look.accent
         visible: rows.activeFocus
     }
 
-    // --- populated -------------------------------------------------------------------------------
+    // --- the heading row ---------------------------------------------------------------------------
+
+    Item {
+        objectName: "headRow"
+        x: 1
+        y: 1
+        width: root.width - 2
+        height: root.headHeight - 1
+        visible: root.status !== "idle"
+
+        Rectangle {
+            anchors.fill: parent
+            radius: Look.radiusCard - 1
+            color: Qt.rgba(1, 1, 1, 0.015)
+        }
+
+        Row {
+            x: root.cellPadding
+            height: parent.height
+            spacing: root.cellGap
+
+            Repeater {
+                model: root.columns
+
+                delegate: Text {
+                    required property var modelData
+                    required property int index
+
+                    objectName: "headCell"
+                    width: root.columnWidth(index)
+                    height: root.headHeight - 1
+                    verticalAlignment: Text.AlignVCenter
+                    text: modelData.heading
+                    elide: Text.ElideRight
+                    color: Look.muted
+                    font.family: Look.textFamily
+                    font.pointSize: Look.pt(12)
+                    font.weight: Font.DemiBold
+                }
+            }
+        }
+
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: Look.hair
+        }
+    }
+
+    // --- populated ---------------------------------------------------------------------------------
 
     ListView {
         id: rows
 
         objectName: "rows"
-        anchors.fill: parent
-        anchors.margins: 1
+        x: 1
+        y: root.headHeight
+        width: root.width - 2
+        height: Math.max(0, root.height - root.headHeight - 1)
         visible: root.showRows
         clip: true
         model: root.list
         boundsBehavior: Flickable.StopAtBounds
 
-        // `ui.md` §9: the keyboard reaches every action and scrolls every list. The region is one tab
-        // stop, and the Up and Down keys move through its rows (the view keeps the current row in
-        // sight, so reaching the last loaded row asks for the next page exactly as scrolling does).
-        // The current row is marked only while the list has focus.
+        // The keyboard reaches and scrolls every list: the region is one tab stop, and the Up and
+        // Down keys move through its rows. The current row is marked only while the list has focus.
         activeFocusOnTab: root.showRows
         keyNavigationEnabled: true
         keyNavigationWraps: false
@@ -169,27 +262,34 @@ Item {
             policy: rows.contentHeight > rows.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
         }
 
-        // Checked after the view has settled: while rows are still being laid out `atYEnd` can be
-        // true for a moment before it has caught up with the new content height, and that must not
-        // read as the customer having reached the end.
-        onAtYEndChanged: Qt.callLater(root.maybeRequestMore)
-        onContentHeightChanged: Qt.callLater(root.maybeRequestMore)
-
         delegate: Rectangle {
             id: row
 
-            required property string whenText
-            required property string kindText
-            required property string amountText
+            required property string titleText
+            required property string statusText
             required property string tone
+            required property string amountText
+            required property string amountTone
+            required property string dateText
 
+            function cellText(role) {
+                switch (role) {
+                case "titleText": return row.titleText
+                case "statusText": return row.statusText
+                case "amountText": return row.amountText
+                case "dateText": return row.dateText
+                default: return ""
+                }
+            }
+
+            objectName: "listRow"
             width: ListView.view ? ListView.view.width : 0
-            height: Metrics.touchTarget
+            height: root.rowHeight
             color: hover.hovered || (row.ListView.isCurrentItem && rows.activeFocus)
-                   ? Tokens.surface3Default : "transparent"
+                   ? Look.raised1 : "transparent"
 
             Accessible.role: Accessible.ListItem
-            Accessible.name: [row.whenText, row.kindText, row.amountText]
+            Accessible.name: root.columns.map(function (column) { return row.cellText(column.role) })
                                  .filter(function (part) { return part.length > 0 }).join(", ")
 
             HoverHandler {
@@ -197,86 +297,72 @@ Item {
             }
 
             Row {
-                anchors.fill: parent
-                anchors.leftMargin: Metrics.s4
-                anchors.rightMargin: Metrics.s4
-                spacing: Metrics.s4
+                x: root.cellPadding
+                height: parent.height
+                spacing: root.cellGap
 
-                // Date and time, mono. The text is already `Thu 12 Sep, 21:40`.
-                Text {
-                    objectName: "whenCell"
-                    width: root.whenWidth
-                    height: parent.height
-                    verticalAlignment: Text.AlignVCenter
-                    text: row.whenText
-                    // A number or a date is never cut short: it shrinks to fit instead.
-                    fontSizeMode: Text.HorizontalFit
-                    minimumPixelSize: Metrics.fontLabel
-                    color: Tokens.foregroundDefault
-                    font.family: Tokens.fontMonoDefault
-                    font.pixelSize: Metrics.fontSm
-                    font.features: { "tnum": 1 }
-                }
+                Repeater {
+                    model: root.columns
 
-                // How it ended, what it was, or waiting/credited. Wraps to a second line rather than
-                // cutting a word off; a top-up's status carries its dot in front of the word.
-                Item {
-                    width: parent.width - root.whenWidth - root.amountWidth - parent.spacing * 2
-                    height: parent.height
+                    delegate: Item {
+                        id: cell
 
-                    Row {
-                        anchors.fill: parent
-                        spacing: Metrics.s2
+                        required property var modelData
+                        required property int index
 
+                        readonly property string role: cell.modelData.role
+                        readonly property bool marked: cell.role === "statusText" && row.tone.length > 0
+                        readonly property bool mono: cell.role === "amountText" || cell.role === "dateText"
+                        readonly property bool credit: cell.role === "amountText"
+                                                       && row.amountTone === "good"
+
+                        width: root.columnWidth(cell.index)
+                        height: row.height
+
+                        // A dot beside a status word: the mark is never colour alone.
                         Rectangle {
-                            visible: row.tone.length > 0
+                            objectName: "statusDot"
+                            visible: cell.marked
                             anchors.verticalCenter: parent.verticalCenter
-                            width: Metrics.s2
-                            height: Metrics.s2
-                            radius: Metrics.s1
-                            color: row.tone === "credited" ? Tokens.successDefault : Tokens.warnDefault
+                            width: 7
+                            height: 7
+                            radius: 3.5
+                            color: row.tone === "good" ? Look.good : Look.faint
                         }
 
                         Text {
-                            objectName: "kindCell"
-                            width: parent.width - (row.tone.length > 0 ? Metrics.s2 + parent.spacing : 0)
+                            objectName: "cell_" + cell.role
+                            x: cell.marked ? 14 : 0
+                            width: parent.width - x
                             height: parent.height
                             verticalAlignment: Text.AlignVCenter
-                            text: row.kindText
-                            wrapMode: Text.Wrap
-                            maximumLineCount: 2
-                            elide: Text.ElideRight
-                            color: Tokens.foregroundDefault
-                            font.family: Tokens.fontSansDefault
-                            font.pixelSize: Metrics.fontSm
+                            text: row.cellText(cell.role)
+                            // A number or a date is never cut short: it shrinks to fit instead. Words
+                            // wrap to a second line.
+                            wrapMode: cell.mono ? Text.NoWrap : Text.Wrap
+                            maximumLineCount: cell.mono ? 1 : 2
+                            elide: cell.mono ? Text.ElideNone : Text.ElideRight
+                            fontSizeMode: cell.mono ? Text.HorizontalFit : Text.FixedSize
+                            minimumPointSize: Look.pt(10)
+                            color: cell.credit ? Look.good
+                                   : (cell.role === "titleText" ? Look.strong
+                                      : (cell.role === "amountText" ? Look.text : Look.muted))
+                            font.family: cell.mono ? Look.monoFamily : Look.textFamily
+                            font.pointSize: Look.pt(cell.mono ? 12.5 : 13.5)
+                            font.weight: cell.credit ? Font.DemiBold
+                                         : (cell.role === "titleText" ? Font.Medium : Font.Normal)
+                            font.features: { "tnum": 1 }
                         }
                     }
                 }
-
-                // The length, the signed amount or the minutes added: mono, right-aligned.
-                Text {
-                    objectName: "amountCell"
-                    width: root.amountWidth
-                    height: parent.height
-                    verticalAlignment: Text.AlignVCenter
-                    horizontalAlignment: Text.AlignRight
-                    text: row.amountText
-                    fontSizeMode: Text.HorizontalFit
-                    minimumPixelSize: Metrics.fontLabel
-                    color: Tokens.foregroundDefault
-                    font.family: Tokens.fontMonoDefault
-                    font.pixelSize: Metrics.fontSm
-                    font.features: { "tnum": 1 }
-                }
             }
 
-            // The hairline between rows.
             Rectangle {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 height: 1
-                color: Tokens.borderDefault
+                color: Look.hair
             }
         }
 
@@ -285,177 +371,147 @@ Item {
 
             objectName: "footer"
             width: rows.width
-            height: root.loadingMore ? loadingMoreRow.height
-                                     : (root.moreFailed ? moreFailedColumn.height
-                                                        : (root.hasMore ? 0 : endRow.height))
+            height: root.moreFailed && !root.loadingMore ? moreFailedColumn.height : 56
 
-            // Next page loading: a footer row with a spinner and the named line; the rows stay.
-            Row {
-                id: loadingMoreRow
-                objectName: "footerLoading"
-                visible: root.loadingMore
-                height: Metrics.touchTarget
-                anchors.horizontalCenter: parent.horizontalCenter
-                spacing: Metrics.s2
+            Item {
+                objectName: "footerMore"
+                anchors.fill: parent
+                visible: root.hasMore && !root.loadingMore && !root.moreFailed
 
-                BusyIndicator {
-                    anchors.verticalCenter: parent.verticalCenter
-                    running: root.loadingMore
-                    width: Metrics.s5
-                    height: Metrics.s5
-                }
-
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.loadingText
-                    color: Tokens.foregroundMutedDefault
-                    font.family: Tokens.fontSansDefault
-                    font.pixelSize: Metrics.fontSm
+                SeatHubButton {
+                    objectName: "loadMore"
+                    anchors.centerIn: parent
+                    variant: "ghost"
+                    size: "small"
+                    animate: root.client ? root.client.animationEffects !== false : true
+                    text: qsTr("Load more")
+                    onClicked: root.nextPageRequested()
+                    // A button below the fold is brought into view when the keyboard reaches it.
+                    onActiveFocusChanged: if (activeFocus) rows.positionViewAtEnd()
                 }
             }
 
-            // A later page failed: the same reason and reference as a first-page failure, and the rows
-            // already loaded are still above it.
+            Item {
+                objectName: "footerLoading"
+                anchors.fill: parent
+                visible: root.loadingMore
+
+                SeatHubButton {
+                    anchors.centerIn: parent
+                    variant: "ghost"
+                    size: "small"
+                    busy: true
+                    animate: root.client ? root.client.animationEffects !== false : true
+                    text: qsTr("Loading more…")
+                }
+            }
+
+            // A later page failed: the rows already loaded are still above it.
             Column {
                 id: moreFailedColumn
                 objectName: "footerError"
                 visible: root.moreFailed && !root.loadingMore
                 width: parent.width
-                padding: Metrics.s4
-                spacing: Metrics.s1
+                padding: 16
+                spacing: 8
 
-                Text {
+                ErrorTitle {
                     objectName: "footerErrorText"
-                    width: parent.width - Metrics.s4 * 2
-                    text: "◆ " + root.errorText
-                    // The sentence is read out; the decorative mark before it is not.
-                    Accessible.name: root.errorText
-                    wrapMode: Text.Wrap
-                    color: Tokens.destructiveDefault
-                    font.family: Tokens.fontSansDefault
-                    font.pixelSize: Metrics.fontSm
+                    width: parent.width - 32
+                    text: root.errorTitle
                 }
 
-                Text {
-                    objectName: "footerErrorReference"
-                    visible: root.errorReference.length > 0
-                    text: root.errorReference
-                    wrapMode: Text.NoWrap
-                    color: Tokens.foregroundDefault
-                    font.family: Tokens.fontMonoDefault
-                    font.pixelSize: Metrics.fontSm
+                Hint {
+                    width: parent.width - 32
                 }
 
                 SeatHubButton {
                     objectName: "footerRetry"
+                    anchors.horizontalCenter: parent.horizontalCenter
                     variant: "ghost"
+                    size: "small"
+                    animate: root.client ? root.client.animationEffects !== false : true
                     text: qsTr("Try again")
                     onClicked: root.retryRequested()
                 }
+
+                Reference {
+                    objectName: "footerErrorReference"
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: root.errorReference
+                }
             }
 
-            // End of the feed: a hairline, a check node and one line. No refresh action: the list
-            // reloads when the profile is opened again.
-            Column {
-                id: endRow
+            // End of the feed: the list reloads when the profile is opened again.
+            Text {
                 objectName: "endOfFeed"
+                anchors.fill: parent
                 visible: !root.hasMore && !root.loadingMore && !root.moreFailed
-                width: parent.width
-                height: visible ? Metrics.touchTarget : 0
-                spacing: 0
-
-                Rectangle {
-                    width: parent.width
-                    height: 1
-                    color: Tokens.borderDefault
-                }
-
-                Row {
-                    height: Metrics.touchTarget - 1
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    spacing: Metrics.s2
-
-                    Text {
-                        objectName: "endOfFeedMark"
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "✓"
-                        color: Tokens.foregroundMutedDefault
-                        font.family: Tokens.fontSansDefault
-                        font.pixelSize: Metrics.fontSm
-                        Accessible.ignored: true
-                    }
-
-                    Text {
-                        objectName: "endOfFeedText"
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("You've reached the end.")
-                        color: Tokens.foregroundMutedDefault
-                        font.family: Tokens.fontSansDefault
-                        font.pixelSize: Metrics.fontSm
-                    }
-                }
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                text: qsTr("You've reached the end.")
+                color: Look.faint
+                font.family: Look.textFamily
+                font.pointSize: Look.pt(13)
             }
         }
     }
 
-    // --- loading: skeleton rows of the final shape, and the named line ----------------------------
+    // --- loading: the named line over shimmer rows -------------------------------------------------
 
     Column {
         id: loading
 
         objectName: "loadingState"
-        anchors.fill: parent
-        anchors.margins: 1
+        x: 1
+        y: root.headHeight
+        width: root.width - 2
+        height: Math.max(0, root.height - root.headHeight - 1)
         visible: root.showLoading && root.pastLoadingDelay
         clip: true
 
         Text {
             objectName: "loadingLine"
             width: parent.width
-            height: Metrics.touchTarget
-            leftPadding: Metrics.s4
+            height: root.rowHeight
+            leftPadding: root.cellPadding
             verticalAlignment: Text.AlignVCenter
             text: root.loadingText
-            color: Tokens.foregroundMutedDefault
-            font.family: Tokens.fontSansDefault
-            font.pixelSize: Metrics.fontSm
+            color: Look.muted
+            font.family: Look.textFamily
+            font.pointSize: Look.pt(13)
         }
 
         Repeater {
-            objectName: "skeletonRows"
             model: 6
 
             delegate: Item {
                 width: loading.width
-                height: Metrics.touchTarget
+                height: root.rowHeight
 
-                // The three cells of a real row, as quiet bars.
-                Rectangle {
-                    x: Metrics.s4
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: root.whenWidth - Metrics.s4
-                    height: Metrics.s3
-                    radius: Metrics.radiusXs
-                    color: Tokens.surface3Default
-                }
+                Row {
+                    x: root.cellPadding
+                    height: parent.height
+                    spacing: root.cellGap
 
-                Rectangle {
-                    x: Metrics.s4 + root.whenWidth + Metrics.s4
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Math.max(0, parent.width - root.whenWidth - root.amountWidth - Metrics.s4 * 4)
-                    height: Metrics.s3
-                    radius: Metrics.radiusXs
-                    color: Tokens.surface3Default
-                }
+                    Repeater {
+                        model: root.columns
 
-                Rectangle {
-                    anchors.right: parent.right
-                    anchors.rightMargin: Metrics.s4
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: root.amountWidth - Metrics.s4
-                    height: Metrics.s3
-                    radius: Metrics.radiusXs
-                    color: Tokens.surface3Default
+                        delegate: Item {
+                            required property int index
+
+                            width: root.columnWidth(index)
+                            height: root.rowHeight
+
+                            Shimmer {
+                                objectName: "shimmerBar"
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.round(parent.width * 0.7)
+                                height: 12
+                                animate: root.client ? root.client.animationEffects !== false : true
+                            }
+                        }
+                    }
                 }
 
                 Rectangle {
@@ -463,42 +519,26 @@ Item {
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     height: 1
-                    color: Tokens.borderDefault
+                    color: Look.hair
                 }
             }
         }
     }
 
-    // --- empty: one sentence and one action, in a dashed outline ----------------------------------
+    // --- empty: one sentence and one action --------------------------------------------------------
 
     Item {
-        id: empty
-
         objectName: "emptyState"
-        anchors.fill: parent
+        x: 1
+        y: root.headHeight
+        width: root.width - 2
+        height: Math.max(0, root.height - root.headHeight - 1)
         visible: root.showEmpty
-
-        // ui.md §7 Empty: a dashed border. `Canvas` is Qt Quick core, so no extra module is needed.
-        Canvas {
-            anchors.fill: parent
-            onWidthChanged: requestPaint()
-            onHeightChanged: requestPaint()
-            onPaint: {
-                var ctx = getContext("2d")
-                ctx.reset()
-                ctx.strokeStyle = Tokens.borderStrongDefault
-                ctx.lineWidth = 1
-                ctx.setLineDash([4, 4])
-                ctx.beginPath()
-                ctx.roundedRect(0.5, 0.5, width - 1, height - 1, Metrics.radiusMd, Metrics.radiusMd)
-                ctx.stroke()
-            }
-        }
 
         Column {
             anchors.centerIn: parent
-            width: Math.min(parent.width - Metrics.s8, 320)
-            spacing: Metrics.s4
+            width: Math.min(parent.width - 32, 320)
+            spacing: 16
 
             Text {
                 objectName: "emptyText"
@@ -506,63 +546,58 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 text: root.emptyText
                 wrapMode: Text.Wrap
-                color: Tokens.foregroundDefault
-                font.family: Tokens.fontSansDefault
-                font.pixelSize: Metrics.fontBody
+                color: Look.text
+                font.family: Look.textFamily
+                font.pointSize: Look.pt(14.5)
             }
 
             SeatHubButton {
                 objectName: "emptyAction"
                 anchors.horizontalCenter: parent.horizontalCenter
                 variant: "ghost"
+                size: "small"
+                animate: root.client ? root.client.animationEffects !== false : true
                 text: root.emptyActionText
+                glyph: root.emptyActionGlyph
                 onClicked: root.emptyActionTriggered()
             }
         }
     }
 
-    // --- error: the server's sentence, its reference and a way to try again -----------------------
+    // --- error: what failed, a way to try again, the reference -------------------------------------
 
     Column {
-        id: errorState
-
         objectName: "errorState"
         anchors.centerIn: parent
-        width: Math.min(parent.width - Metrics.s8, 360)
-        spacing: Metrics.s2
+        width: Math.min(parent.width - 32, 360)
+        spacing: 8
         visible: root.showError
 
-        Text {
+        ErrorTitle {
             objectName: "errorText"
             width: parent.width
-            horizontalAlignment: Text.AlignHCenter
-            text: "◆ " + root.errorText
-            // The sentence is read out; the decorative mark before it is not.
-            Accessible.name: root.errorText
-            wrapMode: Text.Wrap
-            color: Tokens.destructiveDefault
-            font.family: Tokens.fontSansDefault
-            font.pixelSize: Metrics.fontBody
+            text: root.errorTitle
         }
 
-        // ADR-0008: a reference is mono, never translated, never broken across lines.
-        Text {
-            objectName: "errorReference"
-            visible: root.errorReference.length > 0
-            anchors.horizontalCenter: parent.horizontalCenter
-            text: root.errorReference
-            wrapMode: Text.NoWrap
-            color: Tokens.foregroundDefault
-            font.family: Tokens.fontMonoDefault
-            font.pixelSize: Metrics.fontSm
+        Hint {
+            width: parent.width
         }
 
         SeatHubButton {
             objectName: "retryButton"
             anchors.horizontalCenter: parent.horizontalCenter
             variant: "ghost"
+            size: "small"
+            animate: root.client ? root.client.animationEffects !== false : true
             text: qsTr("Try again")
             onClicked: root.retryRequested()
+        }
+
+        // ADR-0008: a reference is mono, never translated, never broken across lines.
+        Reference {
+            objectName: "errorReference"
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: root.errorReference
         }
     }
 }

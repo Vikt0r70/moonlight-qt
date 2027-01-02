@@ -22,5 +22,10 @@ QString jordanDateTimeText(const QDateTime& instant);
 /// without fractional seconds or an offset). Anything that is not one yields an empty string.
 QString jordanDateTimeText(const QString& rfc3339);
 
+/// A row of the profile's lists: `Dec 18`, or `Dec 18 · 21:10` with the time, in Asia/Amman. The year
+/// is added when it is not this year's (`Dec 18, 2026`). Anything that is not an RFC 3339 instant
+/// yields an empty string.
+QString jordanDayText(const QString& rfc3339, bool withTime);
+
 /// The moment an error card names when it has no reference, as `Fri 1 Jan, 05:41` in Asia/Amman.
 QString jordanMomentText(const QDateTime& instant);

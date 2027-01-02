@@ -59,5 +59,6 @@
         <file>gui/CenteredGridView.qml</file>
         <file>gui/CliPair.qml</file>
         <file>gui/TvWallView.qml</file>
+        <file>gui/TvWallPanel.qml</file>
     </qresource>
 </RCC>
