@@ -7,12 +7,14 @@ Rectangle {
 
     property string text: ""
     default property alias content: slot.data
+    /// Yellow, for something the customer should act on (10-UI-SPEC.md S11).
+    property bool warn: false
 
-    implicitHeight: Math.max(words.implicitHeight, slot.height) + 24
+    implicitHeight: Math.max(words.implicitHeight, slot.height) + (root.warn ? 18 : 24)
     radius: Look.radiusControl
-    color: Look.card
+    color: root.warn ? Qt.rgba(Look.accent.r, Look.accent.g, Look.accent.b, 0.09) : Look.card
     border.width: 1
-    border.color: Look.hair
+    border.color: root.warn ? Qt.rgba(Look.accent.r, Look.accent.g, Look.accent.b, 0.35) : Look.hair
 
     Accessible.role: Accessible.AlertMessage
     Accessible.name: root.text
@@ -27,9 +29,10 @@ Rectangle {
         text: root.text
         textFormat: Text.PlainText
         wrapMode: Text.Wrap
-        color: Look.muted
+        color: root.warn ? Look.accent : Look.muted
         font.family: Look.textFamily
-        font.pointSize: Look.pt(14)
+        font.weight: root.warn ? Font.Medium : Font.Normal
+        font.pointSize: Look.pt(root.warn ? 13 : 14)
         Accessible.ignored: true
     }
 

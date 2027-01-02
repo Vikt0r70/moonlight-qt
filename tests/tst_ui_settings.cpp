@@ -35,6 +35,14 @@ private slots:
     void customFrameRateSelectionRevealsAndPersistsTheFpsField();
     void aStoredCustomResolutionOrFrameRateShowsItsFieldsOnLoad();
     void settingsHasSpecStates();
+    void settingsIsTheDrawnPage();
+    void theOpenSizeListShowsItsGroups();
+    void aPairThatDoesNotFitShowsItsLine();
+    void aChangedRateShowsItsNote();
+    void reportsSayWhatReallyHappens();
+    void theReportsNoticeIsTrueInBothCases();
+    void settingsLockWhileAPictureRuns();
+    void settingsPictures();
 
 private:
     // The per-screen halves of the spec-states test, each run at both desktop sizes. A QVERIFY
@@ -312,7 +320,11 @@ struct SettingsFixture
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, dir.path());
+        // The preferences are one object for the whole run: read them again from the empty store,
+        // and give "Match my screen" a made-up screen so no test depends on this PC's.
+        StreamingPreferences::get()->reload();
         bridge = new SettingsBridge();
+        bridge->setScreenForTests({ 2560, 1440, 144 });
         client = new FakeSettingsClient(bridge);
     }
 
@@ -466,12 +478,13 @@ void TstUiSettings::settingsPageRendersTheSevenUpstreamSectionsInOrder()
     QScopedPointer<QObject> root(instantiateSettingsPage(&engine, fixture.client, &error));
     QVERIFY2(root, qPrintable(error));
 
-    // D-24: the seven upstream sections, upstream's own titles, upstream's own order - not
-    // Phase 3's D-48 grouping.
+    // D-24: upstream's own sections in upstream's own order. S11 draws Host and UI as one card and
+    // adds the cards for reports and stats.
     const QStringList sections = { QStringLiteral("Basic Settings"), QStringLiteral("Audio Settings"),
-                                   QStringLiteral("Host Settings"), QStringLiteral("UI Settings"),
-                                   QStringLiteral("Input Settings"), QStringLiteral("Gamepad Settings"),
-                                   QStringLiteral("Advanced Settings") };
+                                   QStringLiteral("Host & UI Settings"), QStringLiteral("Input Settings"),
+                                   QStringLiteral("Gamepad Settings"), QStringLiteral("Advanced Settings"),
+                                   QStringLiteral("Reports"),
+                                   QStringLiteral("Show performance stats while streaming") };
     QList<QObject*> items = textItems(root.data());
     QList<int> positions;
     for (const QString& section : sections) {
@@ -481,7 +494,7 @@ void TstUiSettings::settingsPageRendersTheSevenUpstreamSectionsInOrder()
                 continue;
             }
             const QFont font = items.at(i)->property("font").value<QFont>();
-            if (font.pixelSize() == 24) { // Metrics.fontH2
+            if (font.weight() == QFont::Bold) { // a card's title
                 position = i;
                 break;
             }
@@ -641,8 +654,11 @@ void TstUiSettings::theStreamingBannerAndNegotiatedFallbackStillRenderOnTheRebui
     fixture.bridge->noteLaunchWarning(QStringLiteral("Your host PC doesn't support HDR streaming."));
     bool sawWarning = false;
     for (QObject* item : textItems(root.data())) {
-        if (item->property("text").toString().contains(QStringLiteral("HDR isn't available for this session"))) {
-            sawWarning = item->property("visible").toBool();
+        if (item->property("text").toString()
+            == QStringLiteral("The PC can't use HDR, so pick another value.")) {
+            // Drawn as a yellow strip under the row.
+            sawWarning = item->property("visible").toBool() && item->parent()
+                && item->parent()->property("warn").toBool();
             break;
         }
     }
@@ -671,6 +687,7 @@ void TstUiSettings::noSettingsPageStringCarriesTheUpstreamBrand()
 // under the page title - no switch, no link, verbatim from copy.md § Settings.
 void TstUiSettings::theSettingsPageShowsTheLogsQualityAndCrashReportsDisclosureSentence()
 {
+    ReportingConsentFixture consent(true);
     SettingsFixture fixture;
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
@@ -706,7 +723,13 @@ const QString kReportingOff = QStringLiteral(
     "Nothing in that list leaves your PC. We can't give proper support for errors with this turned off.");
 
 const QString kReportingEffect = QStringLiteral(
-    "Logs, stream quality numbers and session evidence stop or resume at once. Crash reporting stops or starts at the next launch of RentaPC.");
+    "This takes full effect the next time you start RentaPC.");
+
+const QString kTopLineOn = QStringLiteral(
+    "RentaPC sends diagnostic logs, stream quality numbers and crash reports to us so we can fix problems.");
+
+const QString kTopLineOff = QStringLiteral(
+    "You turned reports off. Crash reports stop once RentaPC has been restarted.");
 
 int countText(QObject* root, const QString& text)
 {
@@ -739,6 +762,7 @@ void TstUiSettings::theSettingsPageHasOneReportingRowThatShowsTheRecordedChoice(
         QCOMPARE(countText(root.data(), send ? kReportingOn : kReportingOff), 1);
         QCOMPARE(countText(root.data(), send ? kReportingOff : kReportingOn), 0);
         QCOMPARE(countText(root.data(), kReportingEffect), 1);
+        QCOMPARE(countText(root.data(), QStringLiteral("Reports")), 1);
 
         QObject* box = checkBoxNear(root.data(), kReportingLabel);
         QVERIFY2(box, "the reporting row has its check box");
@@ -829,7 +853,7 @@ void TstUiSettings::theNoticeShowsItsTextAndOneOK()
     int buttons = 0;
     for (QObject* child : notice->findChildren<QObject*>()) {
         if (child->inherits("QQuickButton")) {
-            ++buttons; QCOMPARE(child->property("text").toString(), QStringLiteral("OK"));
+            ++buttons; QCOMPARE(child->property("text").toString(), QStringLiteral("Got it"));
         }
         QVERIFY(!child->inherits("QQuickSwitch"));
     }
@@ -883,6 +907,7 @@ void TstUiSettings::okAcknowledgesAndEnterActivates()
     }
     client.setDiagnosticsNoticePending(true);
     QTRY_VERIFY(ok->hasActiveFocus());
+    window.grabWindow(); // the button's place is known once a frame is drawn
     QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier,
                      ok->mapToScene(QPointF(ok->width()/2, ok->height()/2)).toPoint());
     QCOMPARE(client.acknowledgements(), ++acknowledgements);
@@ -920,11 +945,11 @@ void TstUiSettings::customResolutionSelectionRevealsAndPersistsTheWidthHeightFie
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    // Start on a concrete preset (720p) - the reported starting state, and the one the derive-only
-    // bug needs: resolutionPreset() returns "720p", so the pre-fix "Custom" write is a silent no-op.
+    // Start on a listed size - the reported starting state, and the one the derive-only bug needs:
+    // resolutionPreset() returns the size, so the pre-fix "Custom" write is a silent no-op.
     fixture.bridge->setValue(QStringLiteral("width"), 1280);
     fixture.bridge->setValue(QStringLiteral("height"), 720);
-    QCOMPARE(fixture.bridge->resolutionPreset(), QStringLiteral("720p"));
+    QCOMPARE(fixture.bridge->resolutionPreset(), QStringLiteral("1280x720"));
 
     QString error;
     QScopedPointer<QObject> root(instantiateSettingsPage(&engine, fixture.client, &error));
@@ -976,21 +1001,21 @@ void TstUiSettings::customResolutionSelectionRevealsAndPersistsTheWidthHeightFie
     // one - passes vacuously.
     fixture.bridge->setValue(QStringLiteral("width"), 1920);
     fixture.bridge->setValue(QStringLiteral("height"), 1080);
-    QCOMPARE(fixture.bridge->resolutionPreset(), QStringLiteral("1080p"));
+    QCOMPARE(fixture.bridge->resolutionPreset(), QStringLiteral("1920x1080"));
     QVERIFY2(widthField->property("visible").toBool(),
              "Custom width must stay visible while editing to a preset-matching pair");
     QVERIFY2(heightField->property("visible").toBool(),
              "Custom height must stay visible while editing to a preset-matching pair");
 
     // (c) picking a concrete preset hides the fields again and stores that preset.
-    const int idx720 = fixture.bridge->resolutionPresets().indexOf(QStringLiteral("720p"));
+    const int idx720 = fixture.bridge->resolutionPresets().indexOf(QStringLiteral("1280x720"));
     QVERIFY(idx720 >= 0);
     QVERIFY(combo->setProperty("currentIndex", idx720));
     QVERIFY(QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, idx720)));
     QVERIFY2(!widthField->property("visible").toBool(), "picking a preset must hide Custom width");
     QVERIFY2(!heightField->property("visible").toBool(), "picking a preset must hide Custom height");
-    QCOMPARE(fixture.bridge->resolutionPreset(), QStringLiteral("720p"));
-    QCOMPARE(resolutionSelect->property("value").toString(), QStringLiteral("720p"));
+    QCOMPARE(fixture.bridge->resolutionPreset(), QStringLiteral("1280x720"));
+    QCOMPARE(resolutionSelect->property("value").toString(), QStringLiteral("1280x720"));
 }
 
 void TstUiSettings::customFrameRateSelectionRevealsAndPersistsTheFpsField()
@@ -1002,9 +1027,11 @@ void TstUiSettings::customFrameRateSelectionRevealsAndPersistsTheFpsField()
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    // Start on a concrete preset (60 FPS).
+    // Start on a listed rate (60 at 1920x1080).
+    fixture.bridge->setValue(QStringLiteral("width"), 1920);
+    fixture.bridge->setValue(QStringLiteral("height"), 1080);
     fixture.bridge->setValue(QStringLiteral("fps"), 60);
-    QCOMPARE(fixture.bridge->frameRatePreset(), QStringLiteral("60 FPS"));
+    QCOMPARE(fixture.bridge->frameRatePreset(), QStringLiteral("60"));
 
     QString error;
     QScopedPointer<QObject> root(instantiateSettingsPage(&engine, fixture.client, &error));
@@ -1031,23 +1058,21 @@ void TstUiSettings::customFrameRateSelectionRevealsAndPersistsTheFpsField()
     QVERIFY(effectivelyVisible(fpsField));
     QCOMPARE(frameRateSelect->property("value").toString(), QStringLiteral("Custom"));
 
-    // (b) the field STAYS visible while fps is edited to a preset-matching value (30 FPS). Prove the
-    // value matches a preset first. (The Frame rate select's own refresh() fires only on
-    // width/height, never fps, so this asserts the FIELD's visibility - the select-display half is
-    // covered by the activated-path assertions above and in (c).)
-    fixture.bridge->setValue(QStringLiteral("fps"), 30);
-    QCOMPARE(fixture.bridge->frameRatePreset(), QStringLiteral("30 FPS"));
+    // (b) the field STAYS visible while fps is edited to a listed rate (75). Prove the value is
+    // listed first.
+    fixture.bridge->setValue(QStringLiteral("fps"), 75);
+    QCOMPARE(fixture.bridge->frameRatePreset(), QStringLiteral("75"));
     QVERIFY2(fpsField->property("visible").toBool(),
              "the fps field must stay visible while editing to a preset-matching value");
 
     // (c) picking a concrete preset hides the field again and stores that preset.
-    const int idx60 = fixture.bridge->frameRatePresets().indexOf(QStringLiteral("60 FPS"));
+    const int idx60 = fixture.bridge->frameRatePresets().indexOf(QStringLiteral("60"));
     QVERIFY(idx60 >= 0);
     QVERIFY(combo->setProperty("currentIndex", idx60));
     QVERIFY(QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, idx60)));
     QVERIFY2(!fpsField->property("visible").toBool(), "picking a preset must hide the fps field");
-    QCOMPARE(fixture.bridge->frameRatePreset(), QStringLiteral("60 FPS"));
-    QCOMPARE(frameRateSelect->property("value").toString(), QStringLiteral("60 FPS"));
+    QCOMPARE(fixture.bridge->frameRatePreset(), QStringLiteral("60"));
+    QCOMPARE(frameRateSelect->property("value").toString(), QStringLiteral("60"));
 }
 
 void TstUiSettings::aStoredCustomResolutionOrFrameRateShowsItsFieldsOnLoad()
@@ -1060,10 +1085,11 @@ void TstUiSettings::aStoredCustomResolutionOrFrameRateShowsItsFieldsOnLoad()
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
-    // Non-preset values: 1600x900 is none of 720p/1080p/1440p/4K; 144 is neither 30 nor 60.
-    fixture.bridge->setValue(QStringLiteral("width"), 1600);
-    fixture.bridge->setValue(QStringLiteral("height"), 900);
-    fixture.bridge->setValue(QStringLiteral("fps"), 144);
+    // Unlisted values: 1366x768 is not a listed size, and 100 is not a rate of 1280x720, the size
+    // the PC gives in its place.
+    fixture.bridge->setValue(QStringLiteral("width"), 1366);
+    fixture.bridge->setValue(QStringLiteral("height"), 768);
+    fixture.bridge->setValue(QStringLiteral("fps"), 100);
     QCOMPARE(fixture.bridge->resolutionPreset(), QStringLiteral("Custom"));
     QCOMPARE(fixture.bridge->frameRatePreset(), QStringLiteral("Custom"));
 
@@ -1090,6 +1116,7 @@ void TstUiSettings::aStoredCustomResolutionOrFrameRateShowsItsFieldsOnLoad()
 void TstUiSettings::checkSettingsAt(const QSize& size)
 {
     const QString where = QStringLiteral("Settings at ") + sizeLabel(size);
+    ReportingConsentFixture consent(true);
     SettingsFixture fixture;
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
@@ -1121,6 +1148,10 @@ void TstUiSettings::checkSettingsAt(const QSize& size)
             continue;
         }
         const QString text = object->property("text").toString();
+        // S11's own words: here "keys" are the ones on the keyboard.
+        if (text == QStringLiteral("Sends Alt+Tab and Windows keys to the remote PC.")) {
+            continue;
+        }
         QVERIFY2(!text.contains(developerWords),
                  qPrintable(where + QStringLiteral(": developer wording on a customer screen: ") + text));
     }
@@ -1149,26 +1180,18 @@ void TstUiSettings::checkSettingsAt(const QSize& size)
     QVERIFY2(namedRows >= 25, qPrintable(where + QStringLiteral(": rows found ") + QString::number(namedRows)));
     QVERIFY2(unnamedControls(screen.data(), false).isEmpty(),
              qPrintable(where + QStringLiteral(": ") + unnamedControls(screen.data(), false).join(", ")));
-    // The check in a box this page draws itself is the box's state, not a word. (The one inside a
-    // `SeatHubToggle` row belongs to that component, which is outside this task's files.)
-    int ownChecks = 0;
+    // S11: every on/off control is drawn as the 38x22 switch.
+    int switches = 0;
     for (QObject* object : visualTree(screen.data())) {
-        auto* mark = qobject_cast<QQuickItem*>(object);
-        if (!mark || mark->metaObject()->indexOfProperty("text") < 0
-            || mark->property("text").toString() != QStringLiteral("✓")) {
+        auto* box = qobject_cast<QQuickItem*>(object);
+        if (!box || !box->inherits("QQuickCheckBox")) {
             continue;
         }
-        bool insideARow = false;
-        for (QQuickItem* up = mark->parentItem(); up; up = up->parentItem()) {
-            insideARow = insideARow || up->metaObject()->indexOfProperty("settingKey") >= 0;
-        }
-        if (!insideARow) {
-            ++ownChecks;
-            QVERIFY2(accessibleIgnored(mark), "the check in a box is the box's state, not a word");
-        }
+        ++switches;
+        QCOMPARE(box->width(), 38.0);
+        QCOMPARE(box->height(), 22.0);
     }
-    QVERIFY2(ownChecks >= 12, qPrintable(where + QStringLiteral(": own check marks ")
-                                         + QString::number(ownChecks)));
+    QVERIFY2(switches >= 25, qPrintable(where + QStringLiteral(": switches ") + QString::number(switches)));
 
     // Keyboard order: every stop is a real, named control, there are no duplicates, and the way back is
     // the last stop. While a stream runs nothing is editable, so only the way back is left.
@@ -1297,6 +1320,466 @@ void TstUiSettings::settingsHasSpecStates()
     for (const QSize& size : customerDesktopSizes()) {
         checkSettingsAt(size);
         QVERIFY2(!QTest::currentTestFailed(), "§27 Settings");
+    }
+}
+
+// ------------------------------------------------------------- the drawn page (10-07, S11 and N1)
+
+namespace {
+
+// The visible sentences that contain `part`.
+QList<QObject*> shownWith(QObject* root, const QString& part)
+{
+    QList<QObject*> out;
+    for (QObject* item : textItems(root)) {
+        if (item->property("visible").toBool() && item->property("text").toString().contains(part)) {
+            out.append(item);
+        }
+    }
+    return out;
+}
+
+// Where a visible sentence is drawn; `x` and `y` are -1 when it is not on the page.
+QPointF placeOf(QObject* root, const QString& text)
+{
+    auto* item = qobject_cast<QQuickItem*>(findVisibleTextItem(root, text));
+    return item ? item->mapToScene(QPointF(0, 0)) : QPointF(-1, -1);
+}
+
+// One page in a shown window, with one frame drawn so that positions are real.
+struct ShownSettings
+{
+    QQmlEngine engine;
+    Hosted host;
+    QScopedPointer<QObject> page;
+    QString error;
+
+    bool show(FakeSettingsClient* client, const QSize& size = QSize(1100, 720))
+    {
+        registerTokenSingletons(&engine);
+        page.reset(instantiateSettingsPage(&engine, client, &error));
+        if (!page || !host.show(page.data(), size, kSignedInHeaderPx)
+            || !QTest::qWaitForWindowActive(&host.window)) {
+            return false;
+        }
+        host.window.grabWindow();
+        return true;
+    }
+};
+
+void chooseMode(SettingsBridge* bridge, int width, int height, int fps)
+{
+    QVERIFY(bridge->setValue(QStringLiteral("width"), width));
+    QVERIFY(bridge->setValue(QStringLiteral("height"), height));
+    QVERIFY(bridge->setValue(QStringLiteral("fps"), fps));
+}
+
+// Choose an option of the row's dropdown as a click on it does.
+void pick(QObject* root, const QString& rowTitle, int index)
+{
+    QObject* row = itemByTitle(root, rowTitle);
+    QVERIFY2(row, qPrintable(rowTitle));
+    QObject* combo = comboInside(row);
+    QVERIFY(combo);
+    QVERIFY(combo->setProperty("currentIndex", index));
+    QVERIFY(QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, index)));
+}
+
+bool openList(QObject* root, const QString& rowTitle)
+{
+    QObject* row = itemByTitle(root, rowTitle);
+    QObject* combo = row ? comboInside(row) : nullptr;
+    QObject* popup = combo ? combo->property("popup").value<QObject*>() : nullptr;
+    return popup && QMetaObject::invokeMethod(combo, "forceActiveFocus")
+        && QMetaObject::invokeMethod(popup, "open")
+        && QTest::qWaitFor([popup]() { return popup->property("opened").toBool(); }, 3000);
+}
+
+// Scroll the page until the named sentence is near the top of the body.
+bool scrollTo(QQuickItem* root, const QString& text)
+{
+    QList<QQuickItem*> all;
+    collectVisualItems(root, all);
+    for (QQuickItem* item : all) {
+        if (!item->isVisible() || item->property("text").toString() != text) {
+            continue;
+        }
+        for (QQuickItem* up = item->parentItem(); up; up = up->parentItem()) {
+            if (up->metaObject()->indexOfProperty("contentY") < 0) {
+                continue;
+            }
+            auto* content = up->property("contentItem").value<QQuickItem*>();
+            const qreal most = std::max(0.0, up->property("contentHeight").toReal() - up->height());
+            const qreal wanted = item->mapToItem(content, QPointF(0, 0)).y() - 60.0;
+            return up->setProperty("contentY", std::min(most, std::max(0.0, wanted)));
+        }
+    }
+    return false;
+}
+
+const QString kStreaming = QStringLiteral(
+    "You're streaming. These settings can't be changed until the session ends.");
+
+const QString kNoticeOn = QStringLiteral(
+    "While you play, RentaPC sends us how the stream is running: frame rate, delay, lost frames and picture size. If an update fails, it also sends a short note about what went wrong. It never sends your PIN, password, email or phone number, or the address of the PC you rent.");
+
+const QString kNoticeOff = QStringLiteral(
+    "Reporting is off, so RentaPC doesn't send stream numbers or crash reports. You can turn it on in Settings.");
+
+} // namespace
+
+void TstUiSettings::settingsIsTheDrawnPage()
+{
+    ReportingConsentFixture consent(true);
+    SettingsFixture fixture;
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    chooseMode(fixture.bridge, 1920, 1080, 60);
+    QVERIFY(fixture.bridge->setCaptureSysKeysMode(QStringLiteral("fullscreen")));
+
+    ShownSettings shown;
+    QVERIFY2(shown.show(fixture.client), qPrintable(shown.error));
+    QObject* page = shown.page.data();
+
+    QVERIFY(findVisibleTextItem(page, QStringLiteral("Settings")));
+    QVERIFY(findVisibleTextItem(page, QStringLiteral("Back")));
+    // Back sits at the right of the title, above the body.
+    QVERIFY(placeOf(page, QStringLiteral("Back")).x() > 900);
+    QVERIFY(placeOf(page, QStringLiteral("Back")).y() < placeOf(page, QStringLiteral("Basic Settings")).y());
+
+    QStringList left{ QStringLiteral("Basic Settings"), QStringLiteral("Resolution"),
+                      QStringLiteral("Frame rate"), QStringLiteral("Video bitrate:"),
+                      QStringLiteral("Display mode"), QStringLiteral("V-Sync"), QStringLiteral("Frame pacing"),
+                      QStringLiteral("Audio Settings"), QStringLiteral("Audio configuration"),
+                      QStringLiteral("Mute host PC speakers while streaming"),
+                      QStringLiteral("Mute audio stream when RentaPC is not the active window"),
+                      QStringLiteral("Host & UI Settings"),
+                      QStringLiteral("Optimize game settings for streaming"),
+                      QStringLiteral("GUI display mode"), QStringLiteral("Show connection quality warnings"),
+                      QStringLiteral("Keep the display awake while streaming") };
+    QStringList right{ QStringLiteral("Input Settings"), QStringLiteral("Capture system keyboard shortcuts"),
+                       QStringLiteral("Capture shortcuts when"),
+                       QStringLiteral("Optimize mouse for remote desktop instead of games"),
+                       QStringLiteral("Use touchscreen as a virtual trackpad"),
+                       QStringLiteral("Swap left and right mouse buttons"),
+                       QStringLiteral("Reverse mouse scrolling direction"), QStringLiteral("Gamepad Settings"),
+                       QStringLiteral("Swap A/B and X/Y gamepad buttons"),
+                       QStringLiteral("Force gamepad #1 always connected"),
+                       QStringLiteral("Enable mouse control with gamepads by holding the 'Start' button"),
+                       QStringLiteral("Process gamepad input when RentaPC is in the background"),
+                       QStringLiteral("Advanced Settings"), QStringLiteral("Video decoder"),
+                       QStringLiteral("Video codec"), QStringLiteral("Enable HDR (Experimental)"),
+                       QStringLiteral("Enable YUV 4:4:4 (Experimental)"),
+                       QStringLiteral("Unlock bitrate limit (Experimental)"), QStringLiteral("Reports"),
+                       kReportingLabel };
+    // The stats card is last. Its rows are made by a Repeater, which `textItems` cannot see.
+    right.append(QStringLiteral("Show performance stats while streaming"));
+
+    for (const QStringList& column : { left, right }) {
+        qreal above = 0;
+        const qreal columnLeft = placeOf(page, column.first()).x();
+        for (const QString& name : column) {
+            const QPointF at = placeOf(page, name);
+            QVERIFY2(at.y() > above, qPrintable(name));
+            QVERIFY2(std::abs(at.x() - columnLeft) < 2, qPrintable(name));
+            above = at.y();
+        }
+    }
+    QVERIFY(placeOf(page, right.first()).x() > placeOf(page, left.first()).x() + 400);
+    QCOMPARE(placeOf(page, right.first()).y(), placeOf(page, left.first()).y());
+
+    QQuickItem* pageItem = qobject_cast<QQuickItem*>(page);
+    const QHash<QString, QObject*> stats = statsCheckBoxesByKey(pageItem, fixture.bridge);
+    QCOMPARE(stats.size(), 11);
+    for (QObject* box : stats) {
+        QVERIFY(qobject_cast<QQuickItem*>(box)->mapToScene(QPointF(0, 0)).y()
+                > placeOf(page, right.last()).y());
+    }
+
+    // The page opens on its first control.
+    QObject* resolution = comboInside(itemByTitle(page, QStringLiteral("Resolution")));
+    QVERIFY(resolution);
+    QTRY_VERIFY(resolution->property("activeFocus").toBool());
+}
+
+void TstUiSettings::theOpenSizeListShowsItsGroups()
+{
+    ReportingConsentFixture consent(true);
+    SettingsFixture fixture;
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    chooseMode(fixture.bridge, 3840, 2160, 60);
+
+    ShownSettings shown;
+    QVERIFY2(shown.show(fixture.client), qPrintable(shown.error));
+    QVERIFY(openList(shown.page.data(), QStringLiteral("Resolution")));
+    QObject* combo = comboInside(itemByTitle(shown.page.data(), QStringLiteral("Resolution")));
+    QObject* popup = combo->property("popup").value<QObject*>();
+    auto* list = popup->property("contentItem").value<QQuickItem*>();
+    QVERIFY(list);
+    QCOMPARE(list->property("count").toInt(), 13);
+    QTRY_VERIFY(popup->property("height").toReal() > 100);
+    QVERIFY(popup->property("height").toReal() <= 320.5);
+
+    QHash<int, QString> headings;
+    for (int i = 0; i < 13; ++i) {
+        // 4 is ListView.Contain.
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtIndex", Q_ARG(int, i), Q_ARG(int, 4)));
+        QQuickItem* row = nullptr;
+        QTRY_VERIFY(QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, row),
+                                              Q_ARG(int, i))
+                    && row);
+        const QString heading = row->property("heading").toString();
+        if (!heading.isEmpty()) {
+            headings.insert(i, heading);
+            QVERIFY2(!shownWith(row, heading).isEmpty(), qPrintable(heading));
+        }
+    }
+    const QHash<int, QString> expected{ { 1, QStringLiteral("Standard screens (16:9)") },
+                                        { 6, QStringLiteral("Taller screens (16:10)") },
+                                        { 8, QStringLiteral("Wide screens") } };
+    QCOMPARE(headings, expected);
+
+    // 3840x2160 is the last of its group: one step down is the next size, not the heading.
+    QCOMPARE(combo->property("highlightedIndex").toInt(), 5);
+    QTest::keyClick(&shown.host.window, Qt::Key_Down);
+    QCOMPARE(combo->property("highlightedIndex").toInt(), 6);
+    QTest::keyClick(&shown.host.window, Qt::Key_Return);
+    QTRY_COMPARE(fixture.bridge->resolutionPreset(), QStringLiteral("1920x1200"));
+}
+
+void TstUiSettings::aPairThatDoesNotFitShowsItsLine()
+{
+    ReportingConsentFixture consent(true);
+    SettingsFixture fixture;
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    chooseMode(fixture.bridge, 2560, 1440, 300);
+
+    ShownSettings shown;
+    QVERIFY2(shown.show(fixture.client), qPrintable(shown.error));
+    QObject* page = shown.page.data();
+
+    // A typed rate the PC cannot show: one line, under the custom rate.
+    QList<QObject*> lines = shownWith(page, QStringLiteral("Our PC can't show"));
+    QCOMPARE(lines.size(), 1);
+    QCOMPARE(lines.first()->property("text").toString(),
+             QStringLiteral("Our PC can't show 2560x1440 at 300 FPS, so you'll get 2560x1440 at 244 FPS. "
+                            "To choose yourself, pick another resolution or frame rate."));
+    QVERIFY(sceneTop(lines.first()) > placeOf(page, QStringLiteral("Custom frame rate")).y());
+    QVERIFY(sceneTop(lines.first()) < placeOf(page, QStringLiteral("Video bitrate:")).y());
+
+    // A typed size the PC cannot show: one line, under the size.
+    chooseMode(fixture.bridge, 1366, 768, 60);
+    shown.host.window.grabWindow();
+    lines = shownWith(page, QStringLiteral("Our PC can't show"));
+    QCOMPARE(lines.size(), 1);
+    QVERIFY(lines.first()->property("text").toString().contains(QStringLiteral("1280x720 at 60 FPS")));
+    QVERIFY(sceneTop(lines.first()) > placeOf(page, QStringLiteral("Custom width / height")).y());
+    QVERIFY(sceneTop(lines.first()) < placeOf(page, QStringLiteral("Frame rate")).y());
+
+    chooseMode(fixture.bridge, 1920, 1080, 60);
+    QVERIFY(shownWith(page, QStringLiteral("Our PC can't show")).isEmpty());
+}
+
+void TstUiSettings::aChangedRateShowsItsNote()
+{
+    ReportingConsentFixture consent(true);
+    SettingsFixture fixture;
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    chooseMode(fixture.bridge, 2560, 1440, 100);
+
+    ShownSettings shown;
+    QVERIFY2(shown.show(fixture.client), qPrintable(shown.error));
+    QObject* page = shown.page.data();
+    const QString note = QStringLiteral("100 FPS isn't available at 3440x1440, so 75 was chosen.");
+    QVERIFY(shownWith(page, note).isEmpty());
+
+    pick(page, QStringLiteral("Resolution"),
+         fixture.bridge->resolutionPresets().indexOf(QStringLiteral("3440x1440")));
+    shown.host.window.grabWindow();
+    const QList<QObject*> notes = shownWith(page, note);
+    QCOMPARE(notes.size(), 1);
+    QVERIFY(sceneTop(notes.first()) > placeOf(page, QStringLiteral("Frame rate")).y());
+    QVERIFY(sceneTop(notes.first()) < placeOf(page, QStringLiteral("Video bitrate:")).y());
+    QCOMPARE(itemByTitle(page, QStringLiteral("Frame rate"))->property("value").toString(),
+             QStringLiteral("75"));
+
+    pick(page, QStringLiteral("Resolution"),
+         fixture.bridge->resolutionPresets().indexOf(QStringLiteral("1920x1080")));
+    QVERIFY(shownWith(page, note).isEmpty());
+}
+
+void TstUiSettings::reportsSayWhatReallyHappens()
+{
+    for (const bool send : { true, false }) {
+        ReportingConsentFixture consent(send);
+        SettingsFixture fixture;
+        QQuickStyle::setStyle(QStringLiteral("Basic"));
+
+        ShownSettings shown;
+        QVERIFY2(shown.show(fixture.client), qPrintable(shown.error));
+        QObject* page = shown.page.data();
+
+        QCOMPARE(shownWith(page, send ? kTopLineOn : kTopLineOff).size(), 1);
+        QVERIFY(shownWith(page, send ? kTopLineOff : kTopLineOn).isEmpty());
+        const QPointF card = placeOf(page, QStringLiteral("Reports"));
+        QVERIFY(placeOf(page, send ? kReportingOn : kReportingOff).y() > card.y());
+        QVERIFY(placeOf(page, kReportingEffect).y() > placeOf(page, send ? kReportingOn : kReportingOff).y());
+        QVERIFY(!findVisibleTextItem(page, send ? kReportingOff : kReportingOn));
+    }
+}
+
+void TstUiSettings::theReportsNoticeIsTrueInBothCases()
+{
+    for (const bool send : { true, false }) {
+        ReportingConsentFixture consent(send);
+        QQmlEngine engine;
+        registerTokenSingletons(&engine);
+        FakeShellClient client;
+        QString error;
+        QScopedPointer<QObject> notice(instantiate(&engine, "DiagnosticsNotice.qml", &error));
+        QVERIFY2(notice, qPrintable(error));
+        auto* item = qobject_cast<QQuickItem*>(notice.data());
+        QVERIFY(item);
+        QQuickWindow window;
+        window.resize(960, 640);
+        item->setParentItem(window.contentItem());
+        notice->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client)));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        window.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+
+        client.setDiagnosticsNoticePending(true);
+        QVERIFY(findVisibleTextItem(notice.data(), "What RentaPC sends us"));
+        QVERIFY(findVisibleTextItem(notice.data(), send ? kNoticeOn : kNoticeOff));
+        QVERIFY(!findVisibleTextItem(notice.data(), send ? kNoticeOff : kNoticeOn));
+
+        auto* got = notice->findChild<QQuickItem*>("diagnosticsOK");
+        QVERIFY(got);
+        QCOMPARE(got->property("text").toString(), QStringLiteral("Got it"));
+        QTRY_VERIFY(got->hasActiveFocus());
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QVERIFY(findVisibleTextItem(notice.data(), "What RentaPC sends us"));
+        QCOMPARE(client.acknowledgements(), 0);
+    }
+}
+
+void TstUiSettings::settingsLockWhileAPictureRuns()
+{
+    ReportingConsentFixture consent(true);
+    SettingsFixture fixture;
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+
+    ShownSettings shown;
+    QVERIFY2(shown.show(fixture.client), qPrintable(shown.error));
+    QObject* page = shown.page.data();
+    QVERIFY(shownWith(page, kStreaming).isEmpty());
+
+    fixture.bridge->setStreamingActive(true);
+    QCOMPARE(shownWith(page, kStreaming).size(), 1);
+    int controls = 0;
+    for (QObject* object : visualTree(page)) {
+        if (object->inherits("QQuickComboBox") || object->inherits("QQuickCheckBox")
+            || object->inherits("QQuickSlider") || object->inherits("QQuickTextField")) {
+            ++controls;
+            QVERIFY2(!object->property("enabled").toBool(),
+                     object->metaObject()->className());
+        }
+    }
+    QVERIFY2(controls >= 35, qPrintable(QString::number(controls)));
+}
+
+// The page and the notice as drawn, with made-up data. Pictures are saved only when
+// SEATHUB_LOOK_DIR names a folder; the ids are the drawing's.
+void TstUiSettings::settingsPictures()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    const QStringList states{ QStringLiteral("s11-good"), QStringLiteral("s11-res"), QStringLiteral("s11-fps"),
+                              QStringLiteral("s11-adjusted"), QStringLiteral("s11-locked"),
+                              QStringLiteral("s11-off"), QStringLiteral("s11-cardwarn"),
+                              QStringLiteral("s11-pair"), QStringLiteral("s11-custom"),
+                              QStringLiteral("s11-always"), QStringLiteral("n1-on"), QStringLiteral("n1-off") };
+
+    for (const QSize& size : customerDesktopSizes()) {
+        for (const QString& state : states) {
+            const QString where = state + QStringLiteral(" at ") + sizeLabel(size);
+            const bool notice = state.startsWith(QStringLiteral("n1"));
+            ReportingConsentFixture consent(state != QStringLiteral("s11-off")
+                                            && state != QStringLiteral("n1-off"));
+            SettingsFixture fixture;
+            chooseMode(fixture.bridge, 1920, 1080, 60);
+            if (state == QStringLiteral("s11-pair")) {
+                chooseMode(fixture.bridge, 2560, 1440, 300);
+            } else if (state == QStringLiteral("s11-custom")) {
+                chooseMode(fixture.bridge, 1366, 768, 100);
+            } else if (state == QStringLiteral("s11-adjusted")) {
+                chooseMode(fixture.bridge, 2560, 1440, 100);
+            }
+            QVERIFY(fixture.bridge->setCaptureSysKeysMode(state == QStringLiteral("s11-always")
+                                                              ? QStringLiteral("always")
+                                                              : QStringLiteral("fullscreen")));
+
+            QQmlEngine engine;
+            registerTokenSingletons(&engine);
+            FakeShellClient shell;
+            shell.setIdentity(QStringLiteral("player1"));
+            shell.setAccount(QStringLiteral("player1"), QStringLiteral("player1@example.com"), QString(), true);
+            shell.setBalance(135, QStringLiteral("2 h 15 min"), false);
+            shell.setDiagnosticsNoticePending(notice);
+            engine.rootContext()->setContextProperty(QStringLiteral("settingsClient"), fixture.client);
+
+            LookWindow host;
+            const QByteArray screen = notice
+                ? QByteArray("DiagnosticsNotice { client: fake }")
+                : QByteArray("SettingsPage { anchors.fill: parent; client: settingsClient }");
+            QVERIFY2(host.show(engine, &shell, screen, true, size), qPrintable(host.error));
+            QQuickItem* content = host.window->contentItem();
+
+            if (!notice) {
+                QQuickItem* page = nullptr;
+                QList<QQuickItem*> all;
+                collectVisualItems(content, all);
+                for (QQuickItem* candidate : all) {
+                    if (QByteArray(candidate->metaObject()->className()).startsWith("SettingsPage")) {
+                        page = candidate;
+                        break;
+                    }
+                }
+                QVERIFY2(page, qPrintable(where));
+
+                if (state == QStringLiteral("s11-res")) {
+                    QVERIFY(openList(page, QStringLiteral("Resolution")));
+                } else if (state == QStringLiteral("s11-fps")) {
+                    QVERIFY(openList(page, QStringLiteral("Frame rate")));
+                } else if (state == QStringLiteral("s11-adjusted")) {
+                    pick(page, QStringLiteral("Resolution"),
+                         fixture.bridge->resolutionPresets().indexOf(QStringLiteral("3440x1440")));
+                } else if (state == QStringLiteral("s11-locked")) {
+                    fixture.bridge->setStreamingActive(true);
+                } else if (state == QStringLiteral("s11-cardwarn")) {
+                    fixture.bridge->noteLaunchWarning(QStringLiteral(
+                        "This PC's GPU doesn't support HEVC Main10 decoding for HDR streaming."));
+                    host.window->grabWindow();
+                    QVERIFY(scrollTo(page, QStringLiteral("Advanced Settings")));
+                }
+            }
+            QTest::qWait(300); // longer than any switch or list takes to settle
+            QVERIFY(!host.window->grabWindow().isNull());
+
+            QList<QQuickItem*> drawn;
+            collectVisualItems(content, drawn);
+            for (QQuickItem* item : drawn) {
+                if (!item->isVisible() || item->metaObject()->indexOfProperty("font") < 0
+                    || item->property("text").toString().isEmpty() || item->width() <= 0) {
+                    continue;
+                }
+                const QRectF at = item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+                QVERIFY2(at.left() >= -1 && at.right() <= size.width() + 1,
+                         qPrintable(where + QStringLiteral(": ") + item->property("text").toString()));
+            }
+
+            savePicture(host.window, state);
+            QVERIFY(!QTest::currentTestFailed());
+        }
     }
 }
 
