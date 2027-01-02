@@ -15629,9 +15629,14 @@ private slots:
             if (QTest::currentTestFailed()) {
                 return;
             }
+            // The app's own sentence and a session read may come first, in either order; the read its
+            // own End finishes on then names the blame.
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.failure().value(QStringLiteral("error")).toString(),
+                QStringLiteral("The rig had a problem, so the stream didn't start. "
+                               "You were not charged."),
+                15000);
             QCOMPARE(client.returnOverLimitText(), QString());
-            QCOMPARE(client.failure().value(QStringLiteral("error")).toString(),
-                     QStringLiteral("The stream didn't start. You were not charged."));
             QCOMPARE(client.endReasonText(),
                      QStringLiteral("The stream didn't start. You were not charged."));
             client.openSupport();
