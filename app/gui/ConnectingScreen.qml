@@ -22,7 +22,8 @@ import SeatHub.Tokens 1.0
 // reference row at all rather than a label with nothing after it.
 //
 // Long sentences wrap inside the 420px column: the longest end-reason sentence and the stalled-step
-// line stack rather than clip at the smallest supported window.
+// line stack rather than clip at the smallest supported window. Only the over-limit sentence needs
+// more: while it shows, the column is up to 720px and the three ways on stand in one row.
 Item {
     id: root
 
@@ -57,6 +58,8 @@ Item {
     // 06-07: a return to a kept PC that failed past the limit got no time back, and says so.
     readonly property string returnOverLimit: root.client && root.client.returnOverLimitText
                                               ? String(root.client.returnOverLimitText) : ""
+    // That sentence makes the failed screen too tall for the smallest window in the 420px column.
+    readonly property bool overLimitLayout: root.failed && root.returnOverLimit.length > 0
     // CUST-21/ADR-0171: the customer's own place while a live hostless wait is open, in both
     // approved scripts. Separate from the stage line, which names progress and never a number.
     readonly property string queuePlace: root.client && root.client.queuePlaceText
@@ -139,7 +142,7 @@ Item {
         anchors.top: parent.top
         anchors.topMargin: Math.max(0, (parent.height - column.implicitHeight) / 2)
         spacing: Metrics.s6
-        width: Math.min(parent.width - Metrics.s16, 420)
+        width: Math.min(parent.width - Metrics.s16, root.overLimitLayout ? 720 : 420)
 
         // The connect phase is the deck's three stages, each a real transition, not a spinner that
         // resets (ui.md §6, audit F8, CUST-12).
@@ -382,30 +385,55 @@ Item {
             }
         }
 
-        // Stopped: try again (the primary action), or go home. There is no other choice to make.
-        SeatHubButton {
-            id: tryAgainButton
-            objectName: "tryAgainButton"
+        // Stopped: try again (the primary action), or go home, and contact support where the outcome
+        // offers it. Below each other, or in one row with equal widths for the over-limit sentence.
+        Flow {
+            id: failedActions
             width: parent.width
+            spacing: Metrics.s6
             visible: root.failed
-            // D-05/C4: Try again always ends the old, never-streamed session first and waits for
-            // it before a fresh Play goes out - the busy state is exactly that wait, not a local
-            // spinner of this screen's own (`retryBusy`, `seathub_client.h`).
-            busy: root.client && root.client.retryBusy === true
-            text: qsTr("Try again")
 
-            onClicked: root.client.retry()
-        }
+            readonly property real buttonWidth: root.overLimitLayout
+                                                ? Math.floor((width - 2 * spacing) / 3) : width
 
-        SeatHubButton {
-            id: backButton
-            objectName: "backButton"
-            width: parent.width
-            variant: "ghost"
-            visible: root.failed
-            text: qsTr("Back to home")
+            SeatHubButton {
+                id: tryAgainButton
+                objectName: "tryAgainButton"
+                width: failedActions.buttonWidth
+                visible: root.failed
+                // D-05/C4: Try again always ends the old, never-streamed session first and waits
+                // for it before a fresh Play goes out - the busy state is exactly that wait, not a
+                // local spinner of this screen's own (`retryBusy`, `seathub_client.h`).
+                busy: root.client && root.client.retryBusy === true
+                text: qsTr("Try again")
 
-            onClicked: root.client.dismissError()
+                onClicked: root.client.retry()
+            }
+
+            SeatHubButton {
+                id: backButton
+                objectName: "backButton"
+                width: failedActions.buttonWidth
+                variant: "ghost"
+                visible: root.failed
+                text: qsTr("Back to home")
+
+                onClicked: root.client.dismissError()
+            }
+
+            // v2.0 03-06 (REQ-CUST01, DD-6): the combined PC-problem outcome (copy.md row 652)
+            // offers this, beside the two ways on, and so does a return that got no time back
+            // (06-07). The facade's openSupport() picks the compiled address (T-03-16).
+            SeatHubButton {
+                id: contactSupportButton
+                objectName: "contactSupportButton"
+                width: failedActions.buttonWidth
+                variant: "ghost"
+                visible: root.failed && (root.contactSupport || root.returnOverLimit.length > 0)
+                text: qsTr("Contact support")
+
+                onClicked: root.client.openSupport()
+            }
         }
 
         // ADR-0187 AD-1: a Cancel the server could not be reached about shows this, keeps the
@@ -583,20 +611,6 @@ Item {
                     font.pixelSize: Metrics.fontSm
                 }
             }
-        }
-
-        // v2.0 03-06 (REQ-CUST01, DD-6): the combined PC-problem outcome (copy.md row 652) offers
-        // this, beside the two ways on, and so does a return that got no time back (06-07). The
-        // facade's openSupport() picks the compiled address (T-03-16).
-        SeatHubButton {
-            id: contactSupportButton
-            objectName: "contactSupportButton"
-            width: parent.width
-            variant: "ghost"
-            visible: root.failed && (root.contactSupport || root.returnOverLimit.length > 0)
-            text: qsTr("Contact support")
-
-            onClicked: root.client.openSupport()
         }
     }
 
