@@ -9700,6 +9700,13 @@ private slots:
                  QStringLiteral("Wed 15 Jul, 13:00"));
     }
 
+    void aMomentReadsAsTheContractWritesIt()
+    {
+        const QDateTime instant =
+            QDateTime::fromString(QStringLiteral("2027-01-01T02:41:00Z"), Qt::ISODate);
+        QCOMPARE(jordanMomentText(instant), QStringLiteral("Fri 1 Jan, 05:41"));
+    }
+
     void theProfilesWebsiteLinkOpensTheOriginItselfAndNothingElse()
     {
         SeatHubClient client;

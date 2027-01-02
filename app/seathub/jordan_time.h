@@ -21,3 +21,6 @@ QString jordanDateTimeText(const QDateTime& instant);
 /// The same for an RFC 3339 timestamp as the control plane sends it (`2026-09-12T18:40:00Z`, with or
 /// without fractional seconds or an offset). Anything that is not one yields an empty string.
 QString jordanDateTimeText(const QString& rfc3339);
+
+/// The moment an error card names when it has no reference, as `Fri 1 Jan, 05:41` in Asia/Amman.
+QString jordanMomentText(const QDateTime& instant);

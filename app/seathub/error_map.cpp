@@ -287,3 +287,290 @@ QString deriveEndPresentation(const EndEvidence& evidence)
     }
     return QStringLiteral("unknown");
 }
+
+// ---------------------------------------------------------------------------
+// Plan 10-05: the words of `10-UI-SPEC.md` section 3 (the error card) and S6 (Home's last-session
+// box).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const char* kNotCharged = "You were not charged.";
+const char* kHoldingUses = "Holding this PC uses your minutes.";
+
+// A card's fixed words. A null `secondary` is the usual second button: `home`, or `sign_in` while
+// signed out. `money` says that the card has a money line.
+struct CardWords
+{
+    const char* title = "";
+    const char* action = "";
+    const char* primary = "retry";
+    bool money = false;
+    const char* secondary = nullptr;
+};
+
+// E2, which is also the card of an end reason that has no row of its own.
+CardWords serverWords(bool hasReference)
+{
+    return { "That didn't work",
+             hasReference ? "Something went wrong on our side. Try again, and send support this "
+                            "reference if it keeps happening."
+                          : "Something went wrong on our side. Try again, and contact support if it "
+                            "keeps happening." };
+}
+
+// The E9 row of the ending; false when it has none.
+bool endedWords(const ErrorCardContext& context, CardWords* words)
+{
+    struct Row
+    {
+        const char* endReason;
+        const char* title;
+        const char* action;
+        const char* primary;
+    };
+    static const Row rows[] = {
+        { "CUSTOMER_ENDED", "The connection to your PC was lost.",
+          "Check your internet, then try again.", "retry" },
+        { "CONNECT_TIMEOUT", "You didn't start streaming in time, so the session was released.",
+          "Try again.", "retry" },
+        { "HOST_LOST", "We lost contact with the PC.", "Try again to get another one.", "retry" },
+        { "CLIENT_SILENT", "We lost contact with your app, so the session ended.",
+          "Check your internet, then try again.", "retry" },
+        { "CLIENT_ABSENT", "We lost contact with your app before the stream started.",
+          "Check your internet, then try again.", "retry" },
+        { "READINESS_TIMEOUT", "This PC didn't come back in time.", "Try again.", "retry" },
+        { "MODE_BOOT_TIMEOUT", "This PC didn't come back in time.", "Try again.", "retry" },
+        { "GRACE_EXPIRED", "The connection didn't come back, so the session ended.",
+          "Check your internet, then try again.", "retry" },
+        { "RECONNECT_LIMIT", "The connection didn't come back, so the session ended.",
+          "Check your internet, then try again.", "retry" },
+        { "OWNER_RESERVATION", "The PC's owner needed it back.", "Try again to get another one.",
+          "retry" },
+        { "TEARDOWN_TIMEOUT", "Your session didn't close cleanly, but it has ended.",
+          "Try again when you're ready.", "retry" },
+        { "RIG_RESET_FAILED", "Your PC had a problem, and no other free PC is available.",
+          "Contact support.", "support" },
+        { "STARTUP_UNAVAILABLE", "We can't start a PC right now.", "Try again later.", "retry" },
+    };
+
+    // The customer's own end is a fault only when the connection was lost.
+    if (context.endReason == QLatin1String("CUSTOMER_ENDED") && !context.connectionLost) {
+        return false;
+    }
+    for (const Row& row : rows) {
+        if (context.endReason == QLatin1String(row.endReason)) {
+            *words = { row.title, row.action, row.primary, true };
+            return true;
+        }
+    }
+    return false;
+}
+
+QString chargedSentence(const QString& chargedText)
+{
+    return QStringLiteral("You were charged for %1.").arg(chargedText);
+}
+
+// The sentence of 0.1.63 for a return whose time was not given back.
+QString overLimitSentence(const QString& reference)
+{
+    const QString kept = QStringLiteral(
+        "Your time on this PC kept running during this try, and we did not give it back "
+        "automatically. If the fault was ours, we will give back the time or minutes it cost you. ");
+    return reference.isEmpty()
+        ? kept + QStringLiteral("Contact support.")
+        : kept + QStringLiteral("Contact support and send us the reference %1.").arg(reference);
+}
+
+} // namespace
+
+QVariantMap errorCard(ErrorCardKind kind, const SeatHubFailure& failure,
+                      const ErrorCardContext& context)
+{
+    const QString reference = SeatHubFailure::searchableReference(failure.reference);
+
+    CardWords words;
+    bool endRow = false;
+    switch (kind) {
+    case ErrorCardKind::Unreachable:
+        words = { "We couldn't reach RentaPC.", "Check your internet, then try again." };
+        break;
+    case ErrorCardKind::Server:
+        words = serverWords(!reference.isEmpty());
+        break;
+    case ErrorCardKind::Account:
+        words = { "That didn't work",
+                  "Something went wrong on our side while reaching your account." };
+        break;
+    case ErrorCardKind::SaveSignIn:
+        words = { "Your computer wouldn't save your sign-in.",
+                  "Restart your computer, then sign in again.", "retry", false, "sign_in" };
+        break;
+    case ErrorCardKind::SignInUnfinished:
+        words = { "Sign-in didn't finish.", "Try signing in again.", "sign_in", false, "" };
+        break;
+    case ErrorCardKind::StageFailed:
+        words = { "The stream didn't start.", "Try again.", "retry", true };
+        break;
+    case ErrorCardKind::EngineText:
+        words = { "The stream didn't start.",
+                  "Check that your firewall lets RentaPC through, then try again.", "retry", true };
+        break;
+    case ErrorCardKind::StartRig:
+        words = { "The PC had a problem, so the stream didn't start.", "Try again.", "retry", true };
+        break;
+    case ErrorCardKind::StartConnection:
+        words = { "Your connection couldn't reach the PC.",
+                  "Check your internet, then try again.", "retry", true };
+        break;
+    case ErrorCardKind::StartTwoConnections:
+        words = { "Your internet is using two connections, so the stream couldn't start.",
+                  "Turn off any VPN or use only one network, then try again.", "retry", true };
+        break;
+    case ErrorCardKind::Refused:
+        words = { "We didn't start your session.",
+                  failure.failure == QLatin1String("session_refused.no_external_path")
+                      ? "Check your internet, then try again."
+                      : "Try again.",
+                  "retry", true };
+        break;
+    case ErrorCardKind::HoldOver:
+        words = { context.endedByFault
+                      ? "We had to end your hold because of a fault on our side."
+                      : "This hold has ended.",
+                  "Press Play to start again.", "home", false, "" };
+        break;
+    case ErrorCardKind::ResumeBalance:
+        words = { "You don't have enough minutes to resume.", "Top up, then resume.", "top_up" };
+        break;
+    case ErrorCardKind::ResumeFailed:
+        words = { "We couldn't resume this PC.", "Try again in a moment." };
+        break;
+    case ErrorCardKind::SignUpUnfinished:
+        words = { "Your sign-up isn't finished.",
+                  "Finish signing up on rentapc.online to open your account.", "website", false,
+                  "sign_out" };
+        break;
+    case ErrorCardKind::SessionEnded:
+        endRow = endedWords(context, &words);
+        if (!endRow) {
+            words = serverWords(!reference.isEmpty());
+        }
+        break;
+    }
+
+    QString action = QString::fromLatin1(words.action);
+    QString primary = QString::fromLatin1(words.primary);
+    QString secondary = words.secondary != nullptr ? QString::fromLatin1(words.secondary)
+        : context.signedIn                         ? QStringLiteral("home")
+                                                   : QStringLiteral("sign_in");
+
+    // "Not charged" is written only when nothing was billed, whatever the row says.
+    QString money;
+    if (words.money && context.chargeKnown) {
+        if (context.minutesCharged <= 0) {
+            money = chargedHoldWording(QString::fromLatin1(kNotCharged), context.chargedHold);
+        }
+        else if (endRow && context.endReason == QLatin1String("TEARDOWN_TIMEOUT")) {
+            money = QStringLiteral("You were charged for the minutes you used.");
+        }
+        else {
+            money = chargedSentence(context.chargedText);
+        }
+    }
+    if (kind == ErrorCardKind::HoldOver && context.endedByFault && context.endedByFaultPaid) {
+        money = QStringLiteral("You were not charged after the fault showed.");
+    }
+
+    // A session that ended with the PC still held: Resume is the way on.
+    QString hold;
+    if (endRow && context.heldPc) {
+        hold = QStringLiteral("Your PC is on hold.");
+        if (context.heldPaid && money != QLatin1String(kHoldingUses)) {
+            hold += QLatin1Char(' ') + QString::fromLatin1(kHoldingUses);
+        }
+        action.clear();
+        primary = QStringLiteral("resume");
+        secondary = QStringLiteral("home");
+    }
+
+    if (context.overLimit) {
+        money = overLimitWording(money);
+        action = overLimitSentence(reference);
+        primary = QStringLiteral("support");
+        secondary = QStringLiteral("home");
+    }
+
+    QVariantMap card;
+    card.insert(QStringLiteral("title"), QString::fromLatin1(words.title));
+    card.insert(QStringLiteral("stage"),
+                context.stage.isEmpty() ? QString()
+                                        : QStringLiteral("Stopped at: %1").arg(context.stage));
+    card.insert(QStringLiteral("money"), money);
+    card.insert(QStringLiteral("hold"), hold);
+    card.insert(QStringLiteral("action"), action);
+    card.insert(QStringLiteral("engineText"), failure.verbatim ? failure.error : QString());
+    card.insert(QStringLiteral("reference"), reference);
+    // The time stands in for a reference, so that an operator can still find the session.
+    card.insert(QStringLiteral("time"), reference.isEmpty() ? context.timeText : QString());
+    card.insert(QStringLiteral("primary"), primary);
+    card.insert(QStringLiteral("secondary"), secondary);
+    return card;
+}
+
+EndingPlace endingPlace(const QString& endReason, bool connectionLost)
+{
+    if (endReason == QLatin1String("CUSTOMER_ENDED")) {
+        return connectionLost ? EndingPlace::Card : EndingPlace::Line;
+    }
+    if (endReason == QLatin1String("BALANCE_EXHAUSTED")
+        || endReason == QLatin1String("WALLET_EMPTY")
+        || endReason == QLatin1String("OPERATOR_FORCED")
+        || endReason == QLatin1String("REPLACED_BY_PLAY")
+        || endReason == QLatin1String("OPERATOR_REMOVED_WAIT")) {
+        return EndingPlace::Line;
+    }
+    if (endReason == QLatin1String("SEAT_HELD") || endReason == QLatin1String("SESSION_LOST")
+        || endReason == QLatin1String("LEASE_GUARD_LOST")) {
+        return EndingPlace::Nothing;
+    }
+    return EndingPlace::Card;
+}
+
+QString lastSessionText(const QString& endReason, int minutes, const QString& chargedText,
+                        bool cancelled, bool costShown, bool chargedHold)
+{
+    const QString charge =
+        minutes > 0 ? chargedSentence(chargedText) : QString::fromLatin1(kNotCharged);
+
+    QString text;
+    if (endReason == QLatin1String("CUSTOMER_ENDED")) {
+        if (!cancelled) {
+            text = QStringLiteral("The session ended. Your unused minutes are still yours.");
+        }
+        else if (minutes > 0 || costShown) {
+            // The server may waive a cost that was shown, so no amount is claimed.
+            text = QStringLiteral("Cancelled. Any charge is in your credit history.");
+        }
+        else {
+            text = QStringLiteral("Cancelled. ") + charge;
+        }
+    }
+    else if (endReason == QLatin1String("BALANCE_EXHAUSTED")
+             || endReason == QLatin1String("WALLET_EMPTY")) {
+        text = QStringLiteral("Your balance ran out, so top up to play again.");
+    }
+    else if (endReason == QLatin1String("OPERATOR_FORCED")) {
+        text = QStringLiteral("Support ended this session. ") + charge;
+    }
+    else if (endReason == QLatin1String("REPLACED_BY_PLAY")) {
+        if (minutes > 0) {
+            text = QStringLiteral("Your new Play ended this session. ") + charge;
+        }
+    }
+    else if (endReason == QLatin1String("OPERATOR_REMOVED_WAIT")) {
+        text = QStringLiteral("Our team cancelled your request for a PC. ") + charge;
+    }
+    return chargedHoldWording(text, chargedHold);
+}

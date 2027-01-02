@@ -302,6 +302,7 @@ bool SessionInfo::parse(const QJsonObject& body, SessionInfo* out)
     }
     // 06-07: `toBool` reads a string or a number as false, so only a JSON `true` sets it.
     info.returnOverLimit = body.value(QStringLiteral("return_over_limit")).toBool(false);
+    info.twoConnections = body.value(QStringLiteral("two_connections")).toBool(false);
     // ADR-0203 AD-8: `seat_hold` is the seat this session keeps - an object with `minutes` (one of
     // 10/30/60, or null under `no_limit`) and `billing_from` (the press, or null for a queue start
     // that bills from READY). Absent, null or a non-object means no hold.

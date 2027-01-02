@@ -166,3 +166,75 @@ struct EndEvidence
 /// or cleanup evidence cannot replace it); `cancelled` when no stream started and nothing failed;
 /// otherwise `unknown`.
 QString deriveEndPresentation(const EndEvidence& evidence);
+
+// ---------------------------------------------------------------------------
+// The one table of error cards: plan 10-05, `10-UI-SPEC.md` section 3 and S6's last-session box.
+// Every word of a card and of a last-session line is written in `error_map.cpp` and nowhere else.
+// ---------------------------------------------------------------------------
+
+/// The rows of the first table of section 3, E1 to E9, in its order.
+enum class ErrorCardKind
+{
+    Unreachable,          ///< E1
+    Server,               ///< E2
+    Account,              ///< E3
+    SaveSignIn,           ///< E4
+    SignInUnfinished,     ///< E4b
+    StageFailed,          ///< E5a
+    EngineText,           ///< E5b
+    StartRig,             ///< E5c
+    StartConnection,      ///< E5d
+    StartTwoConnections,  ///< E5f
+    Refused,              ///< E6
+    HoldOver,             ///< E7a
+    ResumeBalance,        ///< E7b
+    ResumeFailed,         ///< E7c
+    SignUpUnfinished,     ///< E8
+    SessionEnded,         ///< E9, one card per end reason
+};
+
+/// What the client knows when it builds a card. `chargedText` and `timeText` are ready texts.
+struct ErrorCardContext
+{
+    bool signedIn = false;
+    /// The attempt went back to a paid hold.
+    bool chargedHold = false;
+    /// A return whose time was not given back, past the limit of returns without proof.
+    bool overLimit = false;
+    bool heldPc = false;
+    bool heldPaid = false;
+    bool endedByFault = false;
+    bool endedByFaultPaid = false;
+    /// The server has said what the session cost. Without it a card has no money line.
+    bool chargeKnown = false;
+    int minutesCharged = 0;
+    QString chargedText;
+    QString timeText;
+    /// The name of the step a start stopped at; empty when no start failed.
+    QString stage;
+    QString endReason;
+    bool connectionLost = false;
+};
+
+/// The card for `kind`. Keys, each always present and empty when that part is not drawn: `title`,
+/// `stage`, `money`, `hold`, `action`, `engineText`, `reference`, `time`, `primary`, `secondary`.
+/// `primary` and `secondary` name a button: `retry`, `home`, `sign_in`, `sign_out`, `support`,
+/// `resume`, `top_up`, `website`. All texts are plain text.
+QVariantMap errorCard(ErrorCardKind kind, const SeatHubFailure& failure,
+                      const ErrorCardContext& context);
+
+/// Where an ended session is told: on a card, in Home's last-session line, or nowhere.
+enum class EndingPlace
+{
+    Card,
+    Line,
+    Nothing,
+};
+
+EndingPlace endingPlace(const QString& endReason, bool connectionLost);
+
+/// S6's last-session sentence for an ending whose place is `Line`; empty when there is none.
+/// `cancelled` is `deriveEndPresentation` giving `cancelled`; `costShown`, that a window showed the
+/// customer what the cancel costs.
+QString lastSessionText(const QString& endReason, int minutes, const QString& chargedText,
+                        bool cancelled, bool costShown, bool chargedHold);

@@ -30,6 +30,11 @@ QString jordanDateTimeText(const QDateTime& instant)
                                  QStringLiteral("ddd d MMM, HH:mm"));
 }
 
+QString jordanMomentText(const QDateTime& instant)
+{
+    return jordanDateTimeText(instant);
+}
+
 QString jordanDateTimeText(const QString& rfc3339)
 {
     if (rfc3339.isEmpty()) {

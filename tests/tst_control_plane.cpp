@@ -2266,6 +2266,25 @@ private slots:
         QCOMPARE(parsed(QJsonValue(QJsonObject())), QStringLiteral("unknown"));
     }
 
+    // 10-05 (D-13): `Session.two_connections` is optional; only a JSON `true` says it.
+    void twoConnectionsIsTrueOnlyForTrue()
+    {
+        auto parsed = [](const QJsonValue& value) {
+            QJsonObject body;
+            body.insert(QStringLiteral("id"), QStringLiteral("abcdef"));
+            if (!value.isUndefined()) {
+                body.insert(QStringLiteral("two_connections"), value);
+            }
+            SessionInfo info;
+            return SessionInfo::parse(body, &info) && info.twoConnections;
+        };
+        QVERIFY(parsed(QJsonValue(true)));
+        QVERIFY(!parsed(QJsonValue(false)));
+        QVERIFY(!parsed(QJsonValue(QJsonValue::Undefined)));
+        QVERIFY(!parsed(QJsonValue(QJsonValue::Null)));
+        QVERIFY(!parsed(QJsonValue(QStringLiteral("true"))));
+    }
+
     // 08-04 T1: a Play refused by the customer's own recent cancels is the ordinary 409 envelope
     // with the typed `PLAY_COOLDOWN` in `failure`, how long in `retry_after_seconds`, and the
     // server's own sentence in `error` (`app/errors.py:126-128`, `api/customer.py`, ADR-0203

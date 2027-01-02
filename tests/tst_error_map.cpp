@@ -109,6 +109,14 @@ private slots:
     // T062 / ADR-0104: the firewall sentence needs a conclusive failed port test.
     void engineStageMessage_firewallSentenceOnlyForAConclusiveFailure();
     void mapPortTestFailure_honoursItsArgument();
+
+    // 10-05: the one table of error cards and of Home's last-session lines.
+    void everyCardSaysTheContractsWords();
+    void aPaidHoldNeverReadsNotCharged();
+    void aCardWithAHeldPcOffersResume();
+    void aCardWithoutAReferenceCarriesTheTime();
+    void aRowWithoutBilledMinutesIsNotCharged();
+    void everyEndReasonHasItsPlace();
 };
 
 void TstErrorMap::initTestCase()
@@ -625,6 +633,406 @@ void TstErrorMap::mapPortTestFailure_honoursItsArgument()
     QVERIFY(inconclusive.diagnostic.contains(QStringLiteral("inconclusive")));
     QVERIFY(failed.diagnostic != clean.diagnostic);
     QVERIFY(clean.diagnostic != inconclusive.diagnostic);
+}
+
+// ---------------------------------------------------------------------------
+// 10-05: the contract's section 3 and S6, word for word.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const char* kNotCharged = "You were not charged.";
+const char* kHoldingUses = "Holding this PC uses your minutes.";
+const char* kCharged12 = "You were charged for 12 min.";
+
+// A signed-in customer whose session cost nothing, as the server said it.
+ErrorCardContext freeContext(const QString& endReason = QString())
+{
+    ErrorCardContext context;
+    context.signedIn = true;
+    context.chargeKnown = true;
+    context.chargedText = QStringLiteral("0 min");
+    context.timeText = QStringLiteral("Fri 1 Jan, 05:41");
+    context.endReason = endReason;
+    context.connectionLost = endReason == QLatin1String("CUSTOMER_ENDED");
+    return context;
+}
+
+// The same, with 12 minutes billed.
+ErrorCardContext billedContext(const QString& endReason = QString())
+{
+    ErrorCardContext context = freeContext(endReason);
+    context.minutesCharged = 12;
+    context.chargedText = QStringLiteral("12 min");
+    return context;
+}
+
+QString part(const QVariantMap& card, const char* key)
+{
+    return card.value(QString::fromLatin1(key)).toString();
+}
+
+// `title|stage|money|action|hold|primary|secondary`, so that a failed check shows the whole card.
+QString shape(const QVariantMap& card)
+{
+    return QStringList{ part(card, "title"),  part(card, "stage"),   part(card, "money"),
+                        part(card, "action"), part(card, "hold"),    part(card, "primary"),
+                        part(card, "secondary") }
+        .join(QLatin1Char('|'));
+}
+
+QString cardShape(ErrorCardKind kind, const ErrorCardContext& context,
+                  const SeatHubFailure& failure = SeatHubFailure::generic())
+{
+    return shape(errorCard(kind, failure, context));
+}
+
+SeatHubFailure refusal(const char* reason)
+{
+    return SeatHubFailure::api(412, QStringLiteral("The server's sentence."),
+                               QStringLiteral("SH-4F7KQ2"),
+                               QStringLiteral("session_refused.") + QLatin1String(reason));
+}
+
+} // namespace
+
+void TstErrorMap::everyCardSaysTheContractsWords()
+{
+    ErrorCardContext plain = freeContext();
+    plain.chargeKnown = false;
+    const SeatHubFailure referenced = SeatHubFailure::api(
+        500, QStringLiteral("The server's sentence."), QStringLiteral("SH-4F7KQ2"));
+
+    QCOMPARE(errorCard(ErrorCardKind::Server, referenced, plain).keys(),
+             (QStringList{ "action", "engineText", "hold", "money", "primary", "reference",
+                           "secondary", "stage", "time", "title" }));
+
+    // E1 to E4b.
+    QCOMPARE(cardShape(ErrorCardKind::Unreachable, plain),
+             QStringLiteral("We couldn't reach RentaPC.|||Check your internet, then try again.||retry|home"));
+    ErrorCardContext signedOut = plain;
+    signedOut.signedIn = false;
+    QCOMPARE(cardShape(ErrorCardKind::Unreachable, signedOut),
+             QStringLiteral("We couldn't reach RentaPC.|||Check your internet, then try again.||retry|sign_in"));
+    QCOMPARE(cardShape(ErrorCardKind::Server, plain, referenced),
+             QStringLiteral("That didn't work|||Something went wrong on our side. Try again, and send "
+                            "support this reference if it keeps happening.||retry|home"));
+    QCOMPARE(cardShape(ErrorCardKind::Server, plain),
+             QStringLiteral("That didn't work|||Something went wrong on our side. Try again, and "
+                            "contact support if it keeps happening.||retry|home"));
+    QCOMPARE(cardShape(ErrorCardKind::Account, plain, referenced),
+             QStringLiteral("That didn't work|||Something went wrong on our side while reaching your "
+                            "account.||retry|home"));
+    QCOMPARE(cardShape(ErrorCardKind::SaveSignIn, signedOut),
+             QStringLiteral("Your computer wouldn't save your sign-in.|||Restart your computer, then "
+                            "sign in again.||retry|sign_in"));
+    QCOMPARE(cardShape(ErrorCardKind::SignInUnfinished, signedOut),
+             QStringLiteral("Sign-in didn't finish.|||Try signing in again.||sign_in|"));
+
+    // E5a to E5f.
+    ErrorCardContext start = freeContext(QStringLiteral("CONNECT_FAILED"));
+    start.stage = QStringLiteral("Preparing the stream");
+    QCOMPARE(cardShape(ErrorCardKind::StageFailed, start),
+             QStringLiteral("The stream didn't start.|Stopped at: Preparing the stream|You were not "
+                            "charged.|Try again.||retry|home"));
+    const QString moonlight = QStringLiteral("Starting RTSP handshake failed: Error 10060");
+    const QVariantMap engine =
+        errorCard(ErrorCardKind::EngineText, engineTextFailure(moonlight), start);
+    QCOMPARE(shape(engine),
+             QStringLiteral("The stream didn't start.|Stopped at: Preparing the stream|You were not "
+                            "charged.|Check that your firewall lets RentaPC through, then try "
+                            "again.||retry|home"));
+    QCOMPARE(part(engine, "engineText"), moonlight);
+    // A sentence of ours is never shown as Moonlight's.
+    QCOMPARE(part(errorCard(ErrorCardKind::StageFailed, SeatHubFailure::generic(), start),
+                  "engineText"),
+             QString());
+
+    const ErrorCardContext blamed = freeContext(QStringLiteral("CONNECT_FAILED"));
+    QCOMPARE(cardShape(ErrorCardKind::StartRig, blamed),
+             QStringLiteral("The PC had a problem, so the stream didn't start.||You were not "
+                            "charged.|Try again.||retry|home"));
+    QCOMPARE(cardShape(ErrorCardKind::StartConnection, blamed),
+             QStringLiteral("Your connection couldn't reach the PC.||You were not charged.|Check your "
+                            "internet, then try again.||retry|home"));
+    QCOMPARE(cardShape(ErrorCardKind::StartTwoConnections, blamed),
+             QStringLiteral("Your internet is using two connections, so the stream couldn't "
+                            "start.||You were not charged.|Turn off any VPN or use only one network, "
+                            "then try again.||retry|home"));
+
+    // E6.
+    QCOMPARE(cardShape(ErrorCardKind::Refused, freeContext(), refusal("no_external_path")),
+             QStringLiteral("We didn't start your session.||You were not charged.|Check your internet, "
+                            "then try again.||retry|home"));
+    for (const char* reason : { "port_unverified", "host_unknown", "no_lease" }) {
+        QCOMPARE(cardShape(ErrorCardKind::Refused, freeContext(), refusal(reason)),
+                 QStringLiteral("We didn't start your session.||You were not charged.|Try "
+                                "again.||retry|home"));
+    }
+
+    // E7a to E8.
+    QCOMPARE(cardShape(ErrorCardKind::HoldOver, plain),
+             QStringLiteral("This hold has ended.|||Press Play to start again.||home|"));
+    ErrorCardContext faulted = plain;
+    faulted.endedByFault = true;
+    QCOMPARE(cardShape(ErrorCardKind::HoldOver, faulted),
+             QStringLiteral("We had to end your hold because of a fault on our side.|||Press Play to "
+                            "start again.||home|"));
+    faulted.endedByFaultPaid = true;
+    QCOMPARE(cardShape(ErrorCardKind::HoldOver, faulted),
+             QStringLiteral("We had to end your hold because of a fault on our side.||You were not "
+                            "charged after the fault showed.|Press Play to start again.||home|"));
+    QCOMPARE(cardShape(ErrorCardKind::ResumeBalance, plain),
+             QStringLiteral("You don't have enough minutes to resume.|||Top up, then "
+                            "resume.||top_up|home"));
+    QCOMPARE(cardShape(ErrorCardKind::ResumeFailed, plain),
+             QStringLiteral("We couldn't resume this PC.|||Try again in a moment.||retry|home"));
+    QCOMPARE(cardShape(ErrorCardKind::SignUpUnfinished, plain),
+             QStringLiteral("Your sign-up isn't finished.|||Finish signing up on rentapc.online to "
+                            "open your account.||website|sign_out"));
+
+    // A return whose time was not given back: never "not charged", and support is the way on.
+    ErrorCardContext over = freeContext(QStringLiteral("CONNECT_FAILED"));
+    over.overLimit = true;
+    const QString kept = QStringLiteral(
+        "Your time on this PC kept running during this try, and we did not give it back "
+        "automatically. If the fault was ours, we will give back the time or minutes it cost you. ");
+    QCOMPARE(cardShape(ErrorCardKind::StartRig, over, referenced),
+             QStringLiteral("The PC had a problem, so the stream didn't start.|||") + kept
+                 + QStringLiteral("Contact support and send us the reference SH-4F7KQ2.||support|home"));
+    QCOMPARE(cardShape(ErrorCardKind::StartRig, over),
+             QStringLiteral("The PC had a problem, so the stream didn't start.|||") + kept
+                 + QStringLiteral("Contact support.||support|home"));
+
+    // E9, one row per end reason.
+    struct Row
+    {
+        const char* endReason;
+        bool billed;
+        const char* expected;
+    };
+    const Row rows[] = {
+        { "CUSTOMER_ENDED", true,
+          "The connection to your PC was lost.||You were charged for 12 min.|Check your internet, "
+          "then try again.||retry|home" },
+        { "CONNECT_TIMEOUT", false,
+          "You didn't start streaming in time, so the session was released.||You were not "
+          "charged.|Try again.||retry|home" },
+        { "HOST_LOST", true,
+          "We lost contact with the PC.||You were charged for 12 min.|Try again to get another "
+          "one.||retry|home" },
+        { "CLIENT_SILENT", true,
+          "We lost contact with your app, so the session ended.||You were charged for 12 "
+          "min.|Check your internet, then try again.||retry|home" },
+        { "CLIENT_ABSENT", false,
+          "We lost contact with your app before the stream started.||You were not charged.|Check "
+          "your internet, then try again.||retry|home" },
+        { "READINESS_TIMEOUT", false,
+          "This PC didn't come back in time.||You were not charged.|Try again.||retry|home" },
+        { "MODE_BOOT_TIMEOUT", false,
+          "This PC didn't come back in time.||You were not charged.|Try again.||retry|home" },
+        { "GRACE_EXPIRED", true,
+          "The connection didn't come back, so the session ended.||You were charged for 12 "
+          "min.|Check your internet, then try again.||retry|home" },
+        { "RECONNECT_LIMIT", true,
+          "The connection didn't come back, so the session ended.||You were charged for 12 "
+          "min.|Check your internet, then try again.||retry|home" },
+        { "OWNER_RESERVATION", true,
+          "The PC's owner needed it back.||You were charged for 12 min.|Try again to get another "
+          "one.||retry|home" },
+        { "TEARDOWN_TIMEOUT", true,
+          "Your session didn't close cleanly, but it has ended.||You were charged for the minutes "
+          "you used.|Try again when you're ready.||retry|home" },
+        { "RIG_RESET_FAILED", false,
+          "Your PC had a problem, and no other free PC is available.||You were not charged.|Contact "
+          "support.||support|home" },
+        { "STARTUP_UNAVAILABLE", false,
+          "We can't start a PC right now.||You were not charged.|Try again later.||retry|home" },
+    };
+    for (const Row& row : rows) {
+        const QString reason = QString::fromLatin1(row.endReason);
+        QCOMPARE(cardShape(ErrorCardKind::SessionEnded,
+                           row.billed ? billedContext(reason) : freeContext(reason)),
+                 QString::fromLatin1(row.expected));
+    }
+
+    // No money line until the server has said what the session cost.
+    ErrorCardContext unknown = billedContext(QStringLiteral("HOST_LOST"));
+    unknown.chargeKnown = false;
+    QCOMPARE(part(errorCard(ErrorCardKind::SessionEnded, SeatHubFailure::generic(), unknown), "money"),
+             QString());
+}
+
+void TstErrorMap::aPaidHoldNeverReadsNotCharged()
+{
+    struct Case
+    {
+        ErrorCardKind kind;
+        const char* endReason;
+        bool heldPaid;
+    };
+    const Case cases[] = {
+        { ErrorCardKind::StageFailed, "CONNECT_FAILED", false },
+        { ErrorCardKind::Refused, "", false },
+        { ErrorCardKind::SessionEnded, "CONNECT_TIMEOUT", false },
+        // The held PC's own line must not say the same sentence a second time.
+        { ErrorCardKind::SessionEnded, "CONNECT_TIMEOUT", true },
+    };
+    for (const Case& item : cases) {
+        ErrorCardContext context = freeContext(QString::fromLatin1(item.endReason));
+        context.chargedHold = true;
+        context.heldPc = item.heldPaid;
+        context.heldPaid = item.heldPaid;
+        const QVariantMap card = errorCard(item.kind, SeatHubFailure::generic(), context);
+        QCOMPARE(part(card, "money"), QString::fromLatin1(kHoldingUses));
+        const QString all = shape(card);
+        QCOMPARE(all.count(QString::fromLatin1(kHoldingUses)), 1);
+        QVERIFY(!all.contains(QString::fromLatin1(kNotCharged)));
+    }
+
+    QCOMPARE(lastSessionText(QStringLiteral("CUSTOMER_ENDED"), 0, QStringLiteral("0 min"), true,
+                             false, true),
+             QStringLiteral("Cancelled. Holding this PC uses your minutes."));
+}
+
+void TstErrorMap::aCardWithAHeldPcOffersResume()
+{
+    ErrorCardContext context = billedContext(QStringLiteral("HOST_LOST"));
+    QCOMPARE(part(errorCard(ErrorCardKind::SessionEnded, SeatHubFailure::generic(), context), "hold"),
+             QString());
+
+    context.heldPc = true;
+    QVariantMap card = errorCard(ErrorCardKind::SessionEnded, SeatHubFailure::generic(), context);
+    QCOMPARE(part(card, "hold"), QStringLiteral("Your PC is on hold."));
+    QCOMPARE(part(card, "primary"), QStringLiteral("resume"));
+    QCOMPARE(part(card, "secondary"), QStringLiteral("home"));
+    QCOMPARE(part(card, "action"), QString());
+    QCOMPARE(part(card, "money"), QString::fromLatin1(kCharged12));
+
+    context.heldPaid = true;
+    card = errorCard(ErrorCardKind::SessionEnded, SeatHubFailure::generic(), context);
+    QCOMPARE(part(card, "hold"),
+             QStringLiteral("Your PC is on hold. Holding this PC uses your minutes."));
+}
+
+void TstErrorMap::aCardWithoutAReferenceCarriesTheTime()
+{
+    const ErrorCardContext context = freeContext();
+    const QString time = QStringLiteral("Fri 1 Jan, 05:41");
+
+    QVariantMap card = errorCard(ErrorCardKind::Server,
+                                 SeatHubFailure::api(500, QStringLiteral("x"),
+                                                     QStringLiteral("SH-4F7KQ2")),
+                                 context);
+    QCOMPARE(part(card, "reference"), QStringLiteral("SH-4F7KQ2"));
+    QCOMPARE(part(card, "time"), QString());
+
+    card = errorCard(ErrorCardKind::Server, SeatHubFailure::generic(), context);
+    QCOMPARE(part(card, "reference"), QString());
+    QCOMPARE(part(card, "time"), time);
+
+    // Anything that is not the server's reference is no reference.
+    SeatHubFailure wrong = SeatHubFailure::generic();
+    wrong.reference = QStringLiteral("INTERNAL_ERROR");
+    card = errorCard(ErrorCardKind::Server, wrong, context);
+    QCOMPARE(part(card, "reference"), QString());
+    QCOMPARE(part(card, "time"), time);
+}
+
+void TstErrorMap::aRowWithoutBilledMinutesIsNotCharged()
+{
+    const QString notCharged = QString::fromLatin1(kNotCharged);
+    const QString holding = QString::fromLatin1(kHoldingUses);
+
+    // The rows marked Charged, with nothing billed.
+    for (const char* reason : { "CUSTOMER_ENDED", "HOST_LOST", "CLIENT_SILENT", "GRACE_EXPIRED",
+                                "RECONNECT_LIMIT", "OWNER_RESERVATION", "TEARDOWN_TIMEOUT" }) {
+        ErrorCardContext context = freeContext(QString::fromLatin1(reason));
+        QCOMPARE(part(errorCard(ErrorCardKind::SessionEnded, SeatHubFailure::generic(), context),
+                      "money"),
+                 notCharged);
+        context.chargedHold = true;
+        QCOMPARE(part(errorCard(ErrorCardKind::SessionEnded, SeatHubFailure::generic(), context),
+                      "money"),
+                 holding);
+    }
+
+    const QString none = QStringLiteral("0 min");
+    const QString twelve = QStringLiteral("12 min");
+    auto line = [](const char* reason, int minutes, const QString& text, bool cancelled = false,
+                   bool costShown = false) {
+        return lastSessionText(QString::fromLatin1(reason), minutes, text, cancelled, costShown, false);
+    };
+    QCOMPARE(line("OPERATOR_FORCED", 0, none),
+             QStringLiteral("Support ended this session. You were not charged."));
+    QCOMPARE(line("OPERATOR_FORCED", 12, twelve),
+             QStringLiteral("Support ended this session. You were charged for 12 min."));
+    QCOMPARE(line("REPLACED_BY_PLAY", 0, none), QString());
+    QCOMPARE(line("REPLACED_BY_PLAY", 12, twelve),
+             QStringLiteral("Your new Play ended this session. You were charged for 12 min."));
+
+    // The other way round: a row that says not charged, with 12 minutes billed.
+    for (ErrorCardKind kind : { ErrorCardKind::StageFailed, ErrorCardKind::EngineText,
+                                ErrorCardKind::StartRig, ErrorCardKind::StartConnection,
+                                ErrorCardKind::StartTwoConnections, ErrorCardKind::Refused }) {
+        QCOMPARE(part(errorCard(kind, SeatHubFailure::generic(), billedContext()), "money"),
+                 QString::fromLatin1(kCharged12));
+    }
+    for (const char* reason : { "CONNECT_TIMEOUT", "CLIENT_ABSENT", "READINESS_TIMEOUT",
+                                "MODE_BOOT_TIMEOUT", "RIG_RESET_FAILED", "STARTUP_UNAVAILABLE" }) {
+        QCOMPARE(part(errorCard(ErrorCardKind::SessionEnded, SeatHubFailure::generic(),
+                                billedContext(QString::fromLatin1(reason))),
+                      "money"),
+                 QString::fromLatin1(kCharged12));
+    }
+    QCOMPARE(line("OPERATOR_REMOVED_WAIT", 0, none),
+             QStringLiteral("Our team cancelled your request for a PC. You were not charged."));
+    QCOMPARE(line("OPERATOR_REMOVED_WAIT", 12, twelve),
+             QStringLiteral("Our team cancelled your request for a PC. You were charged for 12 min."));
+
+    const QString anyCharge = QStringLiteral("Cancelled. Any charge is in your credit history.");
+    QCOMPARE(line("CUSTOMER_ENDED", 12, twelve, true, false), anyCharge);
+    QCOMPARE(line("CUSTOMER_ENDED", 0, none, true, true), anyCharge);
+    QCOMPARE(line("CUSTOMER_ENDED", 0, none, true, false),
+             QStringLiteral("Cancelled. You were not charged."));
+
+    QCOMPARE(line("CUSTOMER_ENDED", 12, twelve),
+             QStringLiteral("The session ended. Your unused minutes are still yours."));
+    for (const char* reason : { "BALANCE_EXHAUSTED", "WALLET_EMPTY" }) {
+        QCOMPARE(line(reason, 12, twelve),
+                 QStringLiteral("Your balance ran out, so top up to play again."));
+    }
+}
+
+void TstErrorMap::everyEndReasonHasItsPlace()
+{
+    const auto place = [](const char* reason, bool lost = false) {
+        return static_cast<int>(endingPlace(QString::fromLatin1(reason), lost));
+    };
+    const int card = static_cast<int>(EndingPlace::Card);
+    const int line = static_cast<int>(EndingPlace::Line);
+    const int nothing = static_cast<int>(EndingPlace::Nothing);
+
+    QCOMPARE(place("CUSTOMER_ENDED", true), card);
+    for (const char* reason : { "CONNECT_FAILED", "CONNECT_TIMEOUT", "HOST_LOST", "CLIENT_SILENT",
+                                "CLIENT_ABSENT", "READINESS_TIMEOUT", "MODE_BOOT_TIMEOUT",
+                                "GRACE_EXPIRED", "RECONNECT_LIMIT", "OWNER_RESERVATION",
+                                "TEARDOWN_TIMEOUT", "RIG_RESET_FAILED", "STARTUP_UNAVAILABLE",
+                                "NOT_A_REASON" }) {
+        QVERIFY2(place(reason) == card, reason);
+    }
+    for (const char* reason : { "CUSTOMER_ENDED", "BALANCE_EXHAUSTED", "WALLET_EMPTY",
+                                "OPERATOR_FORCED", "REPLACED_BY_PLAY", "OPERATOR_REMOVED_WAIT" }) {
+        QVERIFY2(place(reason) == line, reason);
+    }
+    for (const char* reason : { "SEAT_HELD", "SESSION_LOST", "LEASE_GUARD_LOST" }) {
+        QVERIFY2(place(reason) == nothing, reason);
+    }
+
+    // A reason nobody knows has the card of E2.
+    const ErrorCardContext context = freeContext(QStringLiteral("NOT_A_REASON"));
+    QCOMPARE(cardShape(ErrorCardKind::SessionEnded, context),
+             cardShape(ErrorCardKind::Server, context));
 }
 
 QTEST_MAIN(TstErrorMap)
