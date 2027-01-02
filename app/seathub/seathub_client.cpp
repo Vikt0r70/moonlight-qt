@@ -3629,7 +3629,8 @@ void SeatHubClient::raiseConnectFailure(const SeatHubFailure& failure, const QSt
     }
 
     // 06-07: `You were not charged.` is untrue for a return that got no time back.
-    if (m_returnOverLimit && !failure.verbatim) {
+    // Nor can a return claim it before the server has said how the rental ended.
+    if ((m_returnOverLimit || (m_connectingFromHold && endReason.isEmpty())) && !failure.verbatim) {
         shown.error = overLimitWording(shown.error);
         reasonText = overLimitWording(reasonText);
     }
@@ -4435,6 +4436,10 @@ void SeatHubClient::endWithoutAnswer(KeptPcAfterEnd keptPc)
     m_cancelStopRequested = false;
     m_endDelivery = EndDelivery::Legacy;
     interrupt();
+    // With no engine that put Home on "ready", though the End is still on its way.
+    if (!m_streamStarted) {
+        updateHomeStatusForEndOutbox();
+    }
 }
 
 void SeatHubClient::stopWalkAway()
