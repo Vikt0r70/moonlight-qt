@@ -21992,6 +21992,338 @@ private slots:
         endByTimeWithTheFirstEngine(false);
     }
 
+    // ---- 06-07 Task 1c: nobody who walked away pays for a kept PC --------------------------------
+
+    /// The account as it reads once the server kept the PC after an End. An empty `holdId` is an
+    /// account with no hold; an empty `expiresAt` or `at` leaves that field out.
+    static QByteArray keptPcAccountBody(
+        const QString& holdId, const QString& kind,
+        const QString& expiresAt = QStringLiteral("2027-01-02T00:05:00Z"),
+        const QString& at = QStringLiteral("2027-01-02T00:00:00Z"))
+    {
+        QJsonObject account{{QStringLiteral("wallet"),
+                             QJsonObject{{QStringLiteral("balance_minutes"), 90}}},
+                            {QStringLiteral("live_session_id"), QString()},
+                            {QStringLiteral("open_topup_notice"), QJsonValue()},
+                            {QStringLiteral("signup_stage"), QStringLiteral("complete")}};
+        if (!holdId.isEmpty()) {
+            QJsonObject hold{{QStringLiteral("hold_id"), holdId},
+                             {QStringLiteral("kind"), kind},
+                             {QStringLiteral("paused"), false}};
+            if (!expiresAt.isEmpty()) {
+                hold.insert(QStringLiteral("expires_at"), expiresAt);
+            }
+            account.insert(QStringLiteral("return_hold"), hold);
+        }
+        QJsonObject body{{QStringLiteral("topic"), QStringLiteral("account:acc-1")},
+                         {QStringLiteral("account"), account}};
+        if (!at.isEmpty()) {
+            body.insert(QStringLiteral("at"), at);
+        }
+        return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    }
+
+    int holdEnds(const QString& holdId) const
+    {
+        return m_fake->requestPaths().count(QStringLiteral("/api/holds/%1/end").arg(holdId));
+    }
+
+    /// The End asked between two starts is refused because the rental is ACTIVE, `first` was the
+    /// answer to it, and the second question is left open.
+    bool leaveTheSecondQuestionOpen(SeatHubClient& client, ReconnectRig& rig,
+                                    const EndChoiceAnswer& first)
+    {
+        client.setEndQuestionAnswerMs(200);
+        seathub::g_endChoiceOpen = false;
+        seathub::g_endChoiceNumber = 0;
+        reachTheGap(client, rig, false);
+        if (QTest::currentTestFailed()) {
+            return false;
+        }
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        answerTerminalOnceTheEndIsAccepted(client);
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("ACTIVE"));
+        m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                               QStringLiteral("SH-4K2XQ1")));
+        m_fake->answerEnd(200);
+        const int questions = seathub::g_showEndChoiceCalls;
+        if (!client.requestEndChoice(nullptr) || !seathub::g_endChoiceAnswer) {
+            return false;
+        }
+        seathub::g_endChoiceOpen = false;
+        seathub::g_endChoiceAnswer(first);
+        seathub::g_endChoiceNumber = 1;
+        seathub::g_endChoiceOpen = true;
+        return waitWithEvents([&]() { return seathub::g_showEndChoiceCalls >= questions + 2; },
+                              5000);
+    }
+
+    /// The time ran out and the server accepted the End that followed.
+    bool waitForTheEndWithoutAnAnswer(SeatHubClient& client)
+    {
+        return waitWithEvents([&]() {
+            return client.appState() == QStringLiteral("home") && endRequests() >= 1;
+        }, 5000);
+    }
+
+    void aWalkAwayAfterCancelEndsTheKeptPc()
+    {
+        auto ended = [&](const char* kind) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            const bool open =
+                leaveTheSecondQuestionOpen(client, rig, EndChoiceAnswer{false, -1, false});
+            m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-9"),
+                                                              QString::fromLatin1(kind)));
+            m_fake->answerEndHold(409, holdBusyBody());
+            waitWithEvents([&]() { return holdEnds(QStringLiteral("h-9")) >= 1; }, 5000);
+            QTest::qWait(100);
+            const int afterBusy = holdEnds(QStringLiteral("h-9"));
+            const QByteArray sent = m_fake->bodyFor(QStringLiteral("/api/holds/h-9/end"));
+            // Home shows the kept PC, and the account stops listing it once it is ended.
+            ReturnHoldInfo listed;
+            listed.holdId = QStringLiteral("h-9");
+            client.setReturnHoldForTests(listed);
+            m_fake->answerAccountState(200, keptPcAccountBody(QString(), QString()));
+            m_fake->answerEndHold(204);
+            waitWithEvents([&]() { return holdEnds(QStringLiteral("h-9")) > afterBusy; }, 5000);
+            QTest::qWait(1500);
+            const int total = holdEnds(QStringLiteral("h-9"));
+            const bool homeDroppedIt = !client.hasReturnHold();
+            const QString state = client.appState();
+            const bool quiet = client.failure().isEmpty();
+            client.session()->attachSession(nullptr);
+            QVERIFY2(open, kind);
+            QCOMPARE(afterBusy, 1);
+            // The ordinary End hold, with no disclosure marker (the transport writes `{}` for none).
+            QCOMPARE(sent, QByteArrayLiteral("{}"));
+            QCOMPARE(total, 2);
+            QVERIFY2(homeDroppedIt, kind);
+            QCOMPARE(state, QStringLiteral("home"));
+            QVERIFY2(quiet, kind);
+        };
+        ended("charged");
+        QVERIFY2(!QTest::currentTestFailed(), "charged");
+        ended("free");
+        QVERIFY2(!QTest::currentTestFailed(), "free");
+
+        freshCaseStorage();
+        ReconnectRig rig;
+        SeatHubClient client;
+        const bool open =
+            leaveTheSecondQuestionOpen(client, rig, EndChoiceAnswer{true, 30, false});
+        m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-9"),
+                                                          QStringLiteral("charged")));
+        const bool over = waitForTheEndWithoutAnAnswer(client);
+        QTest::qWait(1500);
+        const int total = holdEnds(QStringLiteral("h-9"));
+        client.session()->attachSession(nullptr);
+        QVERIFY2(open, "Hold my seat");
+        QVERIFY2(over, "Hold my seat");
+        QCOMPARE(total, 0);
+    }
+
+    void aLateAcceptedEndStillEndsTheKeptPc()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        const bool open =
+            leaveTheSecondQuestionOpen(client, rig, EndChoiceAnswer{false, -1, false});
+        m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-9"),
+                                                          QStringLiteral("charged")));
+        m_fake->answerEndHold(204);
+        m_fake->queueEnd(503, holdBusyBody());
+        m_fake->answerEnd(200);
+        waitWithEvents([&]() { return endRequests() >= 2; }, 30000);
+        waitWithEvents([&]() { return holdEnds(QStringLiteral("h-9")) >= 1; }, 5000);
+        QTest::qWait(1500);
+        const int ends = endRequests();
+        const int total = holdEnds(QStringLiteral("h-9"));
+        client.session()->attachSession(nullptr);
+        QVERIFY(open);
+        QCOMPARE(ends, 2);
+        QCOMPARE(total, 1);
+    }
+
+    void anUnansweredFirstQuestionEndsOnlyAPaidKeptPc()
+    {
+        auto row = [&](const char* kind, int expected) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            client.setEndQuestionAnswerMs(200);
+            seathub::g_endChoiceNumber = 1;
+            reachTheGap(client, rig, false);
+            if (QTest::currentTestFailed()) {
+                client.session()->attachSession(nullptr);
+                return;
+            }
+            client.setReconnectJitterProvider([]() { return 0.0; });
+            answerTerminalOnceTheEndIsAccepted(client);
+            m_fake->answerEnd(200);
+            m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-9"),
+                                                              QString::fromLatin1(kind)));
+            m_fake->answerEndHold(204);
+            const bool over = waitForTheEndWithoutAnAnswer(client);
+            waitWithEvents([&]() { return holdEnds(QStringLiteral("h-9")) >= 1; },
+                           expected > 0 ? 5000 : 0);
+            QTest::qWait(1500);
+            const int total = holdEnds(QStringLiteral("h-9"));
+            client.session()->attachSession(nullptr);
+            QVERIFY2(over, kind);
+            QCOMPARE(total, expected);
+        };
+        row("charged", 1);
+        QVERIFY2(!QTest::currentTestFailed(), "charged");
+        row("free", 0);
+        QVERIFY2(!QTest::currentTestFailed(), "free");
+    }
+
+    void theWalkAwayKeepsToTheFirstHoldAndStops()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setWalkAwayWindowMs(2500);
+        const bool open =
+            leaveTheSecondQuestionOpen(client, rig, EndChoiceAnswer{false, -1, false});
+        m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-9"),
+                                                          QStringLiteral("charged")));
+        m_fake->answerEndHold(409, holdBusyBody());
+        waitWithEvents([&]() { return holdEnds(QStringLiteral("h-9")) >= 1; }, 5000);
+        QElapsedTimer sinceFirst;
+        sinceFirst.start();
+        m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-10"),
+                                                          QStringLiteral("charged")));
+        QTest::qWait(qMax(0, 3500 - int(sinceFirst.elapsed())));
+        const int early = holdEnds(QStringLiteral("h-9"));
+        QTest::qWait(qMax(0, 6500 - int(sinceFirst.elapsed())));
+        const int late = holdEnds(QStringLiteral("h-9"));
+        const int others = holdEnds(QStringLiteral("h-10"));
+        client.session()->attachSession(nullptr);
+        QVERIFY(open);
+        // With no jitter the sends are at 0 and 1000 ms; the next would be at 3000 ms, too late.
+        QCOMPARE(early, 2);
+        QCOMPARE(late, early);
+        QCOMPARE(others, 0);
+    }
+
+    void aHoldThatLastsLongerIsNeverEnded()
+    {
+        auto row = [&](const char* rowName, const QString& expiresAt, const QString& at,
+                       int expected) {
+            freshCaseStorage();
+            ReconnectRig rig;
+            SeatHubClient client;
+            const bool open =
+                leaveTheSecondQuestionOpen(client, rig, EndChoiceAnswer{false, -1, false});
+            m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-9"),
+                                                              QStringLiteral("charged"),
+                                                              expiresAt, at));
+            m_fake->answerEndHold(204);
+            const bool over = waitForTheEndWithoutAnAnswer(client);
+            waitWithEvents([&]() { return holdEnds(QStringLiteral("h-9")) >= 1; },
+                           expected > 0 ? 5000 : 0);
+            QTest::qWait(1500);
+            const int total = holdEnds(QStringLiteral("h-9"));
+            client.session()->attachSession(nullptr);
+            QVERIFY2(open, rowName);
+            QVERIFY2(over, rowName);
+            QCOMPARE(total, expected);
+        };
+        const QString at = QStringLiteral("2027-01-02T00:00:00Z");
+        const QString inFive = QStringLiteral("2027-01-02T00:05:00Z");
+        row("5 minutes", inFive, at, 1);
+        QVERIFY2(!QTest::currentTestFailed(), "5 minutes");
+        row("30 minutes", QStringLiteral("2027-01-02T00:30:00Z"), at, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "30 minutes");
+        row("no expires_at", QString(), at, 0);
+        QVERIFY2(!QTest::currentTestFailed(), "no expires_at");
+        row("no at", inFive, QString(), 0);
+        QVERIFY2(!QTest::currentTestFailed(), "no at");
+    }
+
+    void aReturnToTheKeptPcStopsTheWalkAway()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        const bool open =
+            leaveTheSecondQuestionOpen(client, rig, EndChoiceAnswer{false, -1, false});
+        m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-9"),
+                                                          QStringLiteral("charged")));
+        m_fake->answerEndHold(409, holdBusyBody());
+        waitWithEvents([&]() { return holdEnds(QStringLiteral("h-9")) >= 1; }, 5000);
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-9");
+        hold.kind = QStringLiteral("charged");
+        client.setReturnHoldForTests(hold);
+        m_fake->queueResume(201, resumedSessionBody(QStringLiteral("s-back"),
+                                                    QStringLiteral("h-9")));
+        client.resumeHold();
+        const int atThePress = holdEnds(QStringLiteral("h-9"));
+        const QString resume = QStringLiteral("/api/holds/h-9/resume");
+        waitWithEvents([&]() { return countPath(m_fake, resume) >= 1; }, 5000);
+        QTest::qWait(2500);
+        const int after = holdEnds(QStringLiteral("h-9"));
+        const int resumes = countPath(m_fake, resume);
+        client.session()->attachSession(nullptr);
+        QVERIFY(open);
+        QCOMPARE(atThePress, 1);
+        QCOMPARE(resumes, 1);
+        QCOMPARE(after, atThePress);
+    }
+
+    /// The time ran out while the first engine was still there. The customer can ask again before it
+    /// has closed, and a seat they then keep is theirs, however short.
+    void anAnswerGivenWhileTheEngineClosesStopsTheWalkAway()
+    {
+        ReconnectRig rig;
+        SeatHubClient client;
+        client.setEndQuestionAnswerMs(200);
+        client.setSecondStartWaitsMs(100, 30000);
+        beginConnectingStream(client, rig);
+        if (QTest::currentTestFailed()) {
+            client.session()->attachSession(nullptr);
+            return;
+        }
+        FakeEngineSession* first = rig.engine(0);
+        const QString end = QStringLiteral("/api/sessions/s-live/end");
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("READY"));
+        m_fake->queueEnd(409, playConflictBody(QStringLiteral("You already have a session running."),
+                                               QStringLiteral("SH-4K2XQ1")));
+        m_fake->answerEnd(200);
+        const bool asked = client.requestEndChoice(nullptr);
+        emit first->endChoiceAnswered(EndChoiceAnswer{false, -1, false});
+        seathub::g_endChoiceNumber = 1;
+        seathub::g_endChoiceOpen = true;
+        const bool askedAgain = waitWithEvents([&]() {
+            return first->endChoiceRequests + first->confirmedActiveRequests >= 2;
+        }, 5000);
+        // Three minutes of balance left: the kept seat is shorter than 5 minutes.
+        m_fake->answerAccountState(200, keptPcAccountBody(QStringLiteral("h-9"),
+                                                          QStringLiteral("charged"),
+                                                          QStringLiteral("2027-01-02T00:03:00Z")));
+        m_fake->answerEndHold(204);
+        const bool timeRanOut = waitWithEvents([&]() { return first->interrupts >= 1; }, 5000);
+        seathub::g_endChoiceOpen = false;
+        seathub::g_endChoiceNumber = 0;
+        const bool askedThird = client.requestEndChoice(nullptr);
+        emit first->endChoiceAnswered(EndChoiceAnswer{true, 10, true});
+        waitWithEvents([&]() { return countPath(m_fake, end) >= 1; }, 5000);
+        const QJsonObject body = endBodyFor(m_fake, end);
+        emit first->sessionFinished(0);
+        emit first->readyForDeletion();
+        QTest::qWait(1500);
+        const int total = holdEnds(QStringLiteral("h-9"));
+        client.session()->attachSession(nullptr);
+        QVERIFY(asked);
+        QVERIFY(askedAgain);
+        QVERIFY(timeRanOut);
+        QVERIFY(askedThird);
+        QVERIFY(body.value(QStringLiteral("hold")).toBool());
+        QCOMPARE(total, 0);
+    }
     void aRefusedEndInTheGapThenAnsweredEndsOnce()
     {
         auto row = [&](const char* rowName, bool searching, bool windowClose) {

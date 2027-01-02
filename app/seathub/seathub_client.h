@@ -732,6 +732,9 @@ public:
     /// Test seam: how long an End question the app opened or kept waits for an answer.
     void setEndQuestionAnswerMs(int milliseconds);
 
+    /// Test seam: how long the kept PC is looked for and given back after an unanswered question.
+    void setWalkAwayWindowMs(int milliseconds);
+
     /// Launch (CUST-08, D-06): reads the stored credential, confirms it with `GET /api/me`, and
     /// opens on Home. Called once by main.qml; further calls are ignored.
     ///
@@ -1920,6 +1923,7 @@ private:
     EndChoiceAnswer m_endReaskFirst{true, 10, false};
     int m_endReaskNumber = 0;
     int m_endQuestionAnswerMs = kEndQuestionAnswerMs;
+    int m_walkAwayWindowMs = 0;
     /// Only the newest question's time may end the rental.
     quint64 m_endReaskToken = 0;
     /// The first question between two starts, and how long it has been open there.
