@@ -15610,7 +15610,7 @@ private slots:
         QCOMPARE(client.returnOverLimitText(), QString());
         QCOMPARE(seenByTheScreen, QString());
         client.openSupport();
-        QCOMPARE(opened, QUrl(QStringLiteral("https://rentapc.online")));
+        QCOMPARE(opened, QUrl(QStringLiteral("https://wa.me/962789688634")));
     }
 
     /// 06-07 Task 3, the pin: without the field, or with anything but a JSON `true`, as before.
@@ -15640,7 +15640,7 @@ private slots:
             QCOMPARE(client.endReasonText(),
                      QStringLiteral("The stream didn't start. You were not charged."));
             client.openSupport();
-            QCOMPARE(opened, QUrl(QStringLiteral("https://rentapc.online")));
+            QCOMPARE(opened, QUrl(QStringLiteral("https://wa.me/962789688634")));
         }
     }
 
@@ -25655,7 +25655,8 @@ private slots:
         verifyBlocked(client);
         QTest::qWait(200);
         QCOMPARE(rig.built, 1);
-        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/me")), readsBefore + 1);
+        // The read that was refused, and one more for the reason once the wait has been ended.
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/me")), readsBefore + 2);
         seathub::g_endChoiceOpen = false;
     }
 

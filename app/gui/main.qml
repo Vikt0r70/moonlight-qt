@@ -65,6 +65,9 @@ ApplicationWindow {
     }
 
     function componentForState(state) {
+        // A waiting account has one screen, whatever the menu last chose.
+        if (state === "home" && seatHub.accountWaiting)
+            return waitingComponent
         switch (state) {
         // Routed explicitly: an unrecognised state falls through to the sign-in form below, which is
         // exactly the flash the restore splash exists to prevent.
@@ -75,9 +78,7 @@ ApplicationWindow {
         // Settings and the profile are views inside the home state, not states of their own: a
         // session can end while either page is open, and it must still be the right view when it
         // does (and both keep the signed-in header, which `showsHeader` gives to "home").
-        // A waiting account has one screen, whatever the menu last chose.
-        case "home":       return seatHub.accountWaiting ? waitingComponent
-                                                         : window.withMenuView(homeComponent)
+        case "home":       return window.withMenuView(homeComponent)
         // R6A (screens.md §27): the menu is on the Connecting and Error views too, and choosing
         // Profile or Settings there shows that view at once over the current one; Back returns to it.
         // The client's state is untouched by this, so the view underneath is exactly where it was.

@@ -1760,8 +1760,9 @@ struct Hosted
     }
 
     // The sentences that run outside the window (left, right, or - when `checkBottom` - below it).
-    QStringList textsOutsideWindow(QObject* root, bool checkBottom) const
+    QStringList textsOutsideWindow(QObject* root, bool checkBottom)
     {
+        window.grabWindow();
         QStringList outside;
         const QRectF bounds(0, 0, size.width(), size.height());
         for (QObject* object : visualTree(root)) {

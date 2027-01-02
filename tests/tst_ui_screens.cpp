@@ -615,8 +615,8 @@ void TstUiScreens::theSignedOutNoticeShowsOverWhicheverScreenIsCurrent()
 
     client.setSignedOutNotice(true);
     QTRY_VERIFY(effectivelyVisible(panel));
-    QVERIFY(findVisibleTextItem(window->contentItem(), QStringLiteral("You were signed out")));
-    QVERIFY(findVisibleTextItem(window->contentItem(), QStringLiteral(
+    QVERIFY(findVisibleTextItem(window, QStringLiteral("You were signed out")));
+    QVERIFY(findVisibleTextItem(window, QStringLiteral(
         "You were signed out from another device or by RentaPC. Sign in again to continue.")));
     QObject* button = window->findChild<QObject*>(QStringLiteral("signedOutSignIn"));
     QVERIFY(button);
@@ -2142,8 +2142,10 @@ void TstUiScreens::aWaitingAccountGetsItsOwnScreenWithoutAHeader()
 {
     // `main.qml` needs the real facade type, so the routing is read as source.
     const QString main = readSource(guiDir() + QStringLiteral("/main.qml"));
-    QVERIFY(main.contains(QRegularExpression(
-        QStringLiteral("case \"home\":\\s+return seatHub\\.accountWaiting \\? waitingComponent"))));
+    // Decided before the switch, so neither Settings nor the profile can stand in for it.
+    const QRegularExpression waiting(QStringLiteral(
+        "if \\(state === \"home\" && seatHub\\.accountWaiting\\)\\s+return waitingComponent\\s+switch"));
+    QVERIFY(main.contains(waiting));
     QVERIFY(main.contains(QStringLiteral("!(seatHub.appState === \"home\" && seatHub.accountWaiting)")));
     QVERIFY(main.contains(QStringLiteral("function onAccountWaitingChanged()")));
     QVERIFY(main.contains(QStringLiteral("WaitingScreen {")));
@@ -2164,7 +2166,7 @@ void TstUiScreens::aWaitingAccountGetsItsOwnScreenWithoutAHeader()
     QCOMPARE(client.callCount(QStringLiteral("loadContact")), 1);
     for (const char* words : { "Your account is waiting for activation",
                                "This page opens by itself when your account is active." }) {
-        QVERIFY2(findVisibleTextItem(window->contentItem(), QString::fromLatin1(words)), words);
+        QVERIFY2(findVisibleTextItem(window, QString::fromLatin1(words)), words);
     }
     QObject* message = window->findChild<QObject*>(QStringLiteral("waitingMessage"));
     QObject* signOut = window->findChild<QObject*>(QStringLiteral("waitingSignOut"));
@@ -2204,7 +2206,7 @@ void TstUiScreens::aBlockedAccountGetsItsOwnScreen()
     // The server's reason is shown as it was sent, never as markup.
     for (const char* words : { "This account is blocked", "<b>Shared password</b>", "SH-7D3MKE",
                                "If you think this is a mistake, contact RentaPC support." }) {
-        QVERIFY2(findVisibleTextItem(window->contentItem(), QString::fromLatin1(words)), words);
+        QVERIFY2(findVisibleTextItem(window, QString::fromLatin1(words)), words);
     }
     QObject* reason = window->findChild<QObject*>(QStringLiteral("blockedReason"));
     QVERIFY(reason);

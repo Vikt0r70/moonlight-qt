@@ -1784,6 +1784,7 @@ void TstUiAccount::checkSignInAt(const QSize& size)
     QVERIFY2(sees(QStringLiteral("Enter your email or phone number.")), qPrintable(where));
     QVERIFY2(sees(QStringLiteral("Enter your password.")), qPrintable(where));
     QCOMPARE(accessibleDescription(input), QStringLiteral("Enter your email or phone number."));
+    host.window.grabWindow();
     QTRY_VERIFY2(sceneTop(child("fieldErrorLine")) < sceneTop(child("identifierField")),
              qPrintable(where + QStringLiteral(": the message sits above the field")));
     QObject* password = child("passwordField");
@@ -1852,6 +1853,7 @@ void TstUiAccount::checkSignInAt(const QSize& size)
     QObject* reference = findVisibleTextItem(screen.data(), QStringLiteral("SH-4F7KQ2"));
     QVERIFY2(reference, qPrintable(where));
     QCOMPARE(reference->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
+    host.window.grabWindow();
     QTRY_VERIFY2(sceneTop(child("refusalLine")) < sceneTop(primary), qPrintable(where));
     QVERIFY2(!sees(QStringLiteral("Create an account on the website")), qPrintable(where));
 

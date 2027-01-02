@@ -80,6 +80,8 @@ private slots:
     void theStepperMarksTheStageThatWasActiveFailedWithAMarkOfItsOwn();
     void connectingShowsCancelWhileItGoesAndTheNamedStallWhenItStops();
     void aReturnOverTheLimitOffersContactSupport();
+    void theFailedScreenWithTheSentenceFitsEveryTextAtBothSizes();
+    void theFailedScreenWithoutTheSentenceKeepsItsColumn();
     void aStalledConnectOffersTryAgainAndBackToHomeAndNoOtherRig();
     void aStalledConnectWrapsTheLongestSentenceAndNeverBreaksAReference();
     void theErrorViewShowsThreeKindsOfSentenceAsTheyAreAndDrawsNoBareReferenceLabel();
@@ -858,6 +860,7 @@ void TstUiPlay::homeEndHoldMinimumPopupShowsMinimumAndSendsConsentForTheShownHol
         qPrintable(keepProblem), 3000);
 
     // With the longest End hold copy the confirm action stays inside the 960x640 window.
+    window.grabWindow();
     const QRectF scene =
         confirmItem->mapRectToScene(QRectF(0, 0, confirmItem->width(), confirmItem->height()));
     QVERIFY2(scene.top() >= 0.0 && scene.bottom() <= 640.0 && scene.left() >= 0.0
@@ -1211,6 +1214,7 @@ void TstUiPlay::homeResumeFitsTheSmallestWindow()
     QObject* end = screen->findChild<QObject*>(QStringLiteral("endHoldButton"));
     QVERIFY(play);
     QVERIFY(end);
+    window.grabWindow();
     for (QObject* control : {play, end}) {
         auto* controlItem = qobject_cast<QQuickItem*>(control);
         QVERIFY(controlItem);
@@ -1228,6 +1232,7 @@ void TstUiPlay::homeResumeFitsTheSmallestWindow()
                            QStringLiteral("SH-9K2XQ1"));
     auto* playItem = qobject_cast<QQuickItem*>(play);
     QVERIFY(playItem);
+    window.grabWindow();
     const QRectF playScene =
         playItem->mapRectToScene(QRectF(0, 0, playItem->width(), playItem->height()));
     QVERIFY2(playScene.top() >= 64.0 && playScene.bottom() <= 640.0,
@@ -1396,6 +1401,8 @@ QObject* openConnecting(QQmlEngine& engine, QQuickWindow& window, FakeShellClien
     window.requestActivate();
     QTest::qWaitForWindowExposed(&window);
     QTest::qWait(50);
+    // A fixed wait can end before the first frame; drawing one lays the screen out.
+    window.grabWindow();
     return screen;
 }
 
@@ -1511,6 +1518,7 @@ void TstUiPlay::connectingBootCancelWarnsFirstAndSendsNothingUntilConfirmed()
     auto* waiverItem = qobject_cast<QQuickItem*>(waiverLine);
     auto* waiverArabicItem = qobject_cast<QQuickItem*>(waiverArabic);
     QVERIFY(waiverItem && waiverArabicItem);
+    window.grabWindow();
     QCOMPARE(waiverArabicItem->mapToScene(QPointF(0, 0)).x(),
              waiverItem->mapToScene(QPointF(0, 0)).x());
     QObject* confirm = buttonNamed(warningContent, QStringLiteral("bootCancelConfirmButton"));
@@ -2766,6 +2774,7 @@ void TstUiPlay::homeHidesPriorPublicCopyWhileTheNextReadLoadsAndOnFailure()
     QVERIFY(greeting && notice && support);
 
     // Nothing published yet: the region holds no copy and takes no space.
+    window.grabWindow();
     QCOMPARE(scroll->height(), 0.0);
     QVERIFY(!effectivelyVisible(greeting));
 
@@ -2864,6 +2873,7 @@ void TstUiPlay::homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy()
     QObject* scroll = screen->findChild<QObject*>(QStringLiteral("publicContentScroll"));
     QVERIFY2(scroll, "long published copy must live in its own bounded region");
     QVERIFY2(scroll->property("visible").toBool(), "the region holds content");
+    window.grabWindow();
     QVERIFY2(scroll->property("height").toReal() > 1.0,
              "the region is a real viewport, not a one-pixel placeholder");
     QVERIFY2(scroll->property("contentHeight").toReal() > scroll->property("height").toReal(),
@@ -2877,6 +2887,7 @@ void TstUiPlay::homeKeepsPlayReachableAtTheMinimumSizeWithLongPublicCopy()
     client.setAccountState(QStringLiteral("ready"));
     QVERIFY(play->property("enabled").toBool());
 
+    window.grabWindow();
     const QRectF playScene =
         playItem->mapRectToScene(QRectF(0, 0, playItem->width(), playItem->height()));
     QVERIFY2(playScene.top() >= 64.0 && playScene.bottom() <= 640.0,
@@ -2920,6 +2931,7 @@ void TstUiPlay::homeScrollBarDoesNotCoverWrappedCopy()
     auto* column = screen->findChild<QQuickItem*>(QStringLiteral("publicContentColumn"));
     auto* bar = screen->findChild<QQuickItem*>(QStringLiteral("publicContentScrollBar"));
     QVERIFY(scroll && column && bar);
+    window.grabWindow();
     QVERIFY2(scroll->property("contentHeight").toReal() > scroll->height(),
              "the copy must overflow for the bar to be shown");
     QVERIFY2(bar->property("visible").toBool(), "an overflowing region shows its scroll bar");
@@ -3631,7 +3643,8 @@ void TstUiPlay::aReturnOverTheLimitOffersContactSupport()
                && supportItem->mapToItem(item, QPointF(0, supportItem->height())).y()
                       <= item->height();
     };
-    QTest::qWait(50);
+    // Drawing a frame lays the column out; a fixed wait can end before the first one.
+    window.grabWindow();
     QVERIFY2(inside(), "the failed screen does not fit the smallest window");
 
     tryAgainItem->forceActiveFocus(Qt::TabFocusReason);
@@ -3647,19 +3660,206 @@ void TstUiPlay::aReturnOverTheLimitOffersContactSupport()
     QVERIFY(reached.contains(supportItem));
 
     // It still fits under the longest stage text Moonlight writes (ADR-0091).
-    client.setStalledPlain(
-        QStringLiteral("Stopped at: Getting your rig ready"),
-        QStringLiteral("Starting control stream establishment failed: Error 10060\n\n"
-                       "Check your firewall and port forwarding rules for port(s): "
-                       "UDP 47998, UDP 47999, UDP 48000\n\n"
-                       "Your PC's network connection is blocking Moonlight. Streaming over the "
-                       "Internet may not work while connected to this network."));
-    QTest::qWait(50);
+    const QString stoppedAt = QStringLiteral("Stopped at: Getting your rig ready");
+    const QString longText = QStringLiteral(
+        "Starting control stream establishment failed: Error 10060\n\n"
+        "Check your firewall and port forwarding rules for port(s): "
+        "UDP 47998, UDP 47999, UDP 48000\n\n"
+        "Your PC's network connection is blocking Moonlight. Streaming over the "
+        "Internet may not work while connected to this network.");
+    client.setStalledPlain(stoppedAt, longText);
+    // The plain flag stays; the second call adds the reference row the app shows with it.
+    client.setStalled(stoppedAt, longText, QStringLiteral("SH-4F7KQ2"));
+    window.grabWindow();
     QVERIFY2(inside(), "the failed screen does not fit with Moonlight's own text");
     // Without the sentence neither it nor the button is there.
     client.setReturnOverLimitText(QString());
     QTRY_VERIFY(!effectivelyVisible(line));
     QTRY_VERIFY(!effectivelyVisible(support));
+}
+
+void TstUiPlay::theFailedScreenWithTheSentenceFitsEveryTextAtBothSizes()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    client.setConnectStage(1);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    auto* stepper = qobject_cast<QQuickItem*>(itemNamed(screen.data(), QStringLiteral("stepper")));
+    auto* tryAgain =
+        qobject_cast<QQuickItem*>(buttonNamed(screen.data(), QStringLiteral("tryAgainButton")));
+    auto* back =
+        qobject_cast<QQuickItem*>(buttonNamed(screen.data(), QStringLiteral("backButton")));
+    auto* support = qobject_cast<QQuickItem*>(
+        buttonNamed(screen.data(), QStringLiteral("contactSupportButton")));
+    QVERIFY(stepper && tryAgain && back && support);
+
+    const QString reference = QStringLiteral("SH-4F7KQ2");
+    const QString sentence = QStringLiteral(
+        "Your time on this PC kept running during this try, and we did not give it back "
+        "automatically. If the fault was ours, we will give back the time or minutes it cost you. "
+        "Contact support and send us the reference SH-4F7KQ2.");
+    const QString step = QStringLiteral("Stopped at: Getting your rig ready");
+    struct Reason
+    {
+        const char* name;
+        bool plain;
+        QString text;
+    };
+    // Every plain text is one the app can draw there: engineStageMessage() (error_map.cpp) or a
+    // displayLaunchError of session.cpp, except "long text":
+    // RentaPC cannot show that one (only upstream's StreamSegue.qml adds its last sentence); it is a margin at scale 1.
+    const QList<Reason> reasons = {
+        {"our short text", false,
+         QStringLiteral("The rig had a problem, so the stream didn't start.")},
+        {"short port text", true,
+         QStringLiteral("Starting control stream establishment failed: Error 10060\n\n"
+                        "Check your firewall and port forwarding rules for port(s): UDP 47999")},
+        {"long text", true,
+         QStringLiteral("Starting control stream establishment failed: Error 10060\n\n"
+                        "Check your firewall and port forwarding rules for port(s): "
+                        "UDP 47998, UDP 47999, UDP 48000\n\n"
+                        "Your PC's network connection is blocking Moonlight. Streaming over the "
+                        "Internet may not work while connected to this network.")},
+        {"longest port list", true,
+         QStringLiteral("Starting RTSP handshake failed: Error -2147483648\n\n"
+                        "Check your firewall and port forwarding rules for port(s): "
+                        "TCP 48010, UDP 48000, UDP 48010")},
+        {"host problem", true,
+         QStringLiteral("Something went wrong on your host PC when starting the stream.\n\n"
+                        "Make sure you don't have any DRM-protected content open on your host PC. "
+                        "You can also try restarting your host PC.")},
+        {"video encoding", true,
+         QStringLiteral("The host PC reported a fatal video encoding error.\n\n"
+                        "Try disabling HDR mode, changing the streaming resolution, or changing "
+                        "your host PC's display resolution.")},
+        {"GeForce version", true,
+         QStringLiteral("The version of GeForce Experience on WWWWWWWWWWWWWWW is not supported by "
+                        "this build of Moonlight. You must update Moonlight to stream from "
+                        "WWWWWWWWWWWWWWW.")},
+    };
+
+    const auto rectOf = [&](QQuickItem* of) {
+        return of->mapRectToItem(item, QRectF(0, 0, of->width(), of->height()));
+    };
+    // The app's smallest window and its normal one (main.qml), each less the 64px header.
+    for (const QSize& size : {QSize(960, 640), QSize(1100, 720)}) {
+        window.resize(size);
+        item->setSize(QSizeF(size.width(), size.height() - 64));
+        for (const Reason& reason : reasons) {
+            const QByteArray where = QByteArray(reason.name) + " at "
+                                     + QByteArray::number(size.width()) + " wide";
+            client.clearStalled();
+            if (reason.plain) {
+                client.setStalledPlain(step, reason.text);
+            }
+            client.setStalled(step, reason.text, reference);
+            client.setReturnOverLimitText(sentence);
+            QTRY_VERIFY2(effectivelyVisible(support), where.constData());
+            // Drawing a frame lays the column out; a fixed wait can end before the first one.
+            window.grabWindow();
+
+            QObject* line = itemNamed(screen.data(), QStringLiteral("stalledReason"));
+            QVERIFY(line);
+            QCOMPARE(line->property("text").toString(), reason.text);
+            QCOMPARE(line->property("textFormat").toInt() == static_cast<int>(Qt::PlainText),
+                     reason.plain);
+            QVERIFY(effectivelyVisible(
+                itemNamed(screen.data(), QStringLiteral("stalledReferenceRow"))));
+
+            const QRectF screenRect(0, 0, item->width(), item->height());
+            QVERIFY2(rectOf(stepper).top() >= 0, where.constData());
+            for (QQuickItem* button : {tryAgain, back, support}) {
+                QVERIFY2(button->height() > 0 && screenRect.contains(rectOf(button)),
+                         where.constData());
+            }
+            QVERIFY2(!rectOf(tryAgain).intersects(rectOf(back)), where.constData());
+            QVERIFY2(!rectOf(back).intersects(rectOf(support)), where.constData());
+            QVERIFY2(!rectOf(tryAgain).intersects(rectOf(support)), where.constData());
+            // One row, equal widths, under the wider column.
+            QCOMPARE(stepper->width(), 720.0);
+            QCOMPARE(rectOf(back).top(), rectOf(tryAgain).top());
+            QCOMPARE(rectOf(support).top(), rectOf(tryAgain).top());
+            QCOMPARE(back->width(), tryAgain->width());
+            QCOMPARE(support->width(), tryAgain->width());
+
+            auto* content = support->property("contentItem").value<QQuickItem*>();
+            QVERIFY(content);
+            QVERIFY2(content->implicitWidth() <= support->width(), where.constData());
+
+            const int opens = client.supportOpens();
+            QTest::mouseClick(
+                &window, Qt::LeftButton, Qt::NoModifier,
+                support->mapToScene(QPointF(support->width() / 2, support->height() / 2))
+                    .toPoint());
+            QCOMPARE(client.supportOpens(), opens + 1);
+
+            tryAgain->forceActiveFocus(Qt::TabFocusReason);
+            QTRY_COMPARE(window.activeFocusItem(), tryAgain);
+            QTest::keyClick(&window, Qt::Key_Tab);
+            QTRY_COMPARE(window.activeFocusItem(), back);
+            QTest::keyClick(&window, Qt::Key_Tab);
+            QTRY_COMPARE(window.activeFocusItem(), support);
+        }
+    }
+}
+
+void TstUiPlay::theFailedScreenWithoutTheSentenceKeepsItsColumn()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeShellClient client;
+    client.setConnectStage(1);
+    QString error;
+    QQuickWindow window;
+    QScopedPointer<QObject> screen(openConnecting(engine, window, client, &error));
+    QVERIFY2(screen, qPrintable(error));
+    auto* item = qobject_cast<QQuickItem*>(screen.data());
+    QVERIFY(item);
+    item->setSize(QSizeF(960, 640 - 64));
+    auto* stalled = qobject_cast<QQuickItem*>(itemNamed(screen.data(), QStringLiteral("stalled")));
+    auto* tryAgain =
+        qobject_cast<QQuickItem*>(buttonNamed(screen.data(), QStringLiteral("tryAgainButton")));
+    auto* back =
+        qobject_cast<QQuickItem*>(buttonNamed(screen.data(), QStringLiteral("backButton")));
+    auto* support = qobject_cast<QQuickItem*>(
+        buttonNamed(screen.data(), QStringLiteral("contactSupportButton")));
+    QVERIFY(stalled && tryAgain && back && support);
+
+    const auto rectOf = [&](QQuickItem* of) {
+        return of->mapRectToItem(item, QRectF(0, 0, of->width(), of->height()));
+    };
+    client.setStalled(QStringLiteral("Stopped at: Getting your rig ready"),
+                      QStringLiteral("The rig had a problem, so the stream didn't start."),
+                      QStringLiteral("SH-4F7KQ2"));
+    QTRY_VERIFY(effectivelyVisible(tryAgain));
+    window.grabWindow();
+    // A 420 column with the buttons below each other, 24px apart, each as wide as the column.
+    QCOMPARE(stalled->width(), 420.0);
+    QCOMPARE(tryAgain->width(), 420.0);
+    QCOMPARE(back->width(), 420.0);
+    QCOMPARE(rectOf(tryAgain).left(), rectOf(stalled).left());
+    QCOMPARE(rectOf(back).left(), rectOf(stalled).left());
+    QCOMPARE(rectOf(tryAgain).top(), rectOf(stalled).bottom() + 24);
+    QCOMPARE(rectOf(back).top(), rectOf(tryAgain).bottom() + 24);
+    QVERIFY(!effectivelyVisible(support));
+
+    // The PC-problem ending offers support with no sentence: the same column.
+    client.setOutcomeExtras(QString(), true);
+    QTRY_VERIFY(effectivelyVisible(support));
+    window.grabWindow();
+    QCOMPARE(stalled->width(), 420.0);
+    QCOMPARE(support->width(), 420.0);
+    QCOMPARE(rectOf(support).left(), rectOf(stalled).left());
+    QCOMPARE(rectOf(back).top(), rectOf(tryAgain).bottom() + 24);
+    QCOMPARE(rectOf(support).top(), rectOf(back).bottom() + 24);
 }
 
 void TstUiPlay::connectingShowsCancelWhileItGoesAndTheNamedStallWhenItStops()
