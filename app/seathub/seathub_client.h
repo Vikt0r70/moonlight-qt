@@ -1336,6 +1336,10 @@ private:
     static constexpr int kSecondStartBoundMs = 30000;
     /// 06-07: an End question nobody answers ends the rental after this time.
     static constexpr int kEndQuestionAnswerMs = 60000;
+    /// 06-07: the kept PC of an unanswered question is looked for and given back within this time.
+    static constexpr int kWalkAwayWindowMs = 60000;
+    /// An End without an answer keeps a PC this long at most (`holds.HOLD_CHARGE_CAP`).
+    static constexpr int kKeptPcLongestSeconds = 300;
     void handleReconnectPairingCompleted(quint64 tag, const QString& clientUuid);
     void handleReconnectPairingFailed(quint64 tag, const SeatHubFailure& failure);
 
@@ -1504,8 +1508,15 @@ private:
     void startSecondStartTimer(int milliseconds);
     void stopSecondStartTimer();
     void resetSecondStart();
+    /// What happens to a PC the server keeps after an End nobody answered for.
+    enum class KeptPcAfterEnd { Leave, EndIfPaid, End };
     /// Ends the rental because nobody answered the End question.
-    void endWithoutAnswer();
+    void endWithoutAnswer(KeptPcAfterEnd keptPc);
+    /// Stops giving the kept PC back: the customer pressed something.
+    void stopWalkAway();
+    void findHoldOfWalkAway();
+    void endHoldOfWalkAway(const QString& holdId);
+    void afterWalkAwayPause(std::function<void()> next);
     void showPreStreamStageFailure(const QString& stage, int errorCode, const QString& failingPorts,
                                    const PortTestResult& portTest, int attempt);
     void showSecondStartFailure(bool cancelSearch = true);
@@ -1923,7 +1934,16 @@ private:
     EndChoiceAnswer m_endReaskFirst{true, 10, false};
     int m_endReaskNumber = 0;
     int m_endQuestionAnswerMs = kEndQuestionAnswerMs;
-    int m_walkAwayWindowMs = 0;
+    int m_walkAwayWindowMs = kWalkAwayWindowMs;
+    /// Every step of a walk-away carries the token it started with; a press raises it.
+    quint64 m_walkAwayToken = 0;
+    /// The rental whose accepted End starts the walk-away; empty when none is waiting for one.
+    QString m_walkAwaySessionId;
+    /// The hold listed before that End: it is never this walk-away's to end.
+    QString m_walkAwayOldHoldId;
+    KeptPcAfterEnd m_walkAwayKeptPc = KeptPcAfterEnd::Leave;
+    QElapsedTimer m_walkAwayClock;
+    int m_walkAwayPauseMs = 0;
     /// Only the newest question's time may end the rental.
     quint64 m_endReaskToken = 0;
     /// The first question between two starts, and how long it has been open there.

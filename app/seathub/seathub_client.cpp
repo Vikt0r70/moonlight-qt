@@ -1328,6 +1328,7 @@ void SeatHubClient::startNetworkThreads()
 
 void SeatHubClient::beginSession(const QString& sessionId)
 {
+    stopWalkAway(); // 06-07: a press keeps whatever PC the server holds.
     if (sessionId.isEmpty()) {
         // No session to report against - `m_liveness` has no session attached yet either
         // (`reportFailure` no-ops with no session, the same guard `tick()` uses), so this call is
@@ -1598,6 +1599,7 @@ void SeatHubClient::setAppState(const QString& state)
 
 void SeatHubClient::setSignedIn(bool signedIn)
 {
+    stopWalkAway(); // 06-07: a press keeps whatever PC the server holds.
     if (m_signedIn == signedIn) {
         return;
     }
@@ -1790,6 +1792,9 @@ void SeatHubClient::handleEndChoiceAnswered(const EndChoiceAnswer& answer)
     }
     adoptEndChoice(answer);
     ++m_endReaskToken; // 06-07: answered, so no running time may end the rental.
+    // 06-07: a question asked again while a stopped engine closes can still be answered, and what
+    // the customer then keeps is theirs.
+    stopWalkAway();
     dispatchCustomerEnd();
     if (streamLost) {
         // The chosen End replaces the one saved when the connection dropped.
@@ -2166,6 +2171,14 @@ void SeatHubClient::resolveEndAnswer(EndAnswerOrigin origin, quint64 token,
         if (live) {
             clearUnconfirmedEndForIntent(sessionId, delivery, m_sentEndAccountId,
                                          m_sentEndAuthEpoch);
+        }
+        // 06-07: the server keeps the PC in the step that accepts the End. This branch can run twice
+        // for one End, so the cleared id makes it one start.
+        if (live && sessionId == m_walkAwaySessionId) {
+            m_walkAwaySessionId.clear();
+            m_walkAwayPauseMs = 1000;
+            m_walkAwayClock.start();
+            findHoldOfWalkAway();
         }
         if (waitingRelease) {
             // 08-27 T2 (WR-02): a recovered waiting seat's confirmed End hold. There is no
@@ -3774,6 +3787,7 @@ void SeatHubClient::start()
 
 void SeatHubClient::startStep()
 {
+    stopWalkAway(); // 06-07: a press keeps whatever PC the server holds.
     if (m_appState == QLatin1String(kStateConnecting)
             || m_appState == QLatin1String(kStateStreaming)) {
         return;
@@ -4307,20 +4321,115 @@ void SeatHubClient::askEndAgain(QWindow* owner, const EndChoiceAnswer& first)
                     || question == 0 || question != m_endReaskNumber) {
                     return;
                 }
-                endWithoutAnswer();
+                // The second question: the first answer says whether the customer meant to leave.
+                endWithoutAnswer(m_endReaskFirst.hold ? KeptPcAfterEnd::Leave
+                                                      : KeptPcAfterEnd::End);
             });
         });
     });
 }
 
-void SeatHubClient::endWithoutAnswer()
+void SeatHubClient::endWithoutAnswer(KeptPcAfterEnd keptPc)
 {
     qCInfo(seathubClient) << "no answer to the End question, ending the rental:" << m_sessionId;
+    stopWalkAway();
+    if (keptPc != KeptPcAfterEnd::Leave) {
+        m_walkAwaySessionId = m_sessionId;
+        m_walkAwayKeptPc = keptPc;
+        m_walkAwayOldHoldId = m_returnHoldId;
+    }
     seathub::dismissEndChoice();
     // An engine a Cancel had stopped would otherwise be released without an End.
     m_cancelStopRequested = false;
     m_endDelivery = EndDelivery::Legacy;
     interrupt();
+}
+
+void SeatHubClient::stopWalkAway()
+{
+    ++m_walkAwayToken;
+    m_walkAwaySessionId.clear();
+}
+
+// Not needed once the server gives an End without a choice no paid part (04-01 Task 18).
+void SeatHubClient::findHoldOfWalkAway()
+{
+    if (m_walkAwayClock.elapsed() >= m_walkAwayWindowMs) {
+        return;
+    }
+    const quint64 walkAway = m_walkAwayToken;
+    const quint64 epoch = m_authEpoch;
+    m_controlPlane->fetchAccountState(false, [this, walkAway, epoch](const ControlPlaneResult& result) {
+        onClientThread(this, [this, walkAway, epoch, result]() {
+            if (walkAway != m_walkAwayToken || epoch != m_authEpoch) {
+                return;
+            }
+            AccountStateInfo account;
+            if (!result.ok
+                || !AccountStateInfo::parse(result.body.value(QStringLiteral("account")).toObject(),
+                                            &account)) {
+                afterWalkAwayPause([this]() { findHoldOfWalkAway(); });
+                return;
+            }
+            // The first read that succeeds decides.
+            const ReturnHoldInfo& hold = account.returnHold;
+            if (hold.holdId.isEmpty() || hold.holdId == m_walkAwayOldHoldId) {
+                return;
+            }
+            if (m_walkAwayKeptPc == KeptPcAfterEnd::EndIfPaid
+                && hold.kind == QLatin1String("free")) {
+                return;
+            }
+            // The server's times, never this PC's clock. A hold that lasts longer than an End
+            // without an answer can keep one belongs to another rental.
+            const QDateTime readAt = QDateTime::fromString(
+                result.body.value(QStringLiteral("at")).toString(), Qt::ISODateWithMs);
+            const QDateTime until = QDateTime::fromString(hold.expiresAt, Qt::ISODateWithMs);
+            if (!readAt.isValid() || !until.isValid()
+                || until > readAt.addSecs(kKeptPcLongestSeconds)) {
+                return;
+            }
+            endHoldOfWalkAway(hold.holdId);
+        });
+    });
+}
+
+void SeatHubClient::endHoldOfWalkAway(const QString& holdId)
+{
+    if (m_walkAwayClock.elapsed() >= m_walkAwayWindowMs) {
+        return;
+    }
+    const quint64 walkAway = m_walkAwayToken;
+    const quint64 epoch = m_authEpoch;
+    m_controlPlane->endHold(
+        holdId,
+        [this, holdId, walkAway, epoch](ControlPlaneClient::EndHoldOutcome outcome, const QString&,
+                                        const QString&) {
+            onClientThread(this, [this, holdId, walkAway, epoch, outcome]() {
+                if (walkAway != m_walkAwayToken || epoch != m_authEpoch) {
+                    return;
+                }
+                if (outcome == ControlPlaneClient::EndHoldOutcome::Ended) {
+                    fetchAccountStateFallback(); // Home drops the hold.
+                } else if (outcome != ControlPlaneClient::EndHoldOutcome::NotFound) {
+                    afterWalkAwayPause([this, holdId]() { endHoldOfWalkAway(holdId); });
+                }
+            });
+        },
+        false);
+}
+
+void SeatHubClient::afterWalkAwayPause(std::function<void()> next)
+{
+    const int delayMs = jitteredReconnectDelay(m_walkAwayPauseMs);
+    m_walkAwayPauseMs = qMin(m_walkAwayPauseMs * 2, 10000);
+    const quint64 walkAway = m_walkAwayToken;
+    const quint64 epoch = m_authEpoch;
+    QTimer::singleShot(delayMs, this, [this, walkAway, epoch, next]() {
+        if (walkAway == m_walkAwayToken && epoch == m_authEpoch) {
+            next();
+        }
+    });
 }
 
 bool SeatHubClient::askEndChoice(QWindow* owner, bool serverConfirmedActive,
@@ -5229,6 +5338,7 @@ void SeatHubClient::endHoldDisclosed(const QString& shownHoldId)
 
 void SeatHubClient::postEndHold(const QString& holdId, bool cancelMinimumDisclosed)
 {
+    stopWalkAway(); // 06-07: a press keeps whatever PC the server holds.
     // C-SAMEPLAY: End hold is the way out of a busy Resume's wait. The press is abandoned here, and
     // Home leaves the wait even before the server answers - including the first request still in
     // flight, whose answer the token bump then drops (04-30 T8, review BL-01/CR-02).
@@ -8380,7 +8490,8 @@ void SeatHubClient::onSecondStartTimer()
             m_gapQuestionNumber = question;
             m_gapQuestionClock.start();
         } else if (m_gapQuestionClock.hasExpired(m_endQuestionAnswerMs)) {
-            endWithoutAnswer();
+            // Nobody chose anything: only a PC that costs money is given back.
+            endWithoutAnswer(KeptPcAfterEnd::EndIfPaid);
             return;
         }
         startSecondStartTimer(kReconnectQuestionRecheckMs);
