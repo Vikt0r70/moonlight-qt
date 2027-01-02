@@ -1155,6 +1155,8 @@ void TstUpdateFeed::forcedUpdateModalBlocksInteraction()
                              "SeatHub.Tokens", 1, 0, "Tokens");
     qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Metrics.qml")),
                              "SeatHub.Tokens", 1, 0, "Metrics");
+    qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Look.qml")),
+                             "SeatHub.Tokens", 1, 0, "Look");
 
     QQmlComponent component(&engine, QUrl::fromLocalFile(qmlPath));
     QScopedPointer<QObject> root(component.create());
@@ -1224,6 +1226,8 @@ void TstUpdateFeed::forcedUpdateModalIsNotShownDuringAStream()
                              "SeatHub.Tokens", 1, 0, "Tokens");
     qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Metrics.qml")),
                              "SeatHub.Tokens", 1, 0, "Metrics");
+    qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Look.qml")),
+                             "SeatHub.Tokens", 1, 0, "Look");
 
     QQmlComponent component(&engine, QUrl::fromLocalFile(guiDir() + QStringLiteral("/ForcedUpdateModal.qml")));
     QScopedPointer<QObject> root(component.create());
@@ -1268,6 +1272,8 @@ void TstUpdateFeed::forcedUpdateModalOnlySaysStartingWhileTheInstallerIsLaunched
                              "SeatHub.Tokens", 1, 0, "Tokens");
     qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Metrics.qml")),
                              "SeatHub.Tokens", 1, 0, "Metrics");
+    qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Look.qml")),
+                             "SeatHub.Tokens", 1, 0, "Look");
 
     QQmlComponent component(&engine, QUrl::fromLocalFile(guiDir() + QStringLiteral("/ForcedUpdateModal.qml")));
     QScopedPointer<QObject> root(component.create());

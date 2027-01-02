@@ -3,6 +3,8 @@
         <file>gui/main.qml</file>
         <file>gui/Tokens.qml</file>
         <file>gui/Metrics.qml</file>
+        <file>gui/Look.qml</file>
+        <file>gui/SeatHubLogo.qml</file>
         <file>gui/SessionSegue.qml</file>
         <file>gui/SignInScreen.qml</file>
         <file>gui/HomeScreen.qml</file>
@@ -22,6 +24,15 @@
         <file>gui/SeatHubIdentifierField.qml</file>
         <file>gui/SeatHubCountryPicker.qml</file>
         <file>gui/SeatHubButton.qml</file>
+        <file>gui/SeatHubDialog.qml</file>
+        <file>gui/NoticeStrip.qml</file>
+        <file>gui/ErrorBox.qml</file>
+        <file>gui/ReferenceRow.qml</file>
+        <file>gui/SeatHubToast.qml</file>
+        <file>gui/TitleBar.qml</file>
+        <file>gui/WaitingScreen.qml</file>
+        <file>gui/BlockedScreen.qml</file>
+        <file>gui/ResizeEdges.qml</file>
         <file>gui/SeatHubStepper.qml</file>
         <file>gui/AgentConfigPanel.qml</file>
         <file>gui/SettingsPage.qml</file>

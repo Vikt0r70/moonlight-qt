@@ -307,6 +307,7 @@ HEADERS += \
     streaming/audio/renderers/sdl.h \
     gui/computermodel.h \
     gui/appmodel.h \
+    seathub/look_fonts.h \
     seathub/seathub_client.h \
     seathub/session_lifecycle.h \
     seathub/settings_bridge.h \
@@ -575,6 +576,11 @@ RESOURCES += \
     qml.qrc \
     seathub/countries.qrc \
     seathub/fonts.qrc
+
+# The fonts of the RentaPC look (D-10): scripts/fetch-fonts.ps1 puts them and this resource file in the
+# folder that scripts/build-seathub.ps1 names here. Without it the look falls back to Windows' fonts.
+SEATHUB_FONTS_DIR = $$(SEATHUB_FONTS_DIR)
+!isEmpty(SEATHUB_FONTS_DIR): RESOURCES += $$clean_path($$SEATHUB_FONTS_DIR/look-fonts.qrc)
 
 # No TRANSLATIONS. ADR-0043 retires every language toggle on every surface, and the 27 locale
 # files listed here were the retired Moonlight client's translations - reachable only through

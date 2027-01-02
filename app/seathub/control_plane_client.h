@@ -878,7 +878,8 @@ public:
     };
     using ResumeCallback = std::function<void(ResumeOutcome, const QString& sessionId,
                                               const QString& error, const QString& reference,
-                                              int statusCode)>;
+                                              int statusCode,
+                                              const ControlPlaneResult& result)>;
     /// `POST /api/holds/{hold_id}/resume` with `key` as `Idempotency-Key` and the X02 identity in the
     /// body: `buildSessionCreate(clientCertSha256)` names the fingerprint of the client certificate
     /// this app pairs with, the same value Play sends, so the session a Resume starts carries it and

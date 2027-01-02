@@ -22,6 +22,8 @@ inline constexpr const char* kOrigin = "https://rentapc.online";
 inline constexpr const char* kTopUpPath = "/topup";
 inline constexpr const char* kSignUpPath = "/login?mode=signup";
 inline constexpr const char* kResetPasswordPath = "/forgot-password";
+inline constexpr const char* kTermsPath = "/terms";
+inline constexpr const char* kPrivacyPath = "/privacy";
 
 /// The website's own front door: the origin itself and nothing after it. The profile's `Open the
 /// website` link opens this (owner answer OD-11, `client.md` § Website links); it promises nothing,
@@ -51,13 +53,14 @@ inline QUrl supportChatUrl(const QString& message)
     return chat;
 }
 
-/// The full address for one of the three paths above. An unknown path yields an empty URL, so a
+/// The full address for one of the paths above. An unknown path yields an empty URL, so a
 /// typo cannot send a customer somewhere unintended.
 inline QUrl url(const char* path)
 {
     const QString p = QString::fromLatin1(path);
     if (p != QLatin1String(kTopUpPath) && p != QLatin1String(kSignUpPath)
-        && p != QLatin1String(kResetPasswordPath)) {
+        && p != QLatin1String(kResetPasswordPath) && p != QLatin1String(kTermsPath)
+        && p != QLatin1String(kPrivacyPath)) {
         return QUrl();
     }
     return QUrl(QString::fromLatin1(kOrigin) + p);

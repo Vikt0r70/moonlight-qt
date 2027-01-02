@@ -488,7 +488,11 @@ void SseClient::onHello(int aliveMs)
     // R7: any hello proves a working stream - the indicator hides at once, whether or not the first
     // `stream.alive` (which counts the connection live for L3/L5) has come yet.
     m_connectionHelloed = true;
+    const bool wasLost = m_updatesLost;
     clearLiveUpdatesLost();
+    if (wasLost) {
+        emit liveUpdatesBack();
+    }
     if (aliveMs > 0) {
         m_helloNamedAliveMs = true;
         m_deadStreamTimer->start(m_deadStreamTimeoutMs);

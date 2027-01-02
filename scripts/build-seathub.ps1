@@ -254,6 +254,15 @@ else {
 $env:SEATHUB_VELOPACK_DIR = $VelopackRoot
 Write-Host "velopack_libc: $VelopackRoot"
 
+# ---------------------------------------------------------------- look fonts
+# The fonts of the RentaPC look (D-10): fetched and SHA-256 checked here, compiled into SeatHub.exe,
+# never committed. Their licence texts are copied beside the others below.
+Step 'Look fonts'
+$LookFontsDir = Join-Path $BuildRoot 'fonts'
+& (Join-Path $PSScriptRoot 'fetch-fonts.ps1') -OutDir $LookFontsDir
+# app\app.pro reads this at qmake time.
+$env:SEATHUB_FONTS_DIR = $LookFontsDir
+
 # ---------------------------------------------------------------- build
 if (-not $SkipBuild) {
     Step "Build (release, all of moonlight-qt.pro: app, AntiHooking, soundio)"
@@ -418,6 +427,10 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot 'app\seathub\fonts\OFL.txt') -Destin
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'GPL-3.0.txt') -Destination (Join-Path $licensesDir 'GPL-3.0.txt') -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'installer\WRITTEN-OFFER.txt') -Destination (Join-Path $licensesDir 'WRITTEN-OFFER.txt') -Force
 
+# 11. The licences of the look's fonts, which are compiled into SeatHub.exe and are not under the GPL.
+Copy-Item -LiteralPath (Join-Path $LookFontsDir 'FFL.txt') -Destination (Join-Path $licensesDir 'Fontshare-FFL.txt') -Force
+Copy-Item -LiteralPath (Join-Path $LookFontsDir 'OFL.txt') -Destination (Join-Path $licensesDir 'GeistMono-OFL.txt') -Force
+
 # ---------------------------------------------------------------- verify deploy
 Step 'Verify the deploy folder'
 $missing = @()
@@ -430,7 +443,8 @@ foreach ($required in @('SeatHub.exe', 'AntiHooking.dll', 'gamecontrollerdb.txt'
 foreach ($requiredDir in @('platforms', 'imageformats', 'tls', 'qml')) {
     if (-not (Test-Path -LiteralPath (Join-Path $DeployFolder $requiredDir))) { $missing += "$requiredDir\" }
 }
-foreach ($licenceFile in @('OpenSans-OFL.txt', 'GPL-3.0.txt', 'WRITTEN-OFFER.txt')) {
+foreach ($licenceFile in @('OpenSans-OFL.txt', 'GPL-3.0.txt', 'WRITTEN-OFFER.txt',
+        'Fontshare-FFL.txt', 'GeistMono-OFL.txt')) {
     if (-not (Test-Path -LiteralPath (Join-Path $DeployFolder "licenses\$licenceFile"))) { $missing += "licenses\$licenceFile" }
 }
 if ($missing.Count -gt 0) { throw "deploy folder is incomplete, missing: $($missing -join ', ')" }

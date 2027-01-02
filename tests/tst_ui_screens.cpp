@@ -4,15 +4,16 @@
  * QML has no compiler here: a syntax error, a missing property or a binding that
  * throws is invisible to the C++ build and only shows up when the client starts.
  * This suite loads every screen in `app/gui` that the SeatHub shell uses, and then
- * asserts the states the UI audit found missing actually render:
+ * asserts the states the UI audit found missing actually render. Account, play and
+ * settings screens have their own suites (tst_ui_account, tst_ui_play,
+ * tst_ui_settings); this one keeps what belongs to the shell:
  *
  *   1. every shell screen instantiates (a QML error fails the test)
- *   2. `Metrics` really parses the generated tokens (F15)
- *   3. Home renders each of its four states and the end-reason sentence (F1, E10)
- *   4. Sign in shows a rejected phone number's error and the resend countdown (F2, F6)
- *   5. the forced-update modal keeps `Update` tabbable and has no dismissal path (F4)
- *   6. the settings dropdown elides long option names in its popup too (E9)
- *   7. the disabled action label stays legible (F5)
+ *   2. `Metrics` really parses the generated tokens (F15), `Look` holds the new
+ *      look's values, and no font file is in the repository
+ *   3. the header, the balance pill, the menu and the signed-out notice
+ *   4. the forced-update modal keeps `Update` tabbable and has no dismissal path (F4)
+ *   5. the disabled action label stays legible (F5)
  *
  * What this suite cannot do: it cannot take a screenshot, cannot see a pixel, and
  * cannot put a real window on a screen. Loading and property inspection are the whole
@@ -20,6 +21,10 @@
  *****************************************************************************/
 
 #include "ui_fixture.h"
+
+#include <QDirIterator>
+#include <QQmlProperty>
+#include <QStyleHints>
 
 using namespace UiFixture;
 
@@ -37,15 +42,19 @@ private slots:
     void theShellGivesEverySignedInViewTheHeaderAndNeitherSignInNorTheSplash();
     void balancePillDrawsEachOfItsStates();
     void balancePillChangesColourExactlyAtTheSpecsThresholds();
-    void theBalancePillShowsTheLiveUpdatesIndicatorWhilePaused();
+    void lostLiveUpdatesShowAStripWithTryNow();
     void theBalancePillPulsesOnALiveChange();
     void theSignedOutNoticeShowsOverWhicheverScreenIsCurrent();
     void theMainWindowHostsTheSignedOutNotice();
     void everyDeliberateExitAsksTheOneEndQuestion();
-    void menuHasItsThreeItemsAndTopUpAsksTheFacadeForTheWebsite();
+    void theMenuHasTheContractsEntriesInOrder();
     void menuPopupIsWideEnoughToShowItsThreeItems();
     void menuOpensOnSpaceMovesWithArrowsAndEscapeReturnsFocusToTheTrigger();
     void theShellRoutesTheRestoreStateToTheSplashNotToSignIn();
+    void theTitleBarMovesAndSizesTheWindow();
+    void theTitleBarWorksWhileAnUpdateIsRequired();
+    void aWaitingAccountGetsItsOwnScreenWithoutAHeader();
+    void aBlockedAccountGetsItsOwnScreen();
     void theShellShowsTheMenuViewOverConnectingAndErrorAndHomeShowsTheWaitingPlay();
     void noSeatHubScreenBuildsAWebsiteAddressItself();
     void forcedUpdateModalKeepsUpdateTabbableAndUndismissable();
@@ -56,6 +65,16 @@ private slots:
     void theWindowComesBackAtTheSizeAndStateTheCustomerLeft();
     void noScreenRendersAnInternalStateOrEndReasonKey();
     void everyCustomerScreenHasSpecStates();
+    void theLookHasTheContractsValues();
+    void theFiguresOverThePictureKeepTheirColours();
+    void missingFontsFallBackWithoutAnError();
+    void noFontFileIsInTheRepository();
+    void buttonsHaveTheDrawnSizes();
+    void aDialogKeepsTheFocusInsideAndReturnsIt();
+    void aReferenceIsCopiedAndSaysSo();
+    void aToastShowsItsTextAndGoes();
+    void theWindowFrameHeaderAndADialogDraw();
+    void theMainWindowHasItsOwnFrame();
 
 private:
     // The per-screen halves of the spec-states test, each run at both desktop sizes. A QVERIFY
@@ -117,6 +136,7 @@ void TstUiScreens::everyShellScreenLoads()
     // application registers. The resource checker below covers it instead.
     const QStringList screens = {
         QStringLiteral("Tokens.qml"),        QStringLiteral("Metrics.qml"),
+        QStringLiteral("Look.qml"),          QStringLiteral("SeatHubLogo.qml"),
         QStringLiteral("SignInScreen.qml"),  QStringLiteral("HomeScreen.qml"),
         QStringLiteral("ErrorScreen.qml"),   QStringLiteral("SettingsPage.qml"),
         QStringLiteral("SessionSegue.qml"),  QStringLiteral("ForcedUpdateModal.qml"),
@@ -134,6 +154,15 @@ void TstUiScreens::everyShellScreenLoads()
                               QStringLiteral("ReconnectingScreen.qml"),
                               QStringLiteral("SeatHubIdentifierField.qml"),
                               QStringLiteral("SeatHubCountryPicker.qml"),
+                              QStringLiteral("TitleBar.qml"),
+                              QStringLiteral("ResizeEdges.qml"),
+                              QStringLiteral("SeatHubDialog.qml"),
+                              QStringLiteral("NoticeStrip.qml"),
+                              QStringLiteral("ErrorBox.qml"),
+                              QStringLiteral("ReferenceRow.qml"),
+                              QStringLiteral("SeatHubToast.qml"),
+                              QStringLiteral("WaitingScreen.qml"),
+                              QStringLiteral("BlockedScreen.qml"),
     };
 
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -252,7 +281,7 @@ void TstUiScreens::appHeaderCarriesTheWordmarkTheBalanceAndTheMenuInThatOrder()
 
     // Wordmark, then balance, then menu, left to right, each measured in the header's own
     // coordinates.
-    QObject* wordmark = findVisibleTextItem(header.data(), QStringLiteral("RentaPC"));
+    QObject* wordmark = header->findChild<QObject*>(QStringLiteral("headerLogo"));
     QVERIFY2(wordmark, "the header must carry the wordmark");
     auto xIn = [&](QObject* object) {
         double x = 0;
@@ -301,8 +330,7 @@ void TstUiScreens::theShellGivesEverySignedInViewTheHeaderAndNeitherSignInNorThe
     // Every signed-in view has it: Home (and Settings, which is a view inside home), Connecting,
     // and the error view.
     for (const QString& state : { QStringLiteral("home"), QStringLiteral("connecting"),
-                                  QStringLiteral("reconnecting"), QStringLiteral("streaming"),
-                                  QStringLiteral("error") }) {
+                                  QStringLiteral("streaming"), QStringLiteral("error") }) {
         QVERIFY2(shows(state, true), qPrintable(state + QStringLiteral(" must carry the header")));
     }
 
@@ -312,6 +340,7 @@ void TstUiScreens::theShellGivesEverySignedInViewTheHeaderAndNeitherSignInNorThe
     QVERIFY(!shows(QStringLiteral("restoring"), false));
     QVERIFY(!shows(QStringLiteral("restoring"), true));
     QVERIFY(!shows(QStringLiteral("home"), false));
+    QVERIFY2(!shows(QStringLiteral("reconnecting"), true), "reconnecting has no header");
     QVERIFY(!shows(QStringLiteral("reconnecting"), false));
     QVERIFY(!shows(QStringLiteral("error"), false));
     QVERIFY2(!shows(QStringLiteral("a state nobody named"), true),
@@ -365,8 +394,9 @@ void TstUiScreens::balancePillDrawsEachOfItsStates()
     client.setBalance(135, QStringLiteral("2 h 15 min"), false);
     QObject* value = findVisibleTextItem(pill.data(), QStringLiteral("2 h 15 min"));
     QVERIFY2(value, "the populated balance must render");
-    QCOMPARE(value->property("font").value<QFont>().family(), QString::fromLatin1(kMonoFamily));
-    QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#fafafa")));
+    QCOMPARE(value->property("font").value<QFont>().family(),
+             engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look")->property("monoFamily").toString());
+    QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#ffffff")));
     QVERIFY(!findVisibleTextItem(pill.data(), QStringLiteral("last known")));
     QVERIFY(!findVisibleTextItem(pill.data(), QStringLiteral("Unavailable")));
 
@@ -374,7 +404,7 @@ void TstUiScreens::balancePillDrawsEachOfItsStates()
     client.setBalance(8, QStringLiteral("8 min"), false);
     value = findVisibleTextItem(pill.data(), QStringLiteral("8 min"));
     QVERIFY(value);
-    QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#f59e0b")));
+    QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#e9d542")));
     QVERIFY2(findVisibleTextItem(pill.data(), QStringLiteral("▲")),
              "a low balance must carry a glyph besides the colour");
 
@@ -382,14 +412,14 @@ void TstUiScreens::balancePillDrawsEachOfItsStates()
     client.setBalance(2, QStringLiteral("2 min"), false);
     value = findVisibleTextItem(pill.data(), QStringLiteral("2 min"));
     QVERIFY(value);
-    QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#ef4444")));
+    QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#ea4f4f")));
     QVERIFY(findVisibleTextItem(pill.data(), QStringLiteral("◆")));
 
     // last known: the read failed but an earlier one succeeded. The value stays, muted, and says so.
     client.setBalance(8, QStringLiteral("8 min"), true);
     value = findVisibleTextItem(pill.data(), QStringLiteral("8 min"));
     QVERIFY2(value, "a failed read must not blank the balance");
-    QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#a3a3a3")));
+    QCOMPARE(value->property("color").value<QColor>(), QColor(QStringLiteral("#9ba1ab")));
     QVERIFY2(findVisibleTextItem(pill.data(), QStringLiteral("last known")),
              "a stale balance must be labelled");
 
@@ -453,37 +483,43 @@ void TstUiScreens::balancePillChangesColourExactlyAtTheSpecsThresholds()
     QVERIFY(!findVisibleTextItem(pill.data(), QStringLiteral("Unavailable")));
 }
 
-void TstUiScreens::theBalancePillShowsTheLiveUpdatesIndicatorWhilePaused()
+void TstUiScreens::lostLiveUpdatesShowAStripWithTryNow()
 {
-    // D-04, ADR-0067, ui.md §7 "Live-updates indicator".
+    // D-04; 10-UI-SPEC.md "Header": a strip under the header, with one action and no count of seconds.
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
     FakeShellClient client;
-    QString error;
-    QScopedPointer<QObject> pill(instantiate(&engine, QStringLiteral("BalancePill.qml"), &error));
-    QVERIFY2(pill, qPrintable(error));
-    QVERIFY(pill->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
     client.setBalance(135, QStringLiteral("2 h 15 min"), false);
+    QString error;
+    QScopedPointer<QObject> header(instantiate(&engine, QStringLiteral("AppHeader.qml"), &error));
+    QVERIFY2(header, qPrintable(error));
+    QVERIFY(header->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
 
-    QVERIFY2(!pill->property("paused").toBool(), "hidden by default");
-    QVERIFY(!findVisibleTextItem(pill.data(), QStringLiteral("Reconnecting to RentaPC…")));
-    QObject* dot = pill->findChild<QObject*>(QStringLiteral("liveUpdatesDot"));
-    QVERIFY(dot);
-    QVERIFY2(!effectivelyVisible(dot), "the warn dot must be hidden by default too");
+    QObject* strip = header->findChild<QObject*>(QStringLiteral("liveStrip"));
+    QVERIFY(strip);
+    QVERIFY2(!effectivelyVisible(strip), "hidden while live updates arrive");
+    QCOMPARE(header->property("height").toInt(), 64);
 
     client.setLiveUpdatesPaused(true);
-    QVERIFY(pill->property("paused").toBool());
-    QVERIFY2(findVisibleTextItem(pill.data(), QStringLiteral("Reconnecting to RentaPC…")),
-             "the indicator's own sentence must show while paused");
-    QVERIFY2(effectivelyVisible(dot), "a warn dot must show beside it - colour is never alone (§9)");
-    QCOMPARE(dot->property("color").value<QColor>(), QColor(QStringLiteral("#f59e0b")));
+    QVERIFY(effectivelyVisible(strip));
+    QVERIFY(findVisibleTextItem(header.data(), QStringLiteral("Reconnecting to RentaPC")));
+    QVERIFY2(header->property("height").toInt() > 64, "the header grows by the strip");
+    QObject* tryNow = header->findChild<QObject*>(QStringLiteral("liveStripRetry"));
+    QVERIFY(tryNow);
+    QCOMPARE(tryNow->property("text").toString(), QStringLiteral("Try now"));
+    QVERIFY(QMetaObject::invokeMethod(tryNow, "clicked"));
+    QCOMPARE(client.retryNows(), 1);
 
     client.setLiveUpdatesPaused(false);
-    QVERIFY2(!pill->property("paused").toBool(), "gone the moment it is live again");
-    QVERIFY(!findVisibleTextItem(pill.data(), QStringLiteral("Reconnecting to RentaPC…")));
-    QVERIFY(!effectivelyVisible(dot));
+    QVERIFY(!effectivelyVisible(strip));
+    QCOMPARE(header->property("height").toInt(), 64);
+
+    for (const QString& name : { QStringLiteral("AppHeader.qml"), QStringLiteral("BalancePill.qml") }) {
+        QVERIFY2(!readSource(guiDir() + QLatin1Char('/') + name).contains(QStringLiteral("retrySeconds")),
+                 qPrintable(name + QStringLiteral(" must not count seconds")));
+    }
 }
 
 void TstUiScreens::theBalancePillPulsesOnALiveChange()
@@ -525,40 +561,77 @@ void TstUiScreens::theBalancePillPulsesOnALiveChange()
              "other reveal in this client");
 }
 
+namespace {
+
+// A window written in a test, loaded as though it lay in app/gui, so that the parts resolve by name.
+// It has drawn one frame when it is returned.
+QQuickWindow* hostQml(QQmlEngine& engine, const QByteArray& body, QScopedPointer<QObject>& owner,
+                      QString* error)
+{
+    QQmlComponent component(&engine);
+    component.setData("import QtQuick\nimport SeatHub.Tokens 1.0\n" + body,
+                      QUrl::fromLocalFile(guiDir() + QStringLiteral("/Hosted.qml")));
+    owner.reset(component.create());
+    auto* window = qobject_cast<QQuickWindow*>(owner.data());
+    if (!window) {
+        *error = component.errorString();
+        return nullptr;
+    }
+    window->show();
+    if (!QTest::qWaitForWindowExposed(window)) {
+        *error = QStringLiteral("the window was never exposed");
+        return nullptr;
+    }
+    window->requestActivate();
+    if (window->grabWindow().isNull()) {
+        *error = QStringLiteral("the window drew no frame");
+        return nullptr;
+    }
+    return window;
+}
+
+} // namespace
+
 void TstUiScreens::theSignedOutNoticeShowsOverWhicheverScreenIsCurrent()
 {
-    // D-07, ADR-0067, the owner's design A-87; ui.md §7 "Signed-out notice".
+    // D-07, ADR-0067; 10-UI-SPEC.md "Dialog": it stays until its button or Esc.
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
     FakeShellClient client;
+    QScopedPointer<QObject> owner;
     QString error;
-    QScopedPointer<QObject> notice(
-        instantiate(&engine, QStringLiteral("SignedOutNotice.qml"), &error));
-    QVERIFY2(notice, qPrintable(error));
-    QVERIFY(notice->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
-
-    QObject* panel = notice->findChild<QObject*>(QStringLiteral("signedOutPanel"));
+    QQuickWindow* window = hostQml(engine,
+        "import QtQuick.Window\n"
+        "Window { width: 960; height: 640; SignedOutNotice {} }\n",
+        owner, &error);
+    QVERIFY2(window, qPrintable(error));
+    QObject* panel = window->findChild<QObject*>(QStringLiteral("signedOutPanel"));
     QVERIFY(panel);
+    QVERIFY(panel->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
 
     QVERIFY2(!effectivelyVisible(panel), "hidden by default");
-    QVERIFY(!findVisibleTextItem(notice.data(), QStringLiteral("You were signed out.")));
 
     client.setSignedOutNotice(true);
-    QVERIFY(effectivelyVisible(panel));
-    QVERIFY2(findVisibleTextItem(notice.data(), QStringLiteral("You were signed out.")),
-             "copy.md's own sentence, verbatim");
+    QTRY_VERIFY(effectivelyVisible(panel));
+    QVERIFY(findVisibleTextItem(window->contentItem(), QStringLiteral("You were signed out")));
+    QVERIFY(findVisibleTextItem(window->contentItem(), QStringLiteral(
+        "You were signed out from another device or by RentaPC. Sign in again to continue.")));
+    QObject* button = window->findChild<QObject*>(QStringLiteral("signedOutSignIn"));
+    QVERIFY(button);
+    QCOMPARE(button->property("text").toString(), QStringLiteral("Sign in"));
+    QTRY_VERIFY(button->property("activeFocus").toBool());
 
-    // Never dismissible, never blocking: no button, no MouseArea anywhere in the tree.
-    for (QObject* item : notice->findChildren<QObject*>()) {
-        QVERIFY2(!item->inherits("QQuickButton"), "the notice has no dismiss control");
-        QVERIFY2(!item->inherits("QQuickMouseArea"),
-                 "the notice must never take input from the screen under it");
-    }
+    // The button and Esc both acknowledge; the notice itself waits for the client.
+    QVERIFY(QMetaObject::invokeMethod(button, "clicked"));
+    QCOMPARE(client.callCount(QStringLiteral("acknowledgeSignedOutNotice")), 1);
+    QTest::keyClick(window, Qt::Key_Escape);
+    QCOMPARE(client.callCount(QStringLiteral("acknowledgeSignedOutNotice")), 2);
+    QVERIFY(effectivelyVisible(panel));
 
     client.setSignedOutNotice(false);
-    QVERIFY(!effectivelyVisible(panel));
+    QTRY_VERIFY(!effectivelyVisible(panel));
 }
 
 void TstUiScreens::theMainWindowHostsTheSignedOutNotice()
@@ -593,7 +666,7 @@ void TstUiScreens::theMainWindowHostsTheSignedOutNotice()
     QVERIFY(qrcText.contains(QStringLiteral("gui/SignedOutNotice.qml")));
 }
 
-void TstUiScreens::menuHasItsThreeItemsAndTopUpAsksTheFacadeForTheWebsite()
+void TstUiScreens::theMenuHasTheContractsEntriesInOrder()
 {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
@@ -605,47 +678,60 @@ void TstUiScreens::menuHasItsThreeItemsAndTopUpAsksTheFacadeForTheWebsite()
     QVERIFY2(menu, qPrintable(error));
     QVERIFY(menu->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
 
-    // The trigger is a real button with the accessible name `Menu`, tabbable, and 40x40.
+    // The trigger is a real button with the accessible name `Menu`, tabbable, as high as the pill.
     QObject* trigger = menu->property("trigger").value<QObject*>();
     QVERIFY(trigger);
     QVERIFY(trigger->inherits("QQuickButton"));
     QVERIFY(trigger->property("activeFocusOnTab").toBool());
-    QCOMPARE(menu->property("implicitWidth").toInt(), 40);
-    QCOMPARE(menu->property("implicitHeight").toInt(), 40);
+    QCOMPARE(menu->property("implicitHeight").toInt(), 34);
 
-    // Exactly the three items the design contract lists, in its order: Profile, Top up, Settings.
+    // The contract's entries, in its order; the empty names are the two lines.
     QObject* popup = menu->property("menu").value<QObject*>();
     QVERIFY(popup);
-    QCOMPARE(popup->property("count").toInt(), 3);
-    QObject* profile = menu->findChild<QObject*>(QStringLiteral("menuItemProfile"));
-    QObject* topUp = menu->findChild<QObject*>(QStringLiteral("menuItemTopUp"));
-    QObject* settings = menu->findChild<QObject*>(QStringLiteral("menuItemSettings"));
-    QVERIFY(profile);
-    QVERIFY(topUp);
-    QVERIFY(settings);
-    QCOMPARE(profile->property("text").toString(), QStringLiteral("Profile"));
-    QCOMPARE(topUp->property("text").toString(), QStringLiteral("Top up"));
-    QCOMPARE(settings->property("text").toString(), QStringLiteral("Settings"));
+    QStringList names;
+    QStringList texts;
+    for (int i = 0; i < popup->property("count").toInt(); ++i) {
+        QQuickItem* entry = nullptr;
+        QVERIFY(QMetaObject::invokeMethod(popup, "itemAt", Q_RETURN_ARG(QQuickItem*, entry), Q_ARG(int, i)));
+        QVERIFY(entry);
+        names.append(entry->objectName());
+        texts.append(entry->property("text").toString());
+    }
+    QCOMPARE(names, QStringList({ QStringLiteral("menuItemHome"), QStringLiteral("menuItemProfile"),
+                                  QStringLiteral("menuItemTopUp"), QStringLiteral("menuItemSettings"),
+                                  QString(), QStringLiteral("menuItemSupport"),
+                                  QStringLiteral("menuItemWebsite"), QStringLiteral("menuItemSignOut"),
+                                  QString(), QStringLiteral("menuVersion") }));
+    QCOMPARE(texts, QStringList({ QStringLiteral("Home"), QStringLiteral("Profile"),
+                                  QStringLiteral("Top up"), QStringLiteral("Settings"), QString(),
+                                  QStringLiteral("Contact support"), QStringLiteral("Open the website"),
+                                  QStringLiteral("Sign out"), QString(),
+                                  QStringLiteral("Version 9.9.9") }));
 
-    // `Top up` leaves the app, and says so with the external-link mark; the other two do not.
-    QCOMPARE(topUp->property("glyph").toString(), QStringLiteral("↗"));
-    QVERIFY(profile->property("glyph").toString().isEmpty());
-    QVERIFY(settings->property("glyph").toString().isEmpty());
+    auto entry = [&](const char* name) { return menu->findChild<QObject*>(QString::fromLatin1(name)); };
+    QVERIFY2(!entry("menuVersion")->inherits("QQuickAbstractButton"), "the version is not a button");
 
-    // `Profile` opens the customer's own page, through the facade.
-    QVERIFY(QMetaObject::invokeMethod(profile, "triggered"));
+    // The two that leave the app say so with the external-link mark; the others do not.
+    QCOMPARE(entry("menuItemTopUp")->property("glyph").toString(), QStringLiteral("\u2197"));
+    QCOMPARE(entry("menuItemWebsite")->property("glyph").toString(), QStringLiteral("\u2197"));
+    for (const char* name : { "menuItemHome", "menuItemProfile", "menuItemSettings", "menuItemSupport",
+                              "menuItemSignOut" }) {
+        QVERIFY2(entry(name)->property("glyph").toString().isEmpty(), name);
+    }
+
+    // Each entry calls its function once, and only the facade: no address is built here.
+    for (const char* name : { "menuItemHome", "menuItemProfile", "menuItemTopUp", "menuItemSettings",
+                              "menuItemSupport", "menuItemWebsite", "menuItemSignOut" }) {
+        QVERIFY2(QMetaObject::invokeMethod(entry(name), "triggered"), name);
+    }
+    QCOMPARE(client.callCount(QStringLiteral("closeSettings")), 1);
+    QCOMPARE(client.callCount(QStringLiteral("closeProfile")), 1);
     QCOMPARE(client.profileOpens(), 1);
-    QCOMPARE(client.topUps(), 0);
-    QCOMPARE(client.settingsOpens(), 0);
-
-    // Activating an item calls the facade, and only the facade: no address is built here. The URL
-    // itself is asserted against the real facade in `tst_facade_wiring`.
-    QVERIFY(QMetaObject::invokeMethod(topUp, "triggered"));
     QCOMPARE(client.topUps(), 1);
-    QCOMPARE(client.settingsOpens(), 0);
-    QVERIFY(QMetaObject::invokeMethod(settings, "triggered"));
     QCOMPARE(client.settingsOpens(), 1);
-    QCOMPARE(client.topUps(), 1);
+    QCOMPARE(client.supportOpens(), 1);
+    QCOMPARE(client.opened(), QStringList{ QStringLiteral("home") });
+    QCOMPARE(client.signOuts(), 1);
 
     const QString source = readSource(guiDir() + QStringLiteral("/SeatHubMenu.qml"));
     QVERIFY2(source.contains(QStringLiteral("client.openTopUp()")),
@@ -1178,10 +1264,15 @@ void TstUiScreens::disabledActionLabelStaysLegible()
     QQmlEngine engine;
     registerTokenSingletons(&engine);
 
+    QScopedPointer<QObject> owner;
     QString error;
-    QScopedPointer<QObject> button(instantiate(&engine, QStringLiteral("SeatHubButton.qml"), &error));
-    QVERIFY2(button, qPrintable(error));
-    button->setProperty("text", QStringLiteral("Verify and continue"));
+    QQuickWindow* window = hostQml(engine,
+        "Window { width: 400; height: 200\n"
+        "  SeatHubButton { objectName: 'action'; x: 20; y: 20; text: 'Verify and continue' }\n"
+        "}\n", owner, &error);
+    QVERIFY2(window, qPrintable(error));
+    auto* button = window->findChild<QQuickItem*>(QStringLiteral("action"));
+    QVERIFY(button);
     button->setProperty("enabled", false);
 
     QObject* contentItem = button->property("contentItem").value<QObject*>();
@@ -1189,40 +1280,42 @@ void TstUiScreens::disabledActionLabelStaysLegible()
     QVERIFY2(contentItem, "the button must draw its label through a contentItem");
     QVERIFY2(background, "the button must draw its own background");
 
-    // The contentItem is a row (the label, plus the spinner while the button is busy), so the
-    // label is the text item inside it.
-    QObject* label = nullptr;
-    for (QObject* child : contentItem->findChildren<QObject*>()) {
-        if (child->property("text").isValid() && child->property("color").isValid()) {
-            label = child;
-            break;
-        }
-    }
+    QObject* label = button->findChild<QObject*>(QStringLiteral("buttonLabel"));
     QVERIFY2(label, "the button must draw its label through a text item");
 
+    // A disabled button keeps its colours and fades as a whole to 45%. The fill animates in
+    // `Look.fast`, so read it the way it settles.
+    QCOMPARE(button->opacity(), 0.45);
+    QTRY_COMPARE(background->property("color").value<QColor>(), QColor(QStringLiteral("#e9ebee")));
     const QColor labelColor = label->property("color").value<QColor>();
-    // The fill animates in `--dur-fast` (ui.md §6), so the disabled colour arrives one
-    // animation after the state change: read it the way it settles, and in doing so prove the
-    // motion token is wired rather than merely declared.
-    QTRY_COMPARE(background->property("color").value<QColor>(),
-                 QColor(QStringLiteral("#262626")));   // surface3Default
-    const QColor fillColor = background->property("color").value<QColor>();
-    QCOMPARE(labelColor, QColor(QStringLiteral("#a3a3a3")));  // foregroundMutedDefault
+    QCOMPARE(labelColor, QColor(QStringLiteral("#08090b")));
 
-    // ui.md §3.2: disabled text may drop to 3:1, and it must not drop below. The audit
-    // measured ~1.19:1 for the old primary-foreground-on-surface-3 pair (F5).
-    const double ratio = contrastRatio(labelColor, fillColor);
+    // Disabled text may drop to 3:1 and no further, measured as drawn over the page.
+    const QColor page(QStringLiteral("#08090b"));
+    const auto drawn = [&page](const QColor& colour) {
+        return QColor::fromRgbF(colour.redF() * 0.45 + page.redF() * 0.55,
+                                colour.greenF() * 0.45 + page.greenF() * 0.55,
+                                colour.blueF() * 0.45 + page.blueF() * 0.55);
+    };
+    const double ratio = contrastRatio(drawn(labelColor), drawn(background->property("color").value<QColor>()));
     QVERIFY2(ratio >= 3.0, qPrintable(QStringLiteral("disabled label contrast is %1:1")
                                           .arg(ratio, 0, 'f', 2)));
 
-    // The focus ring is a real 2px `--focus` border on the control, from the tokens.
-    QFile buttonFile(guiDir() + QStringLiteral("/SeatHubButton.qml"));
-    QVERIFY2(buttonFile.open(QIODevice::ReadOnly), "SeatHubButton.qml must be readable");
-    const QString source = QString::fromUtf8(buttonFile.readAll());
-    QVERIFY2(source.contains(QStringLiteral("border.width: root.activeFocus ? 2 : 0")),
-             "the button must draw the spec's 2px focus ring (ui.md §9, audit F14)");
-    QVERIFY2(source.contains(QStringLiteral("Tokens.focusDefault")),
-             "the focus ring must use the focus token, not a literal colour");
+    // The focus ring: 2px of the accent, 2px outside the button, for keyboard focus only.
+    button->setProperty("enabled", true);
+    auto* ring = button->findChild<QQuickItem*>(QStringLiteral("focusRing"));
+    QVERIFY(ring);
+    QVERIFY(!ring->isVisible());
+    button->forceActiveFocus(Qt::MouseFocusReason);
+    QVERIFY(!ring->isVisible());
+    button->setFocus(false);
+    button->forceActiveFocus(Qt::TabFocusReason);
+    QVERIFY(ring->isVisible());
+    QCOMPARE(QQmlProperty::read(ring, QStringLiteral("border.width")).toInt(), 2);
+    QCOMPARE(QQmlProperty::read(ring, QStringLiteral("border.color")).value<QColor>(),
+             QColor(QStringLiteral("#e9d542")));
+    QCOMPARE(ring->width(), button->width() + 8);
+    QCOMPARE(ring->height(), button->height() + 8);
 }
 
 void TstUiScreens::agentConfigPanelMasksTheTokenAndNeverRendersIt()
@@ -1399,60 +1492,68 @@ void TstUiScreens::theWindowComesBackAtTheSizeAndStateTheCustomerLeft()
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QQmlEngine engine;
     registerTokenSingletons(&engine);
-    QQmlComponent component(&engine,
-                            QUrl::fromLocalFile(guiDir() + QStringLiteral("/SessionSegue.qml")));
-    QScopedPointer<QObject> segue(component.create());
-    QVERIFY2(segue, qPrintable(component.errorString()));
 
-    QQuickWindow window;
-    QScreen* screen = QGuiApplication::primaryScreen();
-    QVERIFY2(screen, "the window test needs a screen");
-    const QRect available = screen->availableGeometry();
-    QVERIFY2(available.width() >= 640 && available.height() >= 480,
-             "the screen is too small to prove a windowed restore");
-    QRect left(available.x() + 40, available.y() + 40,
-               available.width() * 7 / 10, available.height() * 7 / 10);
-    const QRect chosenWhileHidden(available.x() + 20, available.y() + 20,
-                                  qMax(320, available.width() * 2 / 5),
-                                  qMax(240, available.height() * 2 / 5));
-    QVERIFY2(left != chosenWhileHidden, "the two saved geometries must differ");
-    window.setGeometry(left);
-    window.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&window));
-    left = window.geometry();
-    QVERIFY2(left != chosenWhileHidden,
-             "the real windowed geometry must differ from the geometry chosen while hidden");
-    segue->setProperty("window", QVariant::fromValue<QObject*>(&window));
+    // Once with Windows' frame and once with the flags `main.qml` sets for its own.
+    const Qt::WindowFlags framed = Qt::Window;
+    const Qt::WindowFlags frameless = Qt::Window | Qt::FramelessWindowHint
+                                      | Qt::WindowMinMaxButtonsHint | Qt::WindowSystemMenuHint;
+    for (const Qt::WindowFlags flags : { framed, frameless }) {
+        QQmlComponent component(&engine,
+                                QUrl::fromLocalFile(guiDir() + QStringLiteral("/SessionSegue.qml")));
+        QScopedPointer<QObject> segue(component.create());
+        QVERIFY2(segue, qPrintable(component.errorString()));
 
-    const QMetaObject* segueMeta = segue->metaObject();
-    const int savedGeometryIndex = segueMeta->indexOfProperty("savedGeometry");
-    const int savedVisibilityIndex = segueMeta->indexOfProperty("savedVisibility");
-    QVERIFY2(savedGeometryIndex >= 0, "SessionSegue must keep the geometry it saved");
-    QVERIFY2(savedVisibilityIndex >= 0, "SessionSegue must keep the visibility it saved");
+        QQuickWindow window;
+        QScreen* screen = QGuiApplication::primaryScreen();
+        QVERIFY2(screen, "the window test needs a screen");
+        const QRect available = screen->availableGeometry();
+        QVERIFY2(available.width() >= 640 && available.height() >= 480,
+                 "the screen is too small to prove a windowed restore");
+        QRect left(available.x() + 40, available.y() + 40,
+                   available.width() * 7 / 10, available.height() * 7 / 10);
+        const QRect chosenWhileHidden(available.x() + 20, available.y() + 20,
+                                      qMax(320, available.width() * 2 / 5),
+                                      qMax(240, available.height() * 2 / 5));
+        QVERIFY2(left != chosenWhileHidden, "the two saved geometries must differ");
+        window.setFlags(flags);
+        window.setGeometry(left);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        left = window.geometry();
+        QVERIFY2(left != chosenWhileHidden,
+                 "the real windowed geometry must differ from the geometry chosen while hidden");
+        segue->setProperty("window", QVariant::fromValue<QObject*>(&window));
 
-    // (a) Windowed: save A on the hide, let Windows pick B while hidden, and come back at A.
-    QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
-    QVERIFY2(!window.isVisible(), "connectionStarted must hide the window");
-    QCOMPARE(segue->property("savedGeometry").toRectF().toRect(), left);
-    QCOMPARE(segue->property("savedVisibility").toInt(), int(QWindow::Windowed));
+        const QMetaObject* segueMeta = segue->metaObject();
+        const int savedGeometryIndex = segueMeta->indexOfProperty("savedGeometry");
+        const int savedVisibilityIndex = segueMeta->indexOfProperty("savedVisibility");
+        QVERIFY2(savedGeometryIndex >= 0, "SessionSegue must keep the geometry it saved");
+        QVERIFY2(savedVisibilityIndex >= 0, "SessionSegue must keep the visibility it saved");
 
-    window.setGeometry(chosenWhileHidden);
-    QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
-    QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
-    QTRY_COMPARE_WITH_TIMEOUT(window.geometry(), left, 5000);
+        // (a) Windowed: save A on the hide, let Windows pick B while hidden, and come back at A.
+        QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
+        QVERIFY2(!window.isVisible(), "connectionStarted must hide the window");
+        QCOMPARE(segue->property("savedGeometry").toRectF().toRect(), left);
+        QCOMPARE(segue->property("savedVisibility").toInt(), int(QWindow::Windowed));
 
-    // (b) Maximised: it must still be maximised when it comes back, whatever happened while hidden.
-    window.setGeometry(left);
-    window.showMaximized();
-    QTRY_COMPARE_WITH_TIMEOUT(window.visibility(), QWindow::Maximized, 5000);
-    QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
-    QVERIFY2(!window.isVisible(), "connectionStarted must hide the maximised window");
-    QCOMPARE(segue->property("savedVisibility").toInt(), int(QWindow::Maximized));
-    window.setVisibility(QWindow::Windowed);
-    window.setGeometry(chosenWhileHidden);
-    QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
-    QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
-    QTRY_COMPARE_WITH_TIMEOUT(window.visibility(), QWindow::Maximized, 5000);
+        window.setGeometry(chosenWhileHidden);
+        QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
+        QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(window.geometry(), left, 5000);
+
+        // (b) Maximised: it must still be maximised when it comes back, whatever happened while hidden.
+        window.setGeometry(left);
+        window.showMaximized();
+        QTRY_COMPARE_WITH_TIMEOUT(window.visibility(), QWindow::Maximized, 5000);
+        QVERIFY(QMetaObject::invokeMethod(segue.data(), "connectionStarted"));
+        QVERIFY2(!window.isVisible(), "connectionStarted must hide the maximised window");
+        QCOMPARE(segue->property("savedVisibility").toInt(), int(QWindow::Maximized));
+        window.setVisibility(QWindow::Windowed);
+        window.setGeometry(chosenWhileHidden);
+        QVERIFY(QMetaObject::invokeMethod(segue.data(), "sessionReadyForDeletion"));
+        QTRY_VERIFY_WITH_TIMEOUT(window.isVisible(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(window.visibility(), QWindow::Maximized, 5000);
+    }
 }
 
 void TstUiScreens::noScreenRendersAnInternalStateOrEndReasonKey()
@@ -1498,7 +1599,7 @@ void TstUiScreens::checkHeaderAt(const QSize& size)
 
     QObject* pill = header->findChild<QObject*>(QStringLiteral("balancePill"));
     QVERIFY(pill);
-    QCOMPARE(qobject_cast<QQuickItem*>(pill)->height(), 32.0);
+    QCOMPARE(qobject_cast<QQuickItem*>(pill)->height(), 34.0);
 
     // The persistent balance in each of its states: always on screen, always named `Your credit`, and
     // the state is in the words as well as the colour.
@@ -1527,27 +1628,27 @@ void TstUiScreens::checkHeaderAt(const QSize& size)
         }
     }
 
-    // The menu: 40x40 trigger named `Menu`, the only tab stop in the header (the balance is data),
+    // The menu: a 34px account button named `Menu`, the only tab stop in the header (the balance is data),
     // three items in order named by their words; the external-link mark is not read out.
     QObject* menu = header->findChild<QObject*>(QStringLiteral("seatHubMenu"));
     QVERIFY(menu);
     QObject* trigger = menu->property("trigger").value<QObject*>();
     QVERIFY(trigger);
     QCOMPARE(spokenName(trigger), QStringLiteral("Menu"));
-    QCOMPARE(qobject_cast<QQuickItem*>(trigger)->width(), 40.0);
-    QCOMPARE(qobject_cast<QQuickItem*>(trigger)->height(), 40.0);
+    QCOMPARE(qobject_cast<QQuickItem*>(trigger)->height(), 34.0);
     COMPARE_TABS( QStringList{ QStringLiteral("Menu") });
-    // WINDOWS #28: the `menu` mark at the ui.md §8 inline 20px, inside the 40x40 trigger.
+    // The arrow beside the name is decoration only.
     QObject* menuGlyph = menu->findChild<QObject*>(QStringLiteral("menuGlyph"));
     QVERIFY(menuGlyph);
-    expectInlineGlyph(menuGlyph, where + QStringLiteral(", menu mark"),
-                      qobject_cast<QQuickItem*>(trigger)->height());
-    QVERIFY2(!QTest::currentTestFailed(), qPrintable(where));
     QVERIFY(accessibleIgnored(menuGlyph));
-    const QStringList items = { QStringLiteral("menuItemProfile"), QStringLiteral("menuItemTopUp"),
-                                QStringLiteral("menuItemSettings") };
-    const QStringList itemNames = { QStringLiteral("Profile"), QStringLiteral("Top up"),
-                                    QStringLiteral("Settings") };
+    const QStringList items = { QStringLiteral("menuItemHome"), QStringLiteral("menuItemProfile"),
+                                QStringLiteral("menuItemTopUp"), QStringLiteral("menuItemSettings"),
+                                QStringLiteral("menuItemSupport"), QStringLiteral("menuItemWebsite"),
+                                QStringLiteral("menuItemSignOut") };
+    const QStringList itemNames = { QStringLiteral("Home"), QStringLiteral("Profile"),
+                                    QStringLiteral("Top up"), QStringLiteral("Settings"),
+                                    QStringLiteral("Contact support"), QStringLiteral("Open the website"),
+                                    QStringLiteral("Sign out") };
     for (int i = 0; i < items.size(); ++i) {
         QObject* menuItem = menu->findChild<QObject*>(items.at(i));
         QVERIFY2(menuItem, qPrintable(items.at(i)));
@@ -1556,14 +1657,12 @@ void TstUiScreens::checkHeaderAt(const QSize& size)
     }
     QObject* topUpItem = menu->findChild<QObject*>(QStringLiteral("menuItemTopUp"));
     {
-        // WINDOWS #28: the external-link mark on Top up at the ui.md §8 inline 20px, inside the 40px row.
+        // The external-link mark on Top up is decoration, not read out.
         const QList<QObject*> rowGlyphs = deepChildren(topUpItem, QStringLiteral("rowGlyph"));
         QVERIFY2(!rowGlyphs.isEmpty(), qPrintable(where));
         for (QObject* glyph : rowGlyphs) {
             QVERIFY2(accessibleIgnored(glyph), "the external-link mark is decoration");
-            expectInlineGlyph(glyph, where + QStringLiteral(", menu row mark"), 40.0);
         }
-        QVERIFY2(!QTest::currentTestFailed(), qPrintable(where));
     }
 
     // Wordmark, balance and menu all fit the header at this width.
@@ -1620,18 +1719,26 @@ void TstUiScreens::everyCustomerScreenHasSpecStates()
         QQmlEngine engine;
         registerTokenSingletons(&engine);
         FakeShellClient client;
+        QScopedPointer<QObject> owner;
         QString error;
-        QScopedPointer<QObject> notice(instantiate(&engine, QStringLiteral("SignedOutNotice.qml"), &error));
-        QVERIFY2(notice, qPrintable(error));
-        QVERIFY(notice->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
-        QObject* panel = notice->findChild<QObject*>(QStringLiteral("signedOutPanel"));
+        QQuickWindow* window = hostQml(engine,
+            "import QtQuick.Window\n"
+            "Window { width: 960; height: 640; SignedOutNotice {} }\n",
+            owner, &error);
+        QVERIFY2(window, qPrintable(error));
+        QObject* panel = window->findChild<QObject*>(QStringLiteral("signedOutPanel"));
         QVERIFY(panel);
+        QVERIFY(panel->setProperty("client", QVariant::fromValue(static_cast<QObject*>(&client))));
         QVERIFY(!isShown(panel));
         client.setSignedOutNotice(true);
-        QVERIFY(isShown(panel));
-        QCOMPARE(accessibleName(panel), QStringLiteral("You were signed out."));
-        QCOMPARE(accessibleRole(panel), int(QAccessible::AlertMessage));
-        QVERIFY(controlsUnder(notice.data(), false).isEmpty());
+        QTRY_VERIFY(isShown(panel));
+        QObject* card = window->findChild<QObject*>(QStringLiteral("dialogCard"));
+        QVERIFY(card);
+        QCOMPARE(accessibleName(card), QStringLiteral("You were signed out"));
+        QCOMPARE(accessibleRole(card), int(QAccessible::Dialog));
+        QObject* button = window->findChild<QObject*>(QStringLiteral("signedOutSignIn"));
+        QVERIFY(button);
+        QCOMPARE(accessibleName(button), QStringLiteral("Sign in"));
     }
 
     // WINDOWS 25, 26 and 28: the geometric characters that stand in for the spec's icons are the same
@@ -1672,6 +1779,517 @@ void TstUiScreens::everyCustomerScreenHasSpecStates()
             }
         }
     }
+}
+
+void TstUiScreens::theLookHasTheContractsValues()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    QObject* look = engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look");
+    QVERIFY2(look, "Look is not registered");
+
+    QCOMPARE(look->property("page").value<QColor>(), QColor(QStringLiteral("#08090b")));
+    QCOMPARE(look->property("accent").value<QColor>(), QColor(QStringLiteral("#e9d542")));
+    QCOMPARE(look->property("danger").value<QColor>(), QColor(QStringLiteral("#ea4f4f")));
+    // QML reads a name that starts with `on` as a signal handler where it is assigned, so these two
+    // are checked to arrive as plain colours.
+    QCOMPARE(look->property("onAccent").value<QColor>(), QColor(QStringLiteral("#08090b")));
+    QCOMPARE(look->property("onPrimary").value<QColor>(), QColor(QStringLiteral("#08090b")));
+    QCOMPARE(look->property("radiusCard").toInt(), 12);
+    QCOMPARE(look->property("buttonHeight").toInt(), 44);
+
+    QVariant points;
+    QVERIFY(QMetaObject::invokeMethod(look, "pt", Q_RETURN_ARG(QVariant, points),
+                                      Q_ARG(QVariant, QVariant(14.5))));
+    QCOMPARE(points.toDouble(), 10.875);
+}
+
+void TstUiScreens::theFiguresOverThePictureKeepTheirColours()
+{
+    // The figures drawn over the streamed picture read `Tokens`, not `Look`, and keep their colours.
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    QObject* tokens = engine.singletonInstance<QObject*>("SeatHub.Tokens", "Tokens");
+    QVERIFY(tokens);
+    QCOMPARE(tokens->property("destructiveDefault").value<QColor>(),
+             QColor(QStringLiteral("#ef4444")));
+}
+
+void TstUiScreens::missingFontsFallBackWithoutAnError()
+{
+    const QByteArray named = qgetenv("SEATHUB_FONTS_DIR");
+    qunsetenv("SEATHUB_FONTS_DIR");
+    const auto restore = qScopeGuard([&named]() {
+        if (!named.isEmpty()) {
+            qputenv("SEATHUB_FONTS_DIR", named);
+        }
+    });
+
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    QObject* look = engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look");
+    QVERIFY2(look, "Look is not registered");
+
+    QTemporaryDir empty;
+    QVERIFY(empty.isValid());
+    LookFonts::apply(look, empty.path());
+
+    QCOMPARE(look->property("titleFamily").toString(), QStringLiteral("Segoe UI"));
+    QCOMPARE(look->property("textFamily").toString(), QStringLiteral("Segoe UI"));
+    QCOMPARE(look->property("monoFamily").toString(), QStringLiteral("Consolas"));
+}
+
+void TstUiScreens::noFontFileIsInTheRepository()
+{
+    // D-10: the new fonts are fetched and compiled in by the build, never committed.
+    const QStringList names = { QStringLiteral("Satoshi"), QStringLiteral("Cabinet"),
+                                QStringLiteral("GeistMono"), QStringLiteral("Chillax"),
+                                QStringLiteral("Bespoke") };
+    QDirIterator files(QDir::cleanPath(guiDir() + QStringLiteral("/..")), QDir::Files,
+                       QDirIterator::Subdirectories);
+    int seen = 0;
+    while (files.hasNext()) {
+        files.next();
+        ++seen;
+        for (const QString& name : names) {
+            QVERIFY2(!files.fileName().contains(name, Qt::CaseInsensitive),
+                     qPrintable(files.filePath()));
+        }
+    }
+    QVERIFY2(seen > 100, "app/ was not walked");
+}
+
+void TstUiScreens::buttonsHaveTheDrawnSizes()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    QScopedPointer<QObject> owner;
+    QString error;
+    QQuickWindow* window = hostQml(engine,
+        "Window { width: 960; height: 640\n"
+        "  Column {\n"
+        "    SeatHubButton { objectName: 'normal'; text: 'Play' }\n"
+        "    SeatHubButton { objectName: 'large'; size: 'large'; text: 'Sign in' }\n"
+        "    SeatHubButton { objectName: 'small'; size: 'small'; text: 'Try now' }\n"
+        "    SeatHubButton { objectName: 'off'; enabled: false; text: 'Play' }\n"
+        "  }\n"
+        "}\n", owner, &error);
+    QVERIFY2(window, qPrintable(error));
+
+    struct Drawn { const char* name; qreal height; qreal side; };
+    for (const Drawn& drawn : { Drawn{ "normal", 44, 20 }, Drawn{ "large", 50, 20 },
+                                Drawn{ "small", 36, 14 } }) {
+        auto* button = window->findChild<QQuickItem*>(QLatin1String(drawn.name));
+        QVERIFY2(button, drawn.name);
+        auto* content = button->property("contentItem").value<QQuickItem*>();
+        QVERIFY2(content, drawn.name);
+        QCOMPARE(button->height(), drawn.height);
+        QCOMPARE(button->property("leftPadding").toReal(), drawn.side);
+        QCOMPARE(button->property("rightPadding").toReal(), drawn.side);
+        QCOMPARE(button->implicitWidth(), content->implicitWidth() + 2 * drawn.side);
+        QCOMPARE(button->opacity(), 1.0);
+    }
+
+    auto* off = window->findChild<QQuickItem*>(QStringLiteral("off"));
+    QVERIFY(off);
+    QCOMPARE(off->opacity(), 0.45);
+}
+
+void TstUiScreens::aDialogKeepsTheFocusInsideAndReturnsIt()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    QScopedPointer<QObject> owner;
+    QString error;
+    QQuickWindow* window = hostQml(engine,
+        "Window { width: 960; height: 640\n"
+        "  SeatHubButton { objectName: 'outside'; text: 'Outside' }\n"
+        "  SeatHubDialog {\n"
+        "    objectName: 'dialog'; title: 'Sign out?'; text: 'You can sign in again at any time.'\n"
+        "    actions: [\n"
+        "      SeatHubButton { objectName: 'first'; text: 'Sign out' },\n"
+        "      SeatHubButton { objectName: 'second'; text: 'Cancel'; variant: 'cancel' }\n"
+        "    ]\n"
+        "  }\n"
+        "}\n", owner, &error);
+    QVERIFY2(window, qPrintable(error));
+
+    auto* outside = window->findChild<QQuickItem*>(QStringLiteral("outside"));
+    QObject* dialog = window->findChild<QObject*>(QStringLiteral("dialog"));
+    auto* first = window->findChild<QQuickItem*>(QStringLiteral("first"));
+    auto* second = window->findChild<QQuickItem*>(QStringLiteral("second"));
+    QVERIFY(outside && dialog && first && second);
+    QVERIFY(!dialog->property("visible").toBool());
+
+    outside->forceActiveFocus(Qt::TabFocusReason);
+    QTRY_COMPARE(window->activeFocusItem(), outside);
+    QSignalSpy dismissed(dialog, SIGNAL(dismissed()));
+
+    dialog->setProperty("open", true);
+    QVERIFY(dialog->property("visible").toBool());
+    QTRY_COMPARE(window->activeFocusItem(), first);
+
+    // Its dark ground starts below the title bar.
+    auto* ground = window->findChild<QQuickItem*>(QStringLiteral("dialogBackdrop"));
+    QVERIFY(ground);
+    QCOMPARE(ground->mapToScene(QPointF(0, 0)).y(), 34.0);
+    QCOMPARE(ground->width(), 960.0);
+    QCOMPARE(ground->height(), 606.0);
+
+    for (QQuickItem* expected : { second, first, second }) {
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_COMPARE(window->activeFocusItem(), expected);
+    }
+    for (QQuickItem* expected : { first, second }) {
+        QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QTRY_COMPARE(window->activeFocusItem(), expected);
+    }
+
+    QTest::keyClick(window, Qt::Key_Escape);
+    QCOMPARE(dismissed.count(), 1);
+
+    dialog->setProperty("open", false);
+    QVERIFY(!dialog->property("visible").toBool());
+    QTRY_COMPARE(window->activeFocusItem(), outside);
+
+    dialog->setProperty("open", true);
+    QVERIFY(dialog->property("visible").toBool());
+    QTRY_COMPARE(window->activeFocusItem(), first);
+}
+
+void TstUiScreens::aReferenceIsCopiedAndSaysSo()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    FakeShellClient client;
+    engine.rootContext()->setContextProperty(QStringLiteral("fake"), &client);
+    QScopedPointer<QObject> owner;
+    QString error;
+    QQuickWindow* window = hostQml(engine,
+        "Window { width: 960; height: 640\n"
+        "  ReferenceRow { objectName: 'row'; client: fake; reference: 'SH-4F7KQ2' }\n"
+        "}\n", owner, &error);
+    QVERIFY2(window, qPrintable(error));
+
+    auto* row = window->findChild<QQuickItem*>(QStringLiteral("row"));
+    QObject* copy = window->findChild<QObject*>(QStringLiteral("copyReference"));
+    QObject* code = window->findChild<QObject*>(QStringLiteral("referenceCode"));
+    QVERIFY(row && copy && code);
+    QCOMPARE(accessibleName(copy), QStringLiteral("Copy reference"));
+    QCOMPARE(copy->property("width").toReal(), 28.0);
+    QCOMPARE(copy->property("height").toReal(), 28.0);
+    QCOMPARE(code->property("text").toString(), QStringLiteral("SH-4F7KQ2"));
+    const qreal width = row->width();
+
+    QVERIFY(QMetaObject::invokeMethod(copy, "clicked"));
+    QCOMPARE(client.copied(), QStringList{ QStringLiteral("SH-4F7KQ2") });
+    QCOMPARE(code->property("text").toString(), QStringLiteral("Copied"));
+    QCOMPARE(row->width(), width);
+
+    QTest::qWait(1500);
+    QCOMPARE(code->property("text").toString(), QStringLiteral("Copied"));
+    QTRY_COMPARE_WITH_TIMEOUT(code->property("text").toString(), QStringLiteral("SH-4F7KQ2"), 1500);
+    QCOMPARE(row->width(), width);
+}
+
+void TstUiScreens::aToastShowsItsTextAndGoes()
+{
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    QScopedPointer<QObject> owner;
+    QString error;
+    QQuickWindow* window = hostQml(engine,
+        "Window { width: 960; height: 640\n"
+        "  SeatHubButton { objectName: 'outside'; text: 'Outside' }\n"
+        "  SeatHubToast { objectName: 'toast' }\n"
+        "}\n", owner, &error);
+    QVERIFY2(window, qPrintable(error));
+
+    auto* outside = window->findChild<QQuickItem*>(QStringLiteral("outside"));
+    QObject* toast = window->findChild<QObject*>(QStringLiteral("toast"));
+    QObject* words = window->findChild<QObject*>(QStringLiteral("toastText"));
+    QVERIFY(outside && toast && words);
+    QVERIFY(!effectivelyVisible(words));
+    outside->forceActiveFocus(Qt::TabFocusReason);
+    QTRY_COMPARE(window->activeFocusItem(), outside);
+
+    QVERIFY(QMetaObject::invokeMethod(toast, "show", Q_ARG(QVariant, QStringLiteral("Signed out"))));
+    QVERIFY(effectivelyVisible(words));
+    QCOMPARE(words->property("text").toString(), QStringLiteral("Signed out"));
+    QCOMPARE(window->activeFocusItem(), outside);
+
+    // A second text replaces the first and gets its own full stay.
+    QTest::qWait(1000);
+    QVERIFY(QMetaObject::invokeMethod(toast, "show", Q_ARG(QVariant, QStringLiteral("PC placed on hold"))));
+    QCOMPARE(words->property("text").toString(), QStringLiteral("PC placed on hold"));
+    QTest::qWait(1900);
+    QVERIFY(effectivelyVisible(words));
+    QTRY_VERIFY_WITH_TIMEOUT(!effectivelyVisible(words), 2000);
+    QCOMPARE(window->activeFocusItem(), outside);
+}
+
+void TstUiScreens::theTitleBarMovesAndSizesTheWindow()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    QScopedPointer<QObject> owner;
+    QString error;
+    QQuickWindow* window = hostQml(engine,
+        "import QtQuick.Window\n"
+        "Window { id: win; width: 960; height: 640\n"
+        "  flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint\n"
+        "  TitleBar { objectName: 'bar'; window: win; anchors.left: parent.left; anchors.right: parent.right }\n"
+        "}\n",
+        owner, &error);
+    QVERIFY2(window, qPrintable(error));
+
+    auto* bar = window->findChild<QQuickItem*>(QStringLiteral("bar"));
+    auto* minimise = window->findChild<QQuickItem*>(QStringLiteral("minimiseButton"));
+    auto* maximise = window->findChild<QQuickItem*>(QStringLiteral("maximiseButton"));
+    auto* close = window->findChild<QQuickItem*>(QStringLiteral("closeButton"));
+    QVERIFY(bar && minimise && maximise && close);
+    QCOMPARE(bar->height(), 34.0);
+    QCOMPARE(accessibleName(minimise), QStringLiteral("Minimise"));
+    QCOMPARE(accessibleName(maximise), QStringLiteral("Maximise"));
+    QCOMPARE(accessibleName(close), QStringLiteral("Close"));
+
+    auto press = [&](QQuickItem* item) {
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+    };
+
+    press(maximise);
+    QTRY_COMPARE_WITH_TIMEOUT(window->visibility(), QWindow::Maximized, 5000);
+    QTRY_COMPARE(accessibleName(maximise), QStringLiteral("Restore"));
+    QVERIFY(!window->grabWindow().isNull());
+    press(maximise);
+    QTRY_COMPARE_WITH_TIMEOUT(window->visibility(), QWindow::Windowed, 5000);
+
+    // A double click on the bar does the same, both ways.
+    QVERIFY(!window->grabWindow().isNull());
+    QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, QPoint(window->width() / 2, 17));
+    QTRY_COMPARE_WITH_TIMEOUT(window->visibility(), QWindow::Maximized, 5000);
+    QVERIFY(!window->grabWindow().isNull());
+    QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 50);
+    QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, QPoint(window->width() / 2, 17));
+    QTRY_COMPARE_WITH_TIMEOUT(window->visibility(), QWindow::Windowed, 5000);
+
+    window->showFullScreen();
+    QTRY_VERIFY_WITH_TIMEOUT(!bar->isVisible(), 5000);
+    window->showNormal();
+    QTRY_VERIFY_WITH_TIMEOUT(bar->isVisible(), 5000);
+
+    QVERIFY(!window->grabWindow().isNull());
+    press(minimise);
+    QTRY_COMPARE_WITH_TIMEOUT(window->visibility(), QWindow::Minimized, 5000);
+    window->showNormal();
+    QTRY_COMPARE_WITH_TIMEOUT(window->visibility(), QWindow::Windowed, 5000);
+
+    QVERIFY(!window->grabWindow().isNull());
+    press(close);
+    QTRY_VERIFY_WITH_TIMEOUT(!window->isVisible(), 5000);
+}
+
+void TstUiScreens::theTitleBarWorksWhileAnUpdateIsRequired()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+
+    FakeUpdates updates;
+    QScopedPointer<QObject> owner;
+    QString error;
+    QQuickWindow* window = hostQml(engine,
+        "import QtQuick.Window\n"
+        "Window { id: win; width: 960; height: 640; property int reached: 0\n"
+        "  flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint\n"
+        "  MouseArea { anchors.fill: parent; onClicked: win.reached++ }\n"
+        "  TitleBar { window: win; anchors.left: parent.left; anchors.right: parent.right }\n"
+        "  ForcedUpdateModal { objectName: 'modal' }\n"
+        "}\n",
+        owner, &error);
+    QVERIFY2(window, qPrintable(error));
+
+    auto* modal = window->findChild<QQuickItem*>(QStringLiteral("modal"));
+    QVERIFY(modal);
+    QVERIFY(modal->setProperty("updates", QVariant::fromValue(static_cast<QObject*>(&updates))));
+    updates.offerUpdate();
+    QTRY_VERIFY(modal->isVisible());
+    QVERIFY(!window->grabWindow().isNull());
+
+    // Below the bar nothing behind the update window is reached.
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, QPoint(40, 200));
+    QCOMPARE(window->property("reached").toInt(), 0);
+
+    auto press = [&](const char* name) {
+        auto* item = window->findChild<QQuickItem*>(QString::fromLatin1(name));
+        QVERIFY2(item, name);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+    };
+    press("minimiseButton");
+    QTRY_COMPARE_WITH_TIMEOUT(window->visibility(), QWindow::Minimized, 5000);
+    window->showNormal();
+    QTRY_COMPARE_WITH_TIMEOUT(window->visibility(), QWindow::Windowed, 5000);
+    QVERIFY(!window->grabWindow().isNull());
+    press("closeButton");
+    QTRY_VERIFY_WITH_TIMEOUT(!window->isVisible(), 5000);
+}
+
+void TstUiScreens::aWaitingAccountGetsItsOwnScreenWithoutAHeader()
+{
+    // `main.qml` needs the real facade type, so the routing is read as source.
+    const QString main = readSource(guiDir() + QStringLiteral("/main.qml"));
+    QVERIFY(main.contains(QRegularExpression(
+        QStringLiteral("case \"home\":\\s+return seatHub\\.accountWaiting \\? waitingComponent"))));
+    QVERIFY(main.contains(QStringLiteral("!(seatHub.appState === \"home\" && seatHub.accountWaiting)")));
+    QVERIFY(main.contains(QStringLiteral("function onAccountWaitingChanged()")));
+    QVERIFY(main.contains(QStringLiteral("WaitingScreen {")));
+
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    FakeShellClient client;
+    engine.rootContext()->setContextProperty(QStringLiteral("fake"), &client);
+
+    QScopedPointer<QObject> owner;
+    QString error;
+    QQuickWindow* window = hostQml(engine,
+        "import QtQuick.Window\n"
+        "Window { width: 960; height: 640; WaitingScreen { anchors.fill: parent; client: fake } }\n",
+        owner, &error);
+    QVERIFY2(window, qPrintable(error));
+    QCOMPARE(client.callCount(QStringLiteral("loadContact")), 1);
+    for (const char* words : { "Your account is waiting for activation",
+                               "This page opens by itself when your account is active." }) {
+        QVERIFY2(findVisibleTextItem(window->contentItem(), QString::fromLatin1(words)), words);
+    }
+    QObject* message = window->findChild<QObject*>(QStringLiteral("waitingMessage"));
+    QObject* signOut = window->findChild<QObject*>(QStringLiteral("waitingSignOut"));
+    QVERIFY(message && signOut);
+    QCOMPARE(message->property("text").toString(), QStringLiteral("Message us on WhatsApp"));
+    QCOMPARE(signOut->property("text").toString(), QStringLiteral("Sign out"));
+    QVERIFY(QMetaObject::invokeMethod(message, "clicked"));
+    QCOMPARE(client.activationOpens(), 1);
+    QVERIFY(QMetaObject::invokeMethod(signOut, "clicked"));
+    QCOMPARE(client.signOuts(), 1);
+}
+
+void TstUiScreens::aBlockedAccountGetsItsOwnScreen()
+{
+    const QString main = readSource(guiDir() + QStringLiteral("/main.qml"));
+    QVERIFY(main.contains(QRegularExpression(QStringLiteral("case \"blocked\":\\s+return blockedComponent"))));
+    QVERIFY(main.contains(QStringLiteral("BlockedScreen {")));
+    const QRegularExpression rule(
+        QStringLiteral("function showsHeader\\(state, signedIn\\) \\{(.*?)\\n    \\}"),
+        QRegularExpression::DotMatchesEverythingOption);
+    QVERIFY(!rule.match(main).captured(1).contains(QStringLiteral("blocked")));
+
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QQmlEngine engine;
+    registerTokenSingletons(&engine);
+    FakeShellClient client;
+    client.setBlocked(QStringLiteral("<b>Shared password</b>"), QStringLiteral("SH-7D3MKE"));
+    engine.rootContext()->setContextProperty(QStringLiteral("fake"), &client);
+
+    QScopedPointer<QObject> owner;
+    QString error;
+    QQuickWindow* window = hostQml(engine,
+        "import QtQuick.Window\n"
+        "Window { width: 960; height: 640; BlockedScreen { anchors.fill: parent; client: fake } }\n",
+        owner, &error);
+    QVERIFY2(window, qPrintable(error));
+    // The server's reason is shown as it was sent, never as markup.
+    for (const char* words : { "This account is blocked", "<b>Shared password</b>", "SH-7D3MKE",
+                               "If you think this is a mistake, contact RentaPC support." }) {
+        QVERIFY2(findVisibleTextItem(window->contentItem(), QString::fromLatin1(words)), words);
+    }
+    QObject* reason = window->findChild<QObject*>(QStringLiteral("blockedReason"));
+    QVERIFY(reason);
+    QCOMPARE(reason->property("textFormat").toInt(), int(Qt::PlainText));
+
+    QObject* support = window->findChild<QObject*>(QStringLiteral("blockedSupport"));
+    QObject* other = window->findChild<QObject*>(QStringLiteral("blockedOtherAccount"));
+    QVERIFY(support && other);
+    QCOMPARE(support->property("text").toString(), QStringLiteral("Contact support"));
+    QCOMPARE(other->property("text").toString(), QStringLiteral("Use another account"));
+    QVERIFY(QMetaObject::invokeMethod(support, "clicked"));
+    QCOMPARE(client.supportOpens(), 1);
+    QVERIFY(QMetaObject::invokeMethod(other, "clicked"));
+    QCOMPARE(client.callCount(QStringLiteral("useAnotherAccount")), 1);
+}
+
+// The frame, the header and one dialog in the whole window, at the usual and the smallest size. The
+// pictures are saved only when SEATHUB_LOOK_DIR names a folder. Name and numbers are made up.
+void TstUiScreens::theWindowFrameHeaderAndADialogDraw()
+{
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    const QList<QSize> sizes{ QSize(1100, 720), QSize(960, 640) };
+    const QStringList states{ QStringLiteral("frame"), QStringLiteral("header"), QStringLiteral("dialog") };
+
+    for (const QSize& size : sizes) {
+        for (const QString& state : states) {
+            QQmlEngine engine;
+            registerTokenSingletons(&engine);
+            FakeShellClient client;
+            client.setIdentity(QStringLiteral("player"));
+            client.setAccount(QStringLiteral("player"), QStringLiteral("player@example.com"), QString(), true);
+            client.setBalance(135, QStringLiteral("2 h 15 min"), false);
+
+            const QByteArray screen = state == QLatin1String("dialog")
+                ? QByteArray("SeatHubDialog {\n"
+                             "  title: 'You were signed out'\n"
+                             "  text: 'You were signed out from another device or by RentaPC. Sign in again to continue.'\n"
+                             "  actions: [ SeatHubButton { text: 'Sign in' } ]\n"
+                             "  open: true\n"
+                             "}")
+                : QByteArray();
+
+            LookWindow host;
+            QVERIFY2(host.show(engine, &client, screen, state != QLatin1String("frame"), size),
+                     qPrintable(host.error));
+
+            auto* titleBar = host.window->findChild<QQuickItem*>(QStringLiteral("titleBar"));
+            QVERIFY(titleBar);
+            QCOMPARE(titleBar->height(), 34.0);
+            QCOMPARE(titleBar->width(), qreal(size.width()));
+
+            if (state != QLatin1String("frame")) {
+                auto* header = host.window->findChild<QQuickItem*>(QStringLiteral("appHeader"));
+                QVERIFY(header);
+                QCOMPARE(header->height(), 64.0);
+                QCOMPARE(header->mapToScene(QPointF(0, 0)).y(), 34.0);
+            }
+            if (state == QLatin1String("dialog")) {
+                auto* card = host.window->findChild<QQuickItem*>(QStringLiteral("dialogCard"));
+                auto* backdrop = host.window->findChild<QQuickItem*>(QStringLiteral("dialogBackdrop"));
+                QVERIFY(card && backdrop);
+                QTRY_COMPARE(backdrop->mapToScene(QPointF(0, 0)).y(), 34.0);
+                QTRY_COMPARE(card->width(), 420.0);
+            }
+
+            savePicture(host.window, state);
+        }
+    }
+}
+
+// The app's own window draws its frame itself: `main.qml` instantiates the real SeatHubClient, so its
+// source is read rather than loaded.
+void TstUiScreens::theMainWindowHasItsOwnFrame()
+{
+    const QString source = readSource(guiDir() + QStringLiteral("/main.qml"));
+    QVERIFY2(!source.isEmpty(), "main.qml must be readable");
+    QVERIFY(source.contains(QStringLiteral("Qt.FramelessWindowHint")));
+    QVERIFY(source.contains(QStringLiteral("Qt.WindowMinMaxButtonsHint")));
+    QCOMPARE(source.count(QStringLiteral("TitleBar {")), 1);
+    QCOMPARE(source.count(QStringLiteral("ResizeEdges {")), 1);
+    QVERIFY(source.contains(QStringLiteral("property alias shellContent: shellArea")));
+
+    const QString qrcText = readSource(guiDir() + QStringLiteral("/../qml.qrc"));
+    QVERIFY(qrcText.contains(QStringLiteral("gui/TitleBar.qml")));
+    QVERIFY(qrcText.contains(QStringLiteral("gui/ResizeEdges.qml")));
 }
 
 QTEST_MAIN(TstUiScreens)

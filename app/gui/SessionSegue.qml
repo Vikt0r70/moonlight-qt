@@ -137,11 +137,11 @@ Item {
         // D-01: hide the Qt window now. The engine creates its SDL window after this
         // signal, so the two are never visible together and nothing of the launcher is
         // left behind the stream. During a reconnect try (state `reconnecting`), or after a
-        // late start that was stopped (home/error/signedout), keep the shell visible.
+        // late start that was stopped (home/error/signedout/blocked), keep the shell visible.
         if (segue.client) {
             const state = segue.client.appState
             if (state === "reconnecting" || state === "home" || state === "error"
-                || state === "signed_out") {
+                || state === "signed_out" || state === "blocked") {
                 return
             }
         }

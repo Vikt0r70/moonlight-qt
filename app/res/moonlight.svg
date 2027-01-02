@@ -1,22 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  SeatHub client mark.
+  RentaPC's app icon: the website's symbol (brand/icon.svg) in white on a rounded #08090b tile.
 
-  This file replaces the content of upstream moonlight-qt's `app/res/moonlight.svg` while
-  keeping its resource path (`:/res/moonlight.svg`). `app/streaming/session.cpp` references
-  that path for the SDL stream window's icon, and the fork boundary (ADR-0044, D-28) permits
-  modifying `session.cpp` only for the ADR-0046 window-title literal - so the icon is changed
-  here, by content, instead of by touching the engine file.
-
-  Palette is the design system's: background #0a0a0a, foreground #fafafa, accent #10b981
-  (`docs/spec/ui.md`; the same values as seathub-web's generated Tokens.qml).
+  The resource path keeps upstream's name, `:/res/moonlight.svg`, because `app/streaming/session.cpp`
+  reads it for the stream window's icon and that file must not change (ADR-0038). `app/seathub.ico`
+  is rendered from this drawing.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <rect x="0" y="0" width="256" height="256" rx="56" ry="56" fill="#0a0a0a"/>
-  <circle cx="128" cy="128" r="66" fill="none" stroke="#fafafa" stroke-width="18"/>
-  <circle cx="128" cy="128" r="24" fill="#10b981"/>
-  <rect x="112" y="26" width="32" height="26" rx="8" ry="8" fill="#fafafa"/>
-  <rect x="112" y="204" width="32" height="26" rx="8" ry="8" fill="#fafafa"/>
-  <rect x="26" y="112" width="26" height="32" rx="8" ry="8" fill="#fafafa"/>
-  <rect x="204" y="112" width="26" height="32" rx="8" ry="8" fill="#fafafa"/>
+  <rect x="0" y="0" width="256" height="256" rx="56" ry="56" fill="#08090b"/>
+  <g transform="translate(25.6,25.6) scale(0.487619) translate(-750,-330)">
+    <path fill="#ffffff" d="M1125.46,684.72l.14-183.35c.01-13.44-10.93-24.21-23.52-24.45l-24.87-.47.25-38.68c12.38-.15,24.2-.82,35.81.9,30.55,4.52,51.44,31.55,51.42,62.09l-.12,183.42c-.02,31.57-25.23,61.26-57.67,61.23l-193.67-.21c-30.33-.03-55.3-29.24-55.88-58l-.91-44.83-41.08-.55c-31.36-.42-59.58-25.77-59.65-58.45l-.38-185.51c-.07-31.82,24.44-63.27,57.91-63.26l193.65.05c30.73,0,55.39,30.82,55.45,60.74l.34,183.72c.07,34.71-26.25,62.67-61,62.8l-90.92.35-.11-38.97,86.21-.14c15.33.88,27.21-10.84,27.22-26.46l.07-99.85-103.33-.07c-13.93,0-23.64,10.25-25.18,24.11l.31,183.17c.02,13.81,12.36,22.67,24.81,22.67l181.17-.07c10.63,0,23.51-8.99,23.52-21.92ZM857.01,498.94c.12-32.38,27.16-60.76,58.78-60.91l108.24-.53-.14-39.56c-.05-13.41-11.15-25.04-24.67-25.03l-181.08.14c-13.39.01-23.95,12.21-23.95,25.17l-.07,180.69c0,12.09,9.62,23.96,21.95,24l40.55.12.4-104.08Z"/>
+  </g>
 </svg>

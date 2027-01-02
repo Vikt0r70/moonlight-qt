@@ -38,6 +38,7 @@
 #include <QTemporaryDir>
 
 #include "seathub/agent_config.h"
+#include "seathub/look_fonts.h"
 #include "seathub/reporting_consent.h"
 #include "seathub/settings_bridge.h"
 #include "settings/streamingpreferences.h"
@@ -88,6 +89,14 @@ inline void registerTokenSingletons(QQmlEngine* engine)
                              "SeatHub.Tokens", 1, 0, "Tokens");
     qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Metrics.qml")),
                              "SeatHub.Tokens", 1, 0, "Metrics");
+    qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Look.qml")),
+                             "SeatHub.Tokens", 1, 0, "Look");
+    // The app compiles the new look's fonts in; a suite loads them only from a folder the run names
+    // (scripts/fetch-fonts.ps1 fills one), so that saved pictures show the real faces.
+    const QString fonts = qEnvironmentVariable("SEATHUB_FONTS_DIR");
+    if (!fonts.isEmpty()) {
+        LookFonts::apply(engine->singletonInstance<QObject*>("SeatHub.Tokens", "Look"), fonts);
+    }
     // ADR-0107: SettingsPage.qml imports the ReportingConsent singleton. It is the real one; these
     // tests point its store at a test registry key (see ReportingConsentFixture) and never at the
     // customer's. Registered once per process: the type registry is global, not per engine.
@@ -356,6 +365,13 @@ class FakeShellClient : public QObject
     // instant reveals keep working exactly as before.
     Q_PROPERTY(bool animationEffects READ animationEffects NOTIFY animationEffectsChanged)
     Q_PROPERTY(bool accountWaiting READ accountWaiting NOTIFY accountWaitingChanged)
+    // 10-02: what the look's screens read of the client.
+    Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
+    Q_PROPERTY(bool accountUnfinished READ accountUnfinished NOTIFY accountUnfinishedChanged)
+    Q_PROPERTY(QVariantMap contact READ contact NOTIFY contactChanged)
+    Q_PROPERTY(QString blockedReason READ blockedReason NOTIFY blockedChanged)
+    Q_PROPERTY(QString blockedReference READ blockedReference NOTIFY blockedChanged)
+    Q_PROPERTY(QString signInRefusalCode READ signInRefusalCode NOTIFY signInRefusalCodeChanged)
     // D-04, ADR-0067.
     Q_PROPERTY(bool liveUpdatesPaused READ liveUpdatesPaused NOTIFY liveUpdatesPausedChanged)
     // D-07, ADR-0067.
@@ -840,7 +856,6 @@ public:
         m_returnOverLimitText = text;
         emit returnOverLimitChanged();
     }
-    int supportOpens() const { return m_supportOpens; }
     // Phase 6 Task 10: the waiting account, set the way the facade sets it.
     bool accountWaiting() const { return m_accountWaiting; }
     void setAccountWaiting(bool waiting)
@@ -849,9 +864,51 @@ public:
         emit accountWaitingChanged();
     }
     Q_INVOKABLE void openActivationContact() { ++m_activationOpens; }
+    QString appVersion() const { return QStringLiteral("9.9.9"); }
+    bool accountUnfinished() const { return m_accountUnfinished; }
+    void setAccountUnfinished(bool unfinished)
+    {
+        m_accountUnfinished = unfinished;
+        emit accountUnfinishedChanged();
+    }
+    QVariantMap contact() const { return m_contact; }
+    void setContact(const QVariantMap& contact)
+    {
+        m_contact = contact;
+        emit contactChanged();
+    }
+    Q_INVOKABLE void loadContact() { m_calls.append(QStringLiteral("loadContact")); }
+    Q_INVOKABLE void openDiscord() { m_calls.append(QStringLiteral("openDiscord")); }
+    QString blockedReason() const { return m_blockedReason; }
+    QString blockedReference() const { return m_blockedReference; }
+    void setBlocked(const QString& reason, const QString& reference)
+    {
+        m_blockedReason = reason;
+        m_blockedReference = reference;
+        emit blockedChanged();
+    }
+    Q_INVOKABLE void useAnotherAccount() { m_calls.append(QStringLiteral("useAnotherAccount")); }
+    QString signInRefusalCode() const { return m_signInRefusalCode; }
+    void setSignInRefusalCode(const QString& code)
+    {
+        m_signInRefusalCode = code;
+        emit signInRefusalCodeChanged();
+    }
+    Q_INVOKABLE void acknowledgeSignedOutNotice()
+    {
+        m_calls.append(QStringLiteral("acknowledgeSignedOutNotice"));
+    }
+    /// How often one of the calls above was made, by its name.
+    int callCount(const QString& name) const { return m_calls.count(name); }
+    int supportOpens() const { return m_supportOpens; }
     int activationOpens() const { return m_activationOpens; }
 signals:
     void accountWaitingChanged();
+    void accountUnfinishedChanged();
+    void contactChanged();
+    void blockedChanged();
+    void signInRefusalCodeChanged();
+    void toastRequested(const QString& text);
     void outcomeExtrasChanged();
     void returnOverLimitChanged();
     void queuePlaceTextChanged();
@@ -872,6 +929,8 @@ public:
         emit retrySecondsChanged();
     }
     Q_INVOKABLE void retryNow() { ++m_retryNows; }
+    Q_INVOKABLE void copyText(const QString& text) { m_copied << text; }
+    QStringList copied() const { return m_copied; }
     int retryNows() const { return m_retryNows; }
     int connectStage() const { return m_connectStage; }
     void setConnectStage(int stage)
@@ -986,6 +1045,7 @@ public:
     }
     Q_INVOKABLE void refreshPublicContent() { m_calls.append(QStringLiteral("refreshPublicContent")); }
     Q_INVOKABLE void openSettings() { ++m_settingsOpens; }
+    Q_INVOKABLE void closeSettings() { m_calls.append(QStringLiteral("closeSettings")); }
     Q_INVOKABLE bool openTopUp()
     {
         ++m_topUps;
@@ -1098,6 +1158,11 @@ private:
     int m_supportOpens = 0;
     QString m_returnOverLimitText;
     bool m_accountWaiting = false;
+    bool m_accountUnfinished = false;
+    QVariantMap m_contact{ { QStringLiteral("status"), QStringLiteral("idle") } };
+    QString m_blockedReason;
+    QString m_blockedReference;
+    QString m_signInRefusalCode;
     int m_activationOpens = 0;
     QString m_identity = QStringLiteral("+962 7 0001 0002");
     QString m_reference;
@@ -1158,6 +1223,7 @@ private:
     int m_dismissals = 0;
     int m_liveRetrySeconds = -1;
     int m_retryNows = 0;
+    QStringList m_copied;
 };
 
 // The Home screen hosted in a shown window (defined with `openConnecting` below), declared here so
@@ -1779,6 +1845,85 @@ inline void expectInlineGlyph(QObject* glyph, const QString& what, qreal contain
                                 .arg(height).arg(containerHeight)));
     }
 }
+
+// The app's window as main.qml lays it out, for pictures and whole-window checks: the title bar, then
+// `shellContent` with the header (when asked) and one screen below it, and the sizing edges. The screen
+// is QML source; it and the header read `client`.
+struct LookWindow
+{
+    QScopedPointer<QObject> owner;
+    QQuickWindow* window = nullptr;
+    QString error;
+
+    // True when the window is on screen and has drawn one frame.
+    bool show(QQmlEngine& engine, QObject* client, const QByteArray& screen, bool header, const QSize& size)
+    {
+        engine.rootContext()->setContextProperty(QStringLiteral("fake"), client);
+        const QByteArray source =
+            "import QtQuick\n"
+            "import QtQuick.Window\n"
+            "import SeatHub.Tokens 1.0\n"
+            "Window {\n"
+            "    id: window\n"
+            "    property alias shellContent: shell\n"
+            "    flags: Qt.Window | Qt.FramelessWindowHint\n"
+            "    color: Look.page\n"
+            "    width: " + QByteArray::number(size.width()) + "\n"
+            "    height: " + QByteArray::number(size.height()) + "\n"
+            "    TitleBar {\n"
+            "        id: titleBar\n"
+            "        objectName: 'titleBar'\n"
+            "        window: window\n"
+            "        anchors.left: parent.left\n"
+            "        anchors.right: parent.right\n"
+            "        anchors.top: parent.top\n"
+            "    }\n"
+            "    Item {\n"
+            "        id: shell\n"
+            "        anchors.left: parent.left\n"
+            "        anchors.right: parent.right\n"
+            "        anchors.top: titleBar.bottom\n"
+            "        anchors.bottom: parent.bottom\n"
+            "        AppHeader {\n"
+            "            id: header\n"
+            "            client: fake\n"
+            "            visible: " + QByteArray(header ? "true" : "false") + "\n"
+            "            anchors.left: parent.left\n"
+            "            anchors.right: parent.right\n"
+            "            anchors.top: parent.top\n"
+            "        }\n"
+            "        Item {\n"
+            "            anchors.left: parent.left\n"
+            "            anchors.right: parent.right\n"
+            "            anchors.top: header.visible ? header.bottom : parent.top\n"
+            "            anchors.bottom: parent.bottom\n"
+            + screen +
+            "\n        }\n"
+            "    }\n"
+            "    ResizeEdges { window: window }\n"
+            "}\n";
+
+        QQmlComponent component(&engine);
+        component.setData(source, QUrl::fromLocalFile(guiDir() + QStringLiteral("/LookWindow.qml")));
+        owner.reset(component.create());
+        window = qobject_cast<QQuickWindow*>(owner.data());
+        if (!window) {
+            error = component.errorString();
+            return false;
+        }
+        window->show();
+        if (!QTest::qWaitForWindowExposed(window)) {
+            error = QStringLiteral("the window was never exposed");
+            return false;
+        }
+        window->requestActivate();
+        if (window->grabWindow().isNull()) {
+            error = QStringLiteral("the window drew no frame");
+            return false;
+        }
+        return true;
+    }
+};
 
 // Saves the window as drawn to `<SEATHUB_LOOK_DIR>/<state>@<window width>.png`, to hold beside the drawing
 // (`state` is its id there, `rentapc.html#<state>@1100`). Does nothing while SEATHUB_LOOK_DIR is empty.

@@ -259,6 +259,8 @@ void TstErrorMap::errorScreen_rendersReasonAndMonoReference()
                              "SeatHub.Tokens", 1, 0, "Tokens");
     qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Metrics.qml")),
                              "SeatHub.Tokens", 1, 0, "Metrics");
+    qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Look.qml")),
+                             "SeatHub.Tokens", 1, 0, "Look");
 
     QQmlComponent component(&engine, QUrl::fromLocalFile(qmlPath));
     QScopedPointer<QObject> root(component.create());
@@ -477,6 +479,8 @@ void TstErrorMap::errorScreen_neverDrawsAReferenceThatIsNotOne()
                              "SeatHub.Tokens", 1, 0, "Tokens");
     qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Metrics.qml")),
                              "SeatHub.Tokens", 1, 0, "Metrics");
+    qmlRegisterSingletonType(QUrl::fromLocalFile(guiDir() + QStringLiteral("/Look.qml")),
+                             "SeatHub.Tokens", 1, 0, "Look");
 
     const SeatHubFailure failure = SeatHubFailure::api(
         500, QStringLiteral("Something went wrong on our side."), QStringLiteral("INTERNAL_ERROR"));

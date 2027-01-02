@@ -17661,7 +17661,6 @@ private slots:
                  readsBeforeLive);
 
         // A 401 on the fallback read starts the signed-out sequence, not an immediate sign-out.
-        client.setSignedOutNoticeMs(60000);
         m_fake->answerAccountState(401, refusedBody());
         emit client.sse()->pausedChanged(true);
         QTRY_VERIFY_WITH_TIMEOUT(client.signedOutNotice(), 15000);
@@ -17672,18 +17671,19 @@ private slots:
     {
         SeatHubClient client;
         reachHome(client, 90);
-        client.setSignedOutNoticeMs(200);
+        m_fake->answerMe(401, refusedBody());
 
         QSignalSpy noticeSpy(&client, &SeatHubClient::signedOutNoticeChanged);
         emit client.sse()->revoked();
 
-        QVERIFY2(client.signedOutNotice(), "the notice must show right after revoked()");
+        QTRY_VERIFY_WITH_TIMEOUT(client.signedOutNotice(), 15000);
         QVERIFY2(client.signedIn(), "the client must still be signed in during the notice");
 
         // A second revoked() during the wait starts no second sign-out.
         emit client.sse()->revoked();
         QVERIFY(client.signedIn());
 
+        client.acknowledgeSignedOutNotice();
         QTRY_VERIFY_WITH_TIMEOUT(!client.signedIn(), 15000);
         QVERIFY(!client.signedOutNotice());
         QCOMPARE(client.appState(), QStringLiteral("signed_out"));
@@ -17699,7 +17699,7 @@ private slots:
         WalletTicks ticks;
         beginStreaming(client, engine, &ticks, 90, 80);
         QVERIFY(!QTest::currentTestFailed());
-        client.setSignedOutNoticeMs(200);
+        m_fake->answerMe(401, refusedBody());
         m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("CANCELLED"),
                               QStringLiteral("CUSTOMER_ENDED"));
 
@@ -17712,9 +17712,11 @@ private slots:
         emit engine->sessionFinished(0);
         emit engine->readyForDeletion();
 
-        // The same delayed sequence now runs once: the notice, then - after L9 - the sign-out.
+        // The same sequence now runs once: the notice, then - on its button - the sign-out.
         // Never immediately, even once the stream has ended.
         QVERIFY2(client.signedIn(), "must not sign out the instant the stream ends either");
+        QTRY_VERIFY_WITH_TIMEOUT(client.signedOutNotice(), 15000);
+        client.acknowledgeSignedOutNotice();
         QTRY_VERIFY_WITH_TIMEOUT(!client.signedIn(), 15000);
         QCOMPARE(client.appState(), QStringLiteral("signed_out"));
     }
@@ -17723,10 +17725,10 @@ private slots:
     {
         SeatHubClient client;
         reachHome(client, 90);
-        client.setSignedOutNoticeMs(200);
+        m_fake->answerMe(401, refusedBody());
 
         emit client.sse()->revoked();
-        QVERIFY(client.signedOutNotice());
+        QTRY_VERIFY_WITH_TIMEOUT(client.signedOutNotice(), 15000);
 
         const int logoutsBefore =
             m_fake->requestPaths().count(QStringLiteral("/api/auth/logout"));
@@ -17735,7 +17737,8 @@ private slots:
         QVERIFY(!client.signedOutNotice());
         QCOMPARE(client.appState(), QStringLiteral("signed_out"));
 
-        // Past where the notice would have elapsed on its own: no second sign-out follows.
+        // The button of a notice that is gone does nothing: no second sign-out follows.
+        client.acknowledgeSignedOutNotice();
         QTest::qWait(400);
         QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/auth/logout")),
                  logoutsBefore + 1);
@@ -20139,8 +20142,9 @@ private slots:
 
         // BL-05: no engine started, so no abandoned flag may survive on Home and swallow a later
         // revoked sign-in sequence.
-        client.setSignedOutNoticeMs(1);
         emit client.sse()->revoked();
+        QTRY_VERIFY_WITH_TIMEOUT(client.signedOutNotice(), 5000);
+        client.acknowledgeSignedOutNotice();
         QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("signed_out"), 5000);
     }
 
@@ -22886,7 +22890,6 @@ private slots:
             freshCaseStorage();
             ReconnectRig rig;
             SeatHubClient client;
-            client.setSignedOutNoticeMs(60000);
             reachTheGap(client, rig, searching);
             if (QTest::currentTestFailed()) {
                 client.session()->attachSession(nullptr);
@@ -25554,7 +25557,7 @@ private slots:
         QVERIFY(client.queuePlaceTextArabic().isEmpty());
     }
 
-    void contactSupportOpensTheWebsiteHomeOnceAndNothingTheServerSent()
+    void contactSupportOpensTheSupportChatOnceAndNothingTheServerSent()
     {
         SeatHubClient client;
         QList<QUrl> opened;
@@ -25564,7 +25567,310 @@ private slots:
         });
         client.openSupport();
         QCOMPARE(opened.size(), 1);
-        QCOMPARE(opened.first(), SeatHubWeb::homeUrl());
+        QCOMPARE(opened.first(), SeatHubWeb::activationChatUrl());
+    }
+
+    // --- 10-02 Task 4: a blocked account, the signed-out notice, contact details and toasts ------
+
+    static QByteArray blockedBody()
+    {
+        return QByteArrayLiteral(
+            "{\"status_code\":403,\"status\":false,\"error\":\"x\",\"code\":\"account_blocked\","
+            "\"blocked_reason\":\"Shared password\",\"reference\":\"SH-7D3MKE\"}");
+    }
+
+    void verifyBlocked(SeatHubClient& client)
+    {
+        QTRY_COMPARE_WITH_TIMEOUT(client.appState(), QStringLiteral("blocked"), 15000);
+        QVERIFY(!client.signedIn());
+        QCOMPARE(client.property("blockedReason").toString(), QStringLiteral("Shared password"));
+        QCOMPARE(client.property("blockedReference").toString(), QStringLiteral("SH-7D3MKE"));
+        QVERIFY(!client.credentialStore()->hasToken(TokenStore::accessTokenName()));
+    }
+
+    void aBlockedAccountAtLaunchShowsTheReason()
+    {
+        SeatHubClient client;
+        isolateStore(client);
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        m_fake->answerMe(403, blockedBody());
+        QVERIFY(client.credentialStore()->storeToken(TokenStore::accessTokenName(),
+                                                     QString::fromLatin1(kAccessToken)));
+        client.restoreSession();
+        verifyBlocked(client);
+
+        client.useAnotherAccount();
+        QCOMPARE(client.appState(), QStringLiteral("signed_out"));
+        QVERIFY(client.property("blockedReason").toString().isEmpty());
+    }
+
+    void aBlockedAccountAtSignInShowsTheReason()
+    {
+        SeatHubClient client;
+        isolateStore(client);
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        m_fake->answerLogin(403, blockedBody());
+        client.signInWithPassword(QStringLiteral("lina@example.com"), QStringLiteral("irrelevant"));
+        verifyBlocked(client);
+    }
+
+    void aBlockedAccountAtPlayShowsTheReason()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerPlay(403, blockedBody());
+        client.start();
+        verifyBlocked(client);
+    }
+
+    void aBlockedAccountAtResumeShowsTheReason()
+    {
+        SeatHubClient client;
+        client.setReconnectJitterProvider([]() { return 0.0; });
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        ReturnHoldInfo hold;
+        hold.holdId = QStringLiteral("h-1111");
+        hold.kind = QStringLiteral("free");
+        client.setReturnHoldForTests(hold);
+        m_fake->answerResume(403, blockedBody());
+        client.resumeHold();
+        verifyBlocked(client);
+    }
+
+    void aBlockDuringASecondStartEndsTheWait()
+    {
+        SeatHubClient client;
+        ReconnectRig rig;
+        reachTheGap(client, rig, false);
+        QVERIFY(!QTest::currentTestFailed());
+        const int readsBefore = m_fake->requestPaths().count(QStringLiteral("/api/me"));
+        m_fake->answerMe(403, blockedBody());
+
+        client.reloadAccount();
+        QTRY_VERIFY_WITH_TIMEOUT(client.appState() != QStringLiteral("connecting"), 15000);
+        verifyBlocked(client);
+        QTest::qWait(200);
+        QCOMPARE(rig.built, 1);
+        QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/me")), readsBefore + 1);
+        seathub::g_endChoiceOpen = false;
+    }
+
+    void aRevokedSignInAsksOnceForTheReason()
+    {
+        {
+            SeatHubClient client;
+            reachHome(client, 90);
+            QVERIFY(!QTest::currentTestFailed());
+            const int readsBefore = m_fake->requestPaths().count(QStringLiteral("/api/me"));
+            m_fake->answerMe(403, blockedBody());
+            emit client.sse()->revoked();
+            emit client.sse()->revoked();
+            verifyBlocked(client);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/me")), readsBefore + 1);
+            QVERIFY(!client.signedOutNotice());
+        }
+        {
+            SeatHubClient client;
+            reachHome(client, 90);
+            QVERIFY(!QTest::currentTestFailed());
+            m_fake->answerMe(401, refusedBody());
+            emit client.sse()->revoked();
+            QTRY_VERIFY_WITH_TIMEOUT(client.signedOutNotice(), 15000);
+            QVERIFY(client.signedIn());
+            QCOMPARE(client.appState(), QStringLiteral("home"));
+        }
+        {
+            // A picture that starts while the reason is being read is left alone.
+            auto* engine = new FakeEngineSession;
+            SeatHubClient client;
+            WalletTicks ticks;
+            reachHome(client, 90);
+            QVERIFY(!QTest::currentTestFailed());
+            m_fake->answerMe(403, blockedBody());
+            m_fake->holdNextMeAnswer();
+            emit client.sse()->revoked();
+            client.session()->attachSession(engine);
+            m_fake->answerPairing(409, playRefusalBody(QStringLiteral("The rig is not ready yet."),
+                                                       QStringLiteral("SH-2K2XQ1")));
+            client.beginSession(QStringLiteral("s-live"));
+            emit engine->connectionStarted();
+            QCOMPARE(client.appState(), QStringLiteral("streaming"));
+            m_fake->releaseHeldMe();
+            QTest::qWait(300);
+            QCOMPARE(client.appState(), QStringLiteral("streaming"));
+            QVERIFY(!client.signedOutNotice());
+
+            const int readsBefore = m_fake->requestPaths().count(QStringLiteral("/api/me"));
+            m_fake->answerSession(QStringLiteral("s-live"), QStringLiteral("CANCELLED"),
+                                  QStringLiteral("CUSTOMER_ENDED"));
+            client.interrupt();
+            emit engine->sessionFinished(0);
+            emit engine->readyForDeletion();
+            verifyBlocked(client);
+            QCOMPARE(m_fake->requestPaths().count(QStringLiteral("/api/me")), readsBefore + 1);
+        }
+    }
+
+    void theSignedOutNoticeWaitsForItsButton()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerMe(401, refusedBody());
+        emit client.sse()->revoked();
+        QTRY_VERIFY_WITH_TIMEOUT(client.signedOutNotice(), 15000);
+
+        client.reloadAccount();
+        QTest::qWait(4000);
+        QVERIFY(client.signedOutNotice());
+        QVERIFY(client.signedIn());
+
+        client.acknowledgeSignedOutNotice();
+        QVERIFY(!client.signedOutNotice());
+        QCOMPARE(client.appState(), QStringLiteral("signed_out"));
+    }
+
+    void theContactDetailsAreReadOnce()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        const auto status = [&client]() {
+            return client.property("contact").toMap().value(QStringLiteral("status")).toString();
+        };
+        QCOMPARE(status(), QStringLiteral("idle"));
+        m_fake->answerContact(200, QByteArrayLiteral(
+            "{\"discord_url\":\"https://discord.gg/V3JHaKNu6S\",\"call_number\":\"+962790000000\"}"));
+        m_fake->holdNextContactAnswer();
+        client.loadContact();
+        client.loadContact();
+        QCOMPARE(status(), QStringLiteral("loading"));
+        QTRY_COMPARE_WITH_TIMEOUT(
+            m_fake->countOfPathEndingWith(QStringLiteral("/api/me/contact")), 1, 15000);
+        m_fake->releaseHeldContact();
+        QTRY_COMPARE_WITH_TIMEOUT(status(), QStringLiteral("ready"), 15000);
+        const QVariantMap contact = client.property("contact").toMap();
+        QCOMPARE(contact.value(QStringLiteral("discord_url")).toString(),
+                 QStringLiteral("https://discord.gg/V3JHaKNu6S"));
+        QCOMPARE(contact.value(QStringLiteral("call_number")).toString(),
+                 QStringLiteral("+962790000000"));
+        QCOMPARE(m_fake->countOfPathEndingWith(QStringLiteral("/api/me/contact")), 1);
+
+        m_fake->answerContact(500, QByteArrayLiteral("{}"));
+        client.loadContact();
+        QTRY_COMPARE_WITH_TIMEOUT(status(), QStringLiteral("error"), 15000);
+    }
+
+    void onlyADiscordAddressIsOpened()
+    {
+        SeatHubClient client;
+        reachHome(client, 90);
+        QVERIFY(!QTest::currentTestFailed());
+        QList<QUrl> opened;
+        client.setUrlOpener([&opened](const QUrl& url) {
+            opened.append(url);
+            return true;
+        });
+        const auto read = [this, &client](const QByteArray& address) {
+            m_fake->answerContact(200, "{\"discord_url\":\"" + address + "\"}");
+            client.loadContact();
+            QTRY_COMPARE_WITH_TIMEOUT(
+                client.property("contact").toMap().value(QStringLiteral("discord_url")).toString(),
+                QString::fromUtf8(address), 15000);
+        };
+
+        read(QByteArrayLiteral("https://example.com/x"));
+        client.openDiscord();
+        read(QByteArrayLiteral("http://discord.gg/x"));
+        client.openDiscord();
+        QCOMPARE(opened.size(), 0);
+
+        read(QByteArrayLiteral("https://discord.gg/V3JHaKNu6S"));
+        client.openDiscord();
+        QCOMPARE(opened.size(), 1);
+        QCOMPARE(opened.first(), QUrl(QStringLiteral("https://discord.gg/V3JHaKNu6S")));
+    }
+
+    void anActivatedAccountSaysSo()
+    {
+        SeatHubClient client;
+        signInFresh(client, accountBodyWith(QStringLiteral("pending")));
+        QVERIFY(!QTest::currentTestFailed());
+        QSignalSpy toasts(&client, &SeatHubClient::toastRequested);
+
+        pushAccessStatus(client, QStringLiteral("approved"));
+        pushAccessStatus(client, QStringLiteral("approved"));
+        QCOMPARE(toasts.count(), 1);
+        QCOMPARE(toasts.at(0).at(0).toString(), QStringLiteral("Your account is active."));
+    }
+
+    void signingInAndOutSaysSo()
+    {
+        SeatHubClient client;
+        isolateStore(client);
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        QSignalSpy toasts(&client, &SeatHubClient::toastRequested);
+        const auto said = [&toasts](const QString& text) {
+            for (const QList<QVariant>& one : toasts) {
+                if (one.at(0).toString() == text) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        QJsonObject me = QJsonDocument::fromJson(accountBody()).object();
+        me.insert(QStringLiteral("username"), QStringLiteral("omar79"));
+        signInAccount(client, QJsonDocument(me).toJson(QJsonDocument::Compact));
+        QVERIFY(!QTest::currentTestFailed());
+        QTRY_VERIFY_WITH_TIMEOUT(said(QStringLiteral("Signed in as omar79")), 15000);
+
+        emit client.sse()->liveUpdatesBack();
+        QVERIFY(said(QStringLiteral("Reconnected to RentaPC")));
+
+        client.signOut();
+        QVERIFY(said(QStringLiteral("Signed out")));
+
+        toasts.clear();
+        emit client.sse()->liveUpdatesBack();
+        m_fake->answerLogin(401, refusedBody());
+        QSignalSpy refused(&client, &SeatHubClient::passwordSignInRejected);
+        client.signInWithPassword(QStringLiteral("lina@example.com"), QStringLiteral("wrong"));
+        QTRY_COMPARE_WITH_TIMEOUT(refused.count(), 1, 15000);
+        QCOMPARE(toasts.count(), 0);
+
+        signInAccount(client, accountBody());
+        QVERIFY(!QTest::currentTestFailed());
+        m_fake->answerMe(401, refusedBody());
+        emit client.sse()->revoked();
+        QTRY_VERIFY_WITH_TIMEOUT(client.signedOutNotice(), 15000);
+        toasts.clear();
+        emit client.sse()->liveUpdatesBack();
+        client.acknowledgeSignedOutNotice();
+        QCOMPARE(toasts.count(), 0);
+    }
+
+    void aDisabledAccountNamesItsCode()
+    {
+        SeatHubClient client;
+        isolateStore(client);
+        client.controlPlane()->setBaseUrl(QStringLiteral("https://control.invalid"));
+        armControlPlane(client);
+        m_fake->answerLogin(403, QByteArrayLiteral(
+            "{\"status_code\":403,\"status\":false,\"error\":\"This account is disabled, so contact "
+            "RentaPC support.\",\"reference\":\"SH-6W2XQ1\",\"code\":\"account_disabled\"}"));
+        QSignalSpy refused(&client, &SeatHubClient::passwordSignInRejected);
+        client.signInWithPassword(QStringLiteral("lina@example.com"), QStringLiteral("irrelevant"));
+        QTRY_COMPARE_WITH_TIMEOUT(refused.count(), 1, 15000);
+        QCOMPARE(refused.at(0).at(0).toString(),
+                 QStringLiteral("This account is disabled, so contact RentaPC support."));
+        QCOMPARE(client.property("signInRefusalCode").toString(),
+                 QStringLiteral("account_disabled"));
     }
 
     // --- Phase 6 Task 10: a waiting account is told so, and reaches us -----------------------------

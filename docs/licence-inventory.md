@@ -89,11 +89,15 @@ quickcontrols2 svg websockets` (`app/app.pro`); `windeployqt` adds what the QML 
 | Files | Component | Version | Licence | Licence text ships as | Corresponding source |
 |-------|-----------|---------|---------|-----------------------|----------------------|
 | `concrt140`, `msvcp140*`, `vccorlib140`, `vcruntime140*` DLLs | Microsoft Visual C++ redistributable | see OPEN below | Microsoft redistributable terms (Visual Studio 2022) | not shipped as a separate file | n/a (Microsoft binaries, not source-distributed) |
+| compiled into `SeatHub.exe` | Satoshi Regular, Medium, Bold and Cabinet Grotesk Extrabold (Fontshare, Indian Type Foundry) | as served by Fontshare; each file pinned by SHA-256 in `scripts/fetch-fonts.ps1` | Fontshare Free Font License | `licenses\Fontshare-FFL.txt` | https://www.fontshare.com/ (not source-distributed; fetched by the build) |
+| compiled into `SeatHub.exe` | Geist Mono Regular and Medium | 1.10.0 | OFL-1.1 | `licenses\GeistMono-OFL.txt` | https://github.com/vercel/geist-font (release zip; files pinned by SHA-256 in `scripts/fetch-fonts.ps1`) |
+
+The Fontshare and Geist Mono fonts keep their own licences and are not covered by the app's GPL-3.0.
 
 ## Where licence notices ship in the package
 
-The package's `licenses\` folder contains exactly three files: `GPL-3.0.txt`, `WRITTEN-OFFER.txt`
-and `OpenSans-OFL.txt`. The licence texts of the other components (the Qt LGPL-3.0, the LGPL-2.1
+The package's `licenses\` folder contains exactly five files: `GPL-3.0.txt`, `WRITTEN-OFFER.txt`,
+`OpenSans-OFL.txt`, `Fontshare-FFL.txt` and `GeistMono-OFL.txt`. The licence texts of the other components (the Qt LGPL-3.0, the LGPL-2.1
 of FFmpeg and libplacebo, the MIT, BSD, Apache and Zlib notices) are named in [SBOM.md](../SBOM.md)
 in the public repository but are not copied into the installed package.
 

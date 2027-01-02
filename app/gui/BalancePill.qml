@@ -61,18 +61,11 @@ Rectangle {
         return root.stale ? qsTr("Unavailable") : ""
     }
 
-    readonly property color accent: root.level === "critical" ? Tokens.destructiveDefault
-                                    : root.level === "low" ? Tokens.warnDefault
-                                    : Tokens.borderDefault
-
-    // D-04, ADR-0067: the live-updates indicator (`ui.md` §7), shown only while live updates are
-    // actually lost (`timing.md` L5, R7: no `stream.hello` for 10 s from the last close or from
-    // start-up) - independent of `loading`/`level`, which are about the balance itself.
-    readonly property bool paused: client ? client.liveUpdatesPaused === true : false
-
-    // C-RECONNECT (ADR-0083 decision 12): the live-updates indicator's own scheduled wait,
-    // published by the client once a second - never a client-side timer.
-    readonly property int retrySeconds: root.client ? root.client.liveRetrySeconds : -1
+    readonly property color accent: root.level === "critical" ? Qt.rgba(Look.danger.r, Look.danger.g,
+                                                                        Look.danger.b, 0.65)
+                                    : root.level === "low" ? Qt.rgba(Look.accent.r, Look.accent.g,
+                                                                     Look.accent.b, 0.55)
+                                    : Look.line
 
     // D-05, ADR-0067: one opacity pulse when a push changes the value already on screen - never on
     // the first known value, and never for a read that answers with the same figure.
@@ -107,10 +100,10 @@ Rectangle {
     onMinutesChanged: root.noteBalance()
     onKnownChanged: root.noteBalance()
 
-    height: Metrics.s8
-    implicitWidth: Math.max(Metrics.s24, layout.implicitWidth + Metrics.s4 * 2)
+    height: Look.pillHeight
+    implicitWidth: Math.max(Metrics.s24, layout.implicitWidth + 28)
     radius: height / 2
-    color: root.loading && root.pastLoadingDelay ? Tokens.surface3Default : Tokens.surface2Default
+    color: root.loading && root.pastLoadingDelay ? Look.raised3 : Look.raised2
     border.width: 1
     border.color: root.accent
 
@@ -163,7 +156,7 @@ Rectangle {
                 visible: root.level === "low" || root.level === "critical"
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.level === "critical" ? "◆" : "▲"
-                color: root.level === "critical" ? Tokens.destructiveDefault : Tokens.warnDefault
+                color: root.level === "critical" ? Look.danger : Look.accent
                 font.pixelSize: Metrics.s5
                 Accessible.ignored: true
             }
@@ -172,13 +165,13 @@ Rectangle {
                 id: valueLabel
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.valueText
-                color: root.level === "critical" ? Tokens.destructiveDefault
-                       : root.level === "low" ? Tokens.warnDefault
-                       : root.level === "muted" ? Tokens.foregroundMutedDefault
-                       : Tokens.foregroundDefault
-                font.family: Tokens.fontMonoDefault
-                font.pixelSize: Metrics.fontSm
-                font.weight: Font.DemiBold
+                color: root.level === "critical" ? Look.danger
+                       : root.level === "low" ? Look.accent
+                       : root.level === "muted" ? Look.muted
+                       : Look.strong
+                font.family: Look.monoFamily
+                font.pointSize: Look.pt(13)
+                font.weight: Font.Medium
                 font.features: { "tnum": 1 }
             }
 
@@ -187,38 +180,9 @@ Rectangle {
                 visible: root.known && root.stale
                 anchors.verticalCenter: parent.verticalCenter
                 text: qsTr("last known")
-                color: Tokens.foregroundMutedDefault
-                font.family: Tokens.fontSansDefault
-                font.pixelSize: Metrics.fontCaption
-            }
-        }
-
-        // D-04: a warn dot plus copy.md's own indicator sentence - never colour alone, never
-        // blocking, gone the moment the stream is live again. Independent of `content`'s own
-        // `loading`/`level` states.
-        Row {
-            id: pausedIndicator
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Metrics.s1
-            visible: root.paused
-
-            Rectangle {
-                objectName: "liveUpdatesDot"
-                width: Metrics.s2
-                height: Metrics.s2
-                radius: width / 2
-                color: Tokens.warnDefault
-                anchors.verticalCenter: parent.verticalCenter
-            }
-
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.retrySeconds > 0
-                    ? qsTr("Reconnecting to RentaPC… trying again in %1 s").arg(root.retrySeconds)
-                    : qsTr("Reconnecting to RentaPC…")
-                color: Tokens.foregroundMutedDefault
-                font.family: Tokens.fontSansDefault
-                font.pixelSize: Metrics.fontCaption
+                color: Look.faint
+                font.family: Look.textFamily
+                font.pointSize: Look.pt(11.5)
             }
         }
     }

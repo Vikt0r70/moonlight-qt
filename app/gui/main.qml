@@ -26,7 +26,14 @@ ApplicationWindow {
     minimumHeight: 640
     visible: true
     title: qsTr("RentaPC")
-    color: Tokens.backgroundDefault
+    color: Look.page
+
+    // The window draws its own title bar and edges (10-UI-SPEC.md, "Shell"). The button and system
+    // menu hints keep minimise, maximise and Alt+Space working without Windows' own frame.
+    flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint | Qt.WindowSystemMenuHint
+
+    /// Everything under the title bar: what a dialog blurs.
+    property alias shellContent: shellArea
 
     // The single object the QML layer talks to (D-35).
     SeatHubClient {
@@ -63,10 +70,14 @@ ApplicationWindow {
         // exactly the flash the restore splash exists to prevent.
         case "restoring":  return restoreComponent
         case "signed_out": return signInComponent
+        // A blocked account is not signed in; it gets its own screen with the reason.
+        case "blocked":    return blockedComponent
         // Settings and the profile are views inside the home state, not states of their own: a
         // session can end while either page is open, and it must still be the right view when it
         // does (and both keep the signed-in header, which `showsHeader` gives to "home").
-        case "home":       return window.withMenuView(homeComponent)
+        // A waiting account has one screen, whatever the menu last chose.
+        case "home":       return seatHub.accountWaiting ? waitingComponent
+                                                         : window.withMenuView(homeComponent)
         // R6A (screens.md §27): the menu is on the Connecting and Error views too, and choosing
         // Profile or Settings there shows that view at once over the current one; Back returns to it.
         // The client's state is untouched by this, so the view underneath is exactly where it was.
@@ -91,14 +102,14 @@ ApplicationWindow {
     // Whether a view carries the header, and the balance in it (CUST-06, D-19): every signed-in view -
     // Home, Settings and the profile (views over Home, Connecting and the error view), Connecting and
     // the error view - and neither sign-in nor the restore splash, because there is no balance before
-    // sign-in. Anything this does not name has no header, so a new state cannot grow one by accident.
+    // sign-in. Reconnecting has none either, and nor does the waiting screen. Anything this does not
+    // name has no header, so a new state cannot grow one by accident.
     function showsHeader(state, signedIn) {
         if (!signedIn)
             return false
         switch (state) {
         case "home":
         case "connecting":
-        case "reconnecting":
         case "streaming":
         case "error":
             return true
@@ -106,32 +117,52 @@ ApplicationWindow {
         return false
     }
 
-    // One header for every signed-in view, not one per screen: four copies would be four places to
-    // drift. It sits under the forced-update modal, which still covers everything.
-    AppHeader {
-        id: appHeader
+    // The title bar keeps its own height and lies above every notice and the update window, so the
+    // window can always be moved, minimised and closed.
+    TitleBar {
+        id: titleBar
+        window: window
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        visible: window.showsHeader(seatHub.appState, seatHub.signedIn)
-        client: seatHub
     }
 
-    Loader {
-        id: viewLoader
-        anchors.top: appHeader.visible ? appHeader.bottom : parent.top
+    Item {
+        id: shellArea
+        anchors.top: titleBar.visible ? titleBar.bottom : parent.top
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        sourceComponent: window.componentForState(seatHub.appState)
 
-        onLoaded: {
-            if (item && item.forceActiveFocus) {
-                item.forceActiveFocus()
-            }
-            // WR-04: the loader's root focus must not steal the Stop button's focus.
-            if (item && item.focusPrimaryAction) {
-                item.focusPrimaryAction()
+        // One header for every signed-in view, not one per screen: four copies would be four places
+        // to drift. It sits under the forced-update modal, which still covers everything.
+        AppHeader {
+            id: appHeader
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            visible: window.showsHeader(seatHub.appState, seatHub.signedIn)
+                     && !(seatHub.appState === "home" && seatHub.accountWaiting)
+            client: seatHub
+            crumb: seatHub.inSettings ? qsTr("Settings") : (seatHub.inProfile ? qsTr("Profile") : "")
+        }
+
+        Loader {
+            id: viewLoader
+            anchors.top: appHeader.visible ? appHeader.bottom : parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            sourceComponent: window.componentForState(seatHub.appState)
+
+            onLoaded: {
+                if (item && item.forceActiveFocus) {
+                    item.forceActiveFocus()
+                }
+                // WR-04: the loader's root focus must not steal the Stop button's focus.
+                if (item && item.focusPrimaryAction) {
+                    item.focusPrimaryAction()
+                }
             }
         }
     }
@@ -149,6 +180,14 @@ ApplicationWindow {
 
         function onInProfileChanged() {
             viewLoader.sourceComponent = window.componentForState(seatHub.appState)
+        }
+
+        function onAccountWaitingChanged() {
+            viewLoader.sourceComponent = window.componentForState(seatHub.appState)
+        }
+
+        function onToastRequested(text) {
+            toast.show(text)
         }
     }
 
@@ -193,6 +232,16 @@ ApplicationWindow {
         client: seatHub
     }
 
+    SeatHubToast {
+        id: toast
+        z: 950
+        animate: seatHub.animationEffects
+    }
+
+    ResizeEdges {
+        window: window
+    }
+
     // CUST-22 / ADR-0176: every deliberate exit asks the one end question first. While the real
     // stream window has focus the engine's own SdlInputHandler matches this combo and the hook
     // hands it to the same question; this shortcut covers the case where the Qt window still has
@@ -208,6 +257,22 @@ ApplicationWindow {
         id: restoreComponent
 
         RestoreSplash {
+        }
+    }
+
+    Component {
+        id: blockedComponent
+
+        BlockedScreen {
+            client: seatHub
+        }
+    }
+
+    Component {
+        id: waitingComponent
+
+        WaitingScreen {
+            client: seatHub
         }
     }
 

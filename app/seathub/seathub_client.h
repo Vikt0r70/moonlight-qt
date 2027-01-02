@@ -274,6 +274,18 @@ class SeatHubClient : public QObject
     // The account's number is saved and no operator has activated it yet (`access_status`
     // `pending`, or a Play refused with `account_waiting`). Never judged by `signup_stage`.
     Q_PROPERTY(bool accountWaiting READ accountWaiting NOTIFY accountWaitingChanged)
+    /// `SEATHUB_VERSION`.
+    Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
+    /// Sign-up never finished: `access_status` `pending` and no saved number.
+    Q_PROPERTY(bool accountUnfinished READ accountUnfinished NOTIFY accountUnfinishedChanged)
+    /// `GET /api/me/contact`: `status` `idle` | `loading` | `ready` | `error`, then `discord_url`
+    /// and `call_number` as sent.
+    Q_PROPERTY(QVariantMap contact READ contact NOTIFY contactChanged)
+    /// The server's `blocked_reason` and reference while the state is `blocked`.
+    Q_PROPERTY(QString blockedReason READ blockedReason NOTIFY blockedChanged)
+    Q_PROPERTY(QString blockedReference READ blockedReference NOTIFY blockedChanged)
+    /// The `code` of the last refused sign-in, set before `passwordSignInRejected`.
+    Q_PROPERTY(QString signInRefusalCode READ signInRefusalCode NOTIFY signInRefusalCodeChanged)
 
     // CUST-26 / CONT-02 (OpenAPI 3.46.0, ADR-0160): the live public content the website's operator
     // edits, read anonymously from `GET /api/content`. Each text pair is shown only while the server
@@ -349,9 +361,8 @@ class SeatHubClient : public QObject
     /// channel has not been live for L5 (D-04, D-06), whether or not this is true.
     Q_PROPERTY(bool liveUpdatesPaused READ liveUpdatesPaused NOTIFY liveUpdatesPausedChanged)
 
-    /// True for `kSignedOutNoticeMs` (3 s, L9) on the screen already open after a revoked stream
-    /// or the fallback read's own 401 (D-07, the owner's design A-87), before this client signs
-    /// out through `handleCredentialRefused()`. Deferred, notice included, until a running stream
+    /// True after a revoked stream or the fallback read's own 401 (D-07) until the customer
+    /// answers the notice, which signs out. Deferred, notice included, until a running stream
     /// ends (Phase 3 D-33): a control-plane channel never ends a paid stream.
     Q_PROPERTY(bool signedOutNotice READ signedOutNotice NOTIFY signedOutNoticeChanged)
     /// ADR-0070 item 9: local acknowledgement only; never an upload gate.
@@ -490,9 +501,24 @@ public:
     QString endReasonTextArabic() const { return m_endReasonTextArabic; }
     bool contactSupportVisible() const { return m_contactSupportVisible; }
     QString returnOverLimitText() const;
-    /// `Contact support` opens the website home page through the same opener as every other link.
+    /// `Contact support` opens the support chat through the same opener as every other link.
     Q_INVOKABLE void openSupport();
     bool accountWaiting() const { return m_accountWaiting; }
+    QString appVersion() const;
+    bool accountUnfinished() const { return m_accountUnfinished; }
+    QVariantMap contact() const { return m_contact; }
+    QString blockedReason() const { return m_blockedReason; }
+    QString blockedReference() const { return m_blockedReference; }
+    QString signInRefusalCode() const { return m_signInRefusalCode; }
+    /// Reads the contact details into `contact`; a second call while one is open sends nothing.
+    Q_INVOKABLE void loadContact();
+    /// Opens `contact.discord_url`, only an `https` address of `discord.gg` or `discord.com`.
+    Q_INVOKABLE void openDiscord();
+    Q_INVOKABLE void copyText(const QString& text);
+    /// The signed-out notice's button: signs out.
+    Q_INVOKABLE void acknowledgeSignedOutNotice();
+    /// From the blocked screen back to sign-in.
+    Q_INVOKABLE void useAnotherAccount();
     /// The waiting account's `Contact support`: reads `GET /api/me/contact` and opens its
     /// `whatsapp_url` unchanged when it is an `https://wa.me` address, else the plain chat.
     Q_INVOKABLE void openActivationContact();
@@ -727,9 +753,6 @@ public:
     /// Test seam: overrides `kAccountFallbackMs` (10 s, L5, `timing.md`) for the paused-fallback
     /// read's own repeating interval.
     void setAccountFallbackMs(int milliseconds);
-    /// Test seam: overrides `kSignedOutNoticeMs` (3 s, L9, `timing.md`, D-07) the notice shows for
-    /// before this client signs out.
-    void setSignedOutNoticeMs(int milliseconds);
     /// Test seam: the wait after the first engine's control-stage failure and the bound on the
     /// second start's search, in milliseconds.
     void setSecondStartWaitsMs(int waitMs, int boundMs);
@@ -766,8 +789,9 @@ public:
 
     /// Revokes the credential on the server (`POST /api/auth/logout`), deletes it locally
     /// whatever that reply is, and returns to the signed-out view. The local deletion never waits
-    /// on the server: an offline sign-out still leaves nothing on this machine.
-    Q_INVOKABLE void signOut();
+    /// on the server: an offline sign-out still leaves nothing on this machine. Only the customer's
+    /// own press (`byCustomer`) says `Signed out`.
+    Q_INVOKABLE void signOut(bool byCustomer = true);
 
     /// Leaves the error state for the home view.
     Q_INVOKABLE void dismissError();
@@ -861,6 +885,12 @@ signals:
     void outcomeExtrasChanged();
     void returnOverLimitChanged();
     void accountWaitingChanged();
+    void accountUnfinishedChanged();
+    void contactChanged();
+    void blockedChanged();
+    void signInRefusalCodeChanged();
+    /// A short line the window shows for a moment.
+    void toastRequested(const QString& text);
     void publicContentChanged();
     void publicContentStatusChanged();
     void engineEndMessageChanged();
@@ -1200,14 +1230,21 @@ private:
                          const QString& endReason = {});
     void finishPlay(const QString& exitPath, const QString& outcome,
                     const QString& lastStep = {}, const QString& failureClass = {});
-    /// The D-07 signed-out sequence itself (the owner's design A-87), started by
-    /// `handleSseRevoked()`, the fallback read's own 401, or a running stream's own end applying
-    /// a deferred one (`m_pendingSignedOutNotice`, Phase 3 D-33). While the engine's stream is
-    /// running, only remembers it; otherwise shows the notice (unless one is already showing) and
-    /// starts `m_signedOutNoticeTimer`, whose timeout clears it and signs out through the one
-    /// path (`handleCredentialRefused()`).
+    /// The D-07 signed-out sequence, started by `handleSseRevoked()`, the fallback read's own
+    /// 401, or a running stream's end applying a deferred one (`m_pendingSignedOutNotice`, Phase 3
+    /// D-33). It asks `GET /api/me` once why: a blocked account gets its own screen, every other
+    /// answer the notice, which stays until its button is pressed.
     void startSignedOutSequence();
-    /// `signOut()` and a successful sign-in (`adoptSignIn()`): stops the notice timer and clears
+    /// True when a stream, a reconnect or a second start is running: the sign-out is remembered
+    /// (`m_pendingSignedOutNotice`) and the sequence runs again at its end.
+    bool deferSignOutToThePicturesEnd();
+    /// True for a 403 `account_blocked` answer, which it takes over: sign out and show the
+    /// `blocked` state, or, while a picture runs, after it.
+    bool handleBlockedAccount(const ControlPlaneResult& result);
+    void updateAccountUnfinished();
+    void setSignInRefusalCode(const QString& code);
+    void clearBlocked();
+    /// `signOut()` and a successful sign-in (`adoptSignIn()`): clears
     /// `signedOutNotice`/`m_pendingSignedOutNotice`, so a manual sign-out or a fresh sign-in during
     /// the wait never lets a second sign-out follow.
     void clearSignedOutNotice();
@@ -1645,6 +1682,16 @@ private:
     bool m_returnOverLimit = false;
     QString m_returnOverLimitReference;
     bool m_accountWaiting = false;
+    QString m_accessStatus;
+    bool m_accountUnfinished = false;
+    QVariantMap m_contact{ { QStringLiteral("status"), QStringLiteral("idle") } };
+    quint64 m_contactLoadEpoch = 0;
+    QString m_blockedReason;
+    QString m_blockedReference;
+    QString m_signInRefusalCode;
+    /// The read of why the sign-in was revoked is open, for the sign-in it was asked for.
+    bool m_reasonReadOpen = false;
+    quint64 m_reasonReadEpoch = 0;
     /// A contact read is open for the sign-in it was pressed in; a sign-out moves the epoch on.
     bool m_contactReadOpen = false;
     quint64 m_contactReadEpoch = 0;
@@ -1718,9 +1765,6 @@ private:
     /// L5, `timing.md`: 10 s. The paused-fallback read's own repeating interval, overridable for a
     /// test (`setAccountFallbackMs()`).
     static const int kAccountFallbackMs = 10000;
-    /// L9, `timing.md`, D-07 (the owner's design A-87): 3 s. Overridable for a test
-    /// (`setSignedOutNoticeMs()`).
-    static const int kSignedOutNoticeMs = 3000;
     bool m_liveUpdatesPaused = false;
     bool m_signedOutNotice = false;
     /// D-07/D-33: a revoked stream (or the fallback read's own 401) that arrived while the
@@ -1728,13 +1772,10 @@ private:
     /// (`handleReadyForDeletion()`), which starts the same sequence once, wherever it lands.
     bool m_pendingSignedOutNotice = false;
     int m_accountFallbackMs = kAccountFallbackMs;
-    int m_signedOutNoticeMs = kSignedOutNoticeMs;
     /// Facade-thread timers, like `m_endOutboxTimer`: neither needs to run while an engine stream
     /// suspends this thread's event loop (D-33 - the balance element is not even shown then), and
     /// keeping them here means starting/stopping them needs no `onClientThread()` marshal.
     QTimer* m_accountFallbackTimer = nullptr;
-    /// Single-shot; its timeout clears `signedOutNotice` and calls `handleCredentialRefused()`.
-    QTimer* m_signedOutNoticeTimer = nullptr;
 
     QWindow* m_hostWindow = nullptr;
     SessionLifecycle* m_session = nullptr;

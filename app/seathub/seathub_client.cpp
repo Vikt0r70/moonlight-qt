@@ -2,6 +2,8 @@
 
 #include "port_test_relay.h"
 
+#include <QClipboard>
+#include <QGuiApplication>
 #include <QDateTime>
 #include <QCoreApplication>
 #include <QAbstractNativeEventFilter>
@@ -40,6 +42,7 @@
 #include "telemetry.h"
 #include "update_retry_state.h"
 #include "update_feed_client.h"
+#include "seathub_version.h"
 #include "web_origin.h"
 
 // The production pairing handshake and the host record it resolves. Included here and nowhere
@@ -230,6 +233,7 @@ namespace {
 // contract, not an implementation detail.
 const char* kStateRestoring = "restoring";
 const char* kStateSignedOut = "signed_out";
+const char* kStateBlocked = "blocked";
 const char* kStateHome = "home";
 const char* kStateConnecting = "connecting";
 const char* kStateStreaming = "streaming";
@@ -853,15 +857,6 @@ SeatHubClient::SeatHubClient(QObject* parent)
     connect(m_accountFallbackTimer, &QTimer::timeout, this,
             &SeatHubClient::fetchAccountStateFallback);
 
-    // 06.4/ADR-0067, D-07: the notice shows for L9 before this client signs out.
-    m_signedOutNoticeTimer = new QTimer(this);
-    m_signedOutNoticeTimer->setSingleShot(true);
-    connect(m_signedOutNoticeTimer, &QTimer::timeout, this, [this]() {
-        m_signedOutNotice = false;
-        emit signedOutNoticeChanged();
-        handleCredentialRefused();
-    });
-
     // D-17: the end-of-stream video-stats block, read the same way and held until
     // `handleTeardownCompleted()` posts it (`handleVideoStatsParsed()`).
     m_statsWatcher = new StatsWatcher(this);
@@ -1032,6 +1027,11 @@ SeatHubClient::SeatHubClient(QObject* parent)
     // 06.4/ADR-0067, D-07 (the owner's design A-87): a revoked stream starts the signed-out
     // sequence, deferred while the engine's stream is running (Phase 3 D-33).
     connect(m_sse, &SseClient::revoked, this, &SeatHubClient::handleSseRevoked);
+    connect(m_sse, &SseClient::liveUpdatesBack, this, [this]() {
+        if (m_signedIn && !m_signedOutNotice) {
+            emit toastRequested(QStringLiteral("Reconnected to RentaPC"));
+        }
+    });
     // V-COUNTDOWN: the SSE client publishes its own reconnect wait on the network thread; here it
     // is cached, never read across threads.
     connect(m_sse, &SseClient::retrySecondsChanged, this, &SeatHubClient::handleSseRetrySeconds);
@@ -1585,7 +1585,7 @@ void SeatHubClient::setAppState(const QString& state)
     // states below, so one left open does not survive into them: a stream hides this window, and a
     // sign-in view or the restore splash has no menu to return from.
     if (state == QLatin1String(kStateStreaming) || state == QLatin1String(kStateSignedOut)
-            || state == QLatin1String(kStateRestoring)) {
+            || state == QLatin1String(kStateRestoring) || state == QLatin1String(kStateBlocked)) {
         if (m_inProfile) {
             setInProfile(false);
             resetProfileData();
@@ -3730,14 +3730,13 @@ void SeatHubClient::setOutcomeExtras(const QString& endReason, const QString& ar
 
 void SeatHubClient::openSupport()
 {
-    // DD-6: `Contact support` opens the website home, where the customer can reach the team, and
-    // nothing the server sent. 06-07: while the screen says a return got no time back, it opens the
+    // `Contact support` opens the support chat, and nothing the server sent. 06-07: while the screen says a return got no time back, it opens the
     // support chat instead, and only the shape-checked reference goes into the message.
     if (!m_urlOpener) {
         return;
     }
     if (returnOverLimitText().isEmpty()) {
-        m_urlOpener(SeatHubWeb::homeUrl());
+        m_urlOpener(SeatHubWeb::activationChatUrl());
         return;
     }
     QString message = QStringLiteral("Hi RentaPC, my return to a PC failed.");
@@ -3787,13 +3786,128 @@ void SeatHubClient::applyAccessStatus(const QString& accessStatus)
     if (accessStatus.isEmpty()) {
         return;
     }
+    m_accessStatus = accessStatus;
     if (accessStatus != QLatin1String("pending")) {
+        const bool wasWaiting = m_accountWaiting;
         setAccountWaiting(false);
+        if (wasWaiting) {
+            emit toastRequested(QStringLiteral("Your account is active."));
+        }
     }
     // Only an account with a saved number is waiting for an operator. One without is left as it is:
     // the account read held here may be older than the number.
     else if (!m_account.value(QStringLiteral("phone")).toString().isEmpty()) {
         setAccountWaiting(true);
+    }
+    updateAccountUnfinished();
+}
+
+void SeatHubClient::updateAccountUnfinished()
+{
+    const bool unfinished = m_accessStatus == QLatin1String("pending")
+        && m_account.value(QStringLiteral("phone")).toString().isEmpty();
+    if (m_accountUnfinished != unfinished) {
+        m_accountUnfinished = unfinished;
+        emit accountUnfinishedChanged();
+    }
+}
+
+QString SeatHubClient::appVersion() const
+{
+    return QString::fromLatin1(SEATHUB_VERSION);
+}
+
+void SeatHubClient::loadContact()
+{
+    const QString status = m_contact.value(QStringLiteral("status")).toString();
+    if (status == QLatin1String("loading") && m_contactLoadEpoch == m_authEpoch) {
+        return;
+    }
+    m_contactLoadEpoch = m_authEpoch;
+    m_contact = QVariantMap{ { QStringLiteral("status"), QStringLiteral("loading") } };
+    emit contactChanged();
+    startNetworkThreads();
+
+    const quint64 epoch = m_authEpoch;
+    m_controlPlane->fetchContact([this, epoch](const ControlPlaneResult& result) {
+        onClientThread(this, [this, epoch, result]() {
+            if (epoch != m_authEpoch) {
+                return;
+            }
+            m_contact = QVariantMap{ { QStringLiteral("status"),
+                                       result.ok ? QStringLiteral("ready") : QStringLiteral("error") } };
+            if (result.ok) {
+                m_contact.insert(QStringLiteral("discord_url"),
+                                 result.body.value(QStringLiteral("discord_url")).toString());
+                m_contact.insert(QStringLiteral("call_number"),
+                                 result.body.value(QStringLiteral("call_number")).toString());
+            }
+            emit contactChanged();
+        });
+    });
+}
+
+void SeatHubClient::openDiscord()
+{
+    // T-10-02: the server's link is opened only as an `https` address of Discord.
+    const QUrl address(m_contact.value(QStringLiteral("discord_url")).toString());
+    if (!m_urlOpener || address.scheme() != QLatin1String("https")
+            || (address.host() != QLatin1String("discord.gg")
+                && address.host() != QLatin1String("discord.com"))) {
+        return;
+    }
+    m_urlOpener(address);
+}
+
+void SeatHubClient::copyText(const QString& text)
+{
+    QGuiApplication::clipboard()->setText(text);
+}
+
+bool SeatHubClient::handleBlockedAccount(const ControlPlaneResult& result)
+{
+    if (result.statusCode != 403
+            || result.body.value(QStringLiteral("code")).toString()
+                != QLatin1String("account_blocked")) {
+        return false;
+    }
+    // While a picture runs nothing is read yet: the sign-out sequence asks again after it.
+    if (deferSignOutToThePicturesEnd()) {
+        return true;
+    }
+    const QString reason = result.body.value(QStringLiteral("blocked_reason")).toString();
+    const QString reference = result.body.value(QStringLiteral("reference")).toString();
+    signOut(false);
+    m_blockedReason = reason;
+    m_blockedReference = reference;
+    emit blockedChanged();
+    setAppState(QString::fromLatin1(kStateBlocked));
+    return true;
+}
+
+void SeatHubClient::clearBlocked()
+{
+    if (!m_blockedReason.isEmpty() || !m_blockedReference.isEmpty()) {
+        m_blockedReason.clear();
+        m_blockedReference.clear();
+        emit blockedChanged();
+    }
+}
+
+void SeatHubClient::useAnotherAccount()
+{
+    if (m_appState != QLatin1String(kStateBlocked)) {
+        return;
+    }
+    clearBlocked();
+    setAppState(QString::fromLatin1(kStateSignedOut));
+}
+
+void SeatHubClient::setSignInRefusalCode(const QString& code)
+{
+    if (m_signInRefusalCode != code) {
+        m_signInRefusalCode = code;
+        emit signInRefusalCodeChanged();
     }
 }
 
@@ -4232,6 +4346,9 @@ void SeatHubClient::endPlayRepeat()
 
 void SeatHubClient::applyPlayFailure(const ControlPlaneResult& result)
 {
+    if (handleBlockedAccount(result)) {
+        return;
+    }
     // A pending account with a saved number is refused with its own `code`; every other 403 is a
     // real failure.
     const bool waitingForActivation = result.statusCode == 403
@@ -5286,12 +5403,16 @@ void SeatHubClient::postResumeRequest(const QString& holdId, const QString& key,
         holdId, ownClientCertificateFingerprint(), key,
         [this, holdId, resumeToken, chargedHold](ControlPlaneClient::ResumeOutcome outcome,
                                     const QString& sessionId, const QString& error,
-                                    const QString& reference, int statusCode) {
+                                    const QString& reference, int statusCode,
+                                    const ControlPlaneResult& result) {
             onClientThread(this, [this, holdId, resumeToken, chargedHold, outcome, sessionId,
-                                  error, reference, statusCode]() {
+                                  error, reference, statusCode, result]() {
                 // The answer of a press that is no longer the current one (a sign-out, an End hold
                 // or a newer press) is not this Resume's to act on.
                 if (resumeToken != m_resumeToken) {
+                    return;
+                }
+                if (handleBlockedAccount(result)) {
                     return;
                 }
                 // ADR-0223: this press is the failed step until another step replaces it - a
@@ -5563,6 +5684,9 @@ bool SeatHubClient::adoptSignIn(const AuthTokenPair& pair, const QString& identi
     ++m_authEpoch;
     setSignedIn(true);
     m_account.clear();
+    m_accessStatus.clear();
+    updateAccountUnfinished();
+    clearBlocked();
     // 04-30 T6 (Finding 2): a sign-in starts a fresh account store, so a failure sentence left by
     // the credential this one replaces must not outlive it - and clearing one is a state Home has
     // to see, or it keeps showing the old sentence.
@@ -5616,6 +5740,11 @@ bool SeatHubClient::adoptSignIn(const AuthTokenPair& pair, const QString& identi
                 m_accountErrorReference.clear();
                 setAccount(account);
                 emit accountStatusChanged();
+                emit toastRequested(QStringLiteral("Signed in as %1")
+                                        .arg(account.username.isEmpty() ? m_identity : account.username));
+                return;
+            }
+            if (handleBlockedAccount(result)) {
                 return;
             }
             // A failed read must still settle the store, exactly as `readAccount()` does, so Home
@@ -5659,6 +5788,7 @@ void SeatHubClient::signInWithPassword(const QString& identifier, const QString&
     // never builds E.164 or a doubled dial code. Surrounding space is not part of an identifier, so
     // it is dropped.
     const QString who = identifier.trimmed();
+    setSignInRefusalCode(QString());
     if (who.isEmpty()) {
         emit passwordSignInRejected(QString::fromLatin1(kIdentifierMissing), QString(), false);
         return;
@@ -5676,6 +5806,10 @@ void SeatHubClient::signInWithPassword(const QString& identifier, const QString&
                           [this, who](const ControlPlaneResult& result) {
         onClientThread(this, [this, who, result]() {
             if (!result.ok) {
+                if (handleBlockedAccount(result)) {
+                    return;
+                }
+                setSignInRefusalCode(result.body.value(QStringLiteral("code")).toString());
                 // The server's own sentence, verbatim: the three refusals (`No account uses that
                 // email or phone.`, `That password is wrong.`, `That account is disabled -
                 // contact support.`) are distinct on purpose (ADR-0050 accepted-risk register).
@@ -5725,6 +5859,12 @@ QString SeatHubClient::websiteUrl(const QString& target) const
     else if (target == QLatin1String("topup")) {
         path = SeatHubWeb::kTopUpPath;
     }
+    else if (target == QLatin1String("terms")) {
+        path = SeatHubWeb::kTermsPath;
+    }
+    else if (target == QLatin1String("privacy")) {
+        path = SeatHubWeb::kPrivacyPath;
+    }
     return path ? SeatHubWeb::url(path).toString() : QString();
 }
 
@@ -5757,7 +5897,7 @@ QVariantMap SeatHubClient::readAgentConfigFile(const QUrl& fileUrl)
     return described;
 }
 
-void SeatHubClient::signOut()
+void SeatHubClient::signOut(bool byCustomer)
 {
     // BL-04: revoke picture eligibility and clear the cleanup before reading the saved-End state
     // for the sign-out End. A decoder callback racing the account switch can then either see no
@@ -5956,6 +6096,12 @@ void SeatHubClient::signOut()
     setSignedIn(false);
     m_account.clear();
     setAccountWaiting(false);
+    m_accessStatus.clear();
+    updateAccountUnfinished();
+    if (m_contact.value(QStringLiteral("status")).toString() != QLatin1String("idle")) {
+        m_contact = QVariantMap{ { QStringLiteral("status"), QStringLiteral("idle") } };
+        emit contactChanged();
+    }
     m_identity.clear();
     // D-17/Plan 30: the next sign-in's reports are never tagged with a previous customer's id on
     // a shared PC.
@@ -5975,6 +6121,9 @@ void SeatHubClient::signOut()
     setEndReasonText(QString());
     setEngineEndMessage(QString());
     setAppState(QString::fromLatin1(kStateSignedOut));
+    if (byCustomer) {
+        emit toastRequested(QStringLiteral("Signed out"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6054,6 +6203,9 @@ void SeatHubClient::applyRestoreResult(const ControlPlaneResult& result)
         // bad. Treated like an unreachable control plane below: keep the customer signed in.
         qCWarning(seathubClient) << "GET /api/me answered without an account";
     }
+    else if (handleBlockedAccount(result)) {
+        return;
+    }
     else if (result.statusCode == 401) {
         // The control plane says the credential is no longer valid (revoked, or the account is
         // gone): the one case where a stored credential is discarded at launch.
@@ -6109,6 +6261,7 @@ void SeatHubClient::setAccount(const AccountInfo& account)
     m_account.insert(QStringLiteral("phone"), account.phoneE164);
     m_account.insert(QStringLiteral("email_verified"), account.emailVerified);
     applyAccessStatus(account.accessStatus);
+    updateAccountUnfinished();
 
     // What the customer is shown as: the first of the four the account has.
     m_identity.clear();
@@ -7746,6 +7899,9 @@ void SeatHubClient::readAccount()
                 return;
             }
 
+            if (handleBlockedAccount(result)) {
+                return;
+            }
             if (!result.ok && result.statusCode == 401) {
                 handleCredentialRefused();
                 return;
@@ -7768,8 +7924,12 @@ void SeatHubClient::handleCredentialRefused()
     // The same end as a sign-out: the local credential is swept whatever the network says, the
     // server-side revoke is asked for (it will simply refuse a credential it already refused), and
     // the customer lands on sign-in.
+    // While the notice shows, or its reason is being read, its button signs out.
+    if (m_signedOutNotice || (m_reasonReadOpen && m_reasonReadEpoch == m_authEpoch)) {
+        return;
+    }
     qCInfo(seathubClient) << "a profile read was refused (401); signing out";
-    signOut();
+    signOut(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -8433,6 +8593,33 @@ void SeatHubClient::fetchAccountStateFallback()
 
 void SeatHubClient::startSignedOutSequence()
 {
+    if (deferSignOutToThePicturesEnd() || m_signedOutNotice
+            || (m_reasonReadOpen && m_reasonReadEpoch == m_authEpoch)) {
+        return;
+    }
+    m_reasonReadOpen = true;
+    m_reasonReadEpoch = m_authEpoch;
+    startNetworkThreads();
+
+    const quint64 epoch = m_authEpoch;
+    m_controlPlane->fetchMe([this, epoch](const ControlPlaneResult& result) {
+        onClientThread(this, [this, epoch, result]() {
+            // Signed out or in again since it was asked: nothing is left to say.
+            if (epoch != m_authEpoch) {
+                return;
+            }
+            m_reasonReadOpen = false;
+            if (deferSignOutToThePicturesEnd() || handleBlockedAccount(result)) {
+                return;
+            }
+            m_signedOutNotice = true;
+            emit signedOutNoticeChanged();
+        });
+    });
+}
+
+bool SeatHubClient::deferSignOutToThePicturesEnd()
+{
     // Phase 3 D-33: a control-plane channel never ends a paid, running stream - the server ends it
     // through the liveness grace. While the engine's stream is running, only remember it; the same
     // sequence runs once where the stream's end is handled (`handleReadyForDeletion()`), so the
@@ -8444,7 +8631,7 @@ void SeatHubClient::startSignedOutSequence()
         || m_reconnect.state() != seathub::StreamReconnect::State::Idle) {
         m_pendingSignedOutNotice = true;
         finishLostStream();
-        return;
+        return true;
     }
 
     // Plan 270101-udp: the server signed the app out during the second start's gap.
@@ -8454,27 +8641,25 @@ void SeatHubClient::startSignedOutSequence()
         cancelPairingBeforeJournalClose(m_pairing);
         seathub::dismissEndChoice();
         finishEndedStream(true);
-        return;
+        return true;
     }
     if (m_session->active() || m_appState == QLatin1String(kStateStreaming)) {
         m_pendingSignedOutNotice = true;
-        return;
+        return true;
     }
+    return false;
+}
 
-    if (m_signedOutNoticeTimer->isActive()) {
-        // Already showing the notice and waiting it out: a second `revoked()` (or fallback-read
-        // 401) during the wait starts no second sign-out.
-        return;
+void SeatHubClient::acknowledgeSignedOutNotice()
+{
+    if (m_signedOutNotice) {
+        signOut(false);
     }
-
-    m_signedOutNotice = true;
-    emit signedOutNoticeChanged();
-    m_signedOutNoticeTimer->start(m_signedOutNoticeMs);
 }
 
 void SeatHubClient::clearSignedOutNotice()
 {
-    m_signedOutNoticeTimer->stop();
+    m_reasonReadOpen = false;
     m_pendingSignedOutNotice = false;
     if (m_signedOutNotice) {
         m_signedOutNotice = false;
@@ -8485,11 +8670,6 @@ void SeatHubClient::clearSignedOutNotice()
 void SeatHubClient::setAccountFallbackMs(int milliseconds)
 {
     m_accountFallbackMs = qMax(1, milliseconds);
-}
-
-void SeatHubClient::setSignedOutNoticeMs(int milliseconds)
-{
-    m_signedOutNoticeMs = qMax(1, milliseconds);
 }
 
 void SeatHubClient::setEndQuestionAnswerMs(int milliseconds)

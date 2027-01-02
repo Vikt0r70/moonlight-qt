@@ -1481,7 +1481,7 @@ private slots:
         client.resumeHold(QStringLiteral("h-1111"), good,
                           QStringLiteral("hold-resume:h-1111:client-1"),
                           [&](ControlPlaneClient::ResumeOutcome answer, const QString&,
-                              const QString&, const QString&, int) {
+                              const QString&, const QString&, int, const ControlPlaneResult&) {
                               outcome = answer;
                               ++answers;
                           });
@@ -1500,7 +1500,7 @@ private slots:
             client.resumeHold(QStringLiteral("h-1111"), value,
                               QStringLiteral("hold-resume:h-1111:client-1"),
                               [&](ControlPlaneClient::ResumeOutcome, const QString&,
-                                  const QString&, const QString&, int) { ++answers; });
+                                  const QString&, const QString&, int, const ControlPlaneResult&) { ++answers; });
             QTRY_COMPARE(answers, 1);
             QCOMPARE(fake->lastBody, QByteArrayLiteral("{}"));
         }
@@ -1581,7 +1581,7 @@ private slots:
                               "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
                           QStringLiteral("hold-resume:h-1111:client-1"),
                           [&](ControlPlaneClient::ResumeOutcome answer, const QString& id,
-                              const QString& sentence, const QString& ref, int code) {
+                              const QString& sentence, const QString& ref, int code, const ControlPlaneResult&) {
                               outcome = answer;
                               sessionId = id;
                               error = sentence;

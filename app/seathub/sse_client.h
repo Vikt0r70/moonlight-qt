@@ -197,6 +197,9 @@ signals:
     /// `stop()`/revocation). Distinct from `pausedChanged`, which keeps driving the L5 fallback read:
     /// a routine reconnect whose hello arrives in time never raises this.
     void liveUpdatesLostChanged(bool lost);
+    /// A `stream.hello` ended a loss that `liveUpdatesLostChanged(true)` had announced. A stop or a
+    /// revocation also ends the loss and does not send this.
+    void liveUpdatesBack();
     /// `stream.closing {reason: "revoked"}`, or a 401/403 answer to the stream request itself
     /// (§2.3: the same `handleCredentialRefused()` path a REST 401 already takes). Requests no
     /// further stream.

@@ -1,25 +1,24 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Effects
 import SeatHub.Tokens 1.0
 
-// The header's small menu (D-19, 05-UI-SPEC "Menu").
+// The header's account menu (D-19; 10-UI-SPEC.md, "Account menu").
 //
-// A 40x40 trigger and a popup anchored under it, right-aligned, with three items in the design
-// contract's order: `Profile`, `Top up` and `Settings`.
+// A 34px button with the customer's first letter and name, and a 210px popup 8px under it,
+// right-aligned: `Home`, `Profile`, `Top up`, `Settings`, a line, `Contact support`,
+// `Open the website`, `Sign out`, a second line and the version, which is not a button and is the
+// only place the version shows (D-02).
 //
-// `Profile` opens the customer's own page (`ProfileScreen.qml`, a view inside Home like Settings).
+// `Top up` and `Open the website` leave the app and carry the external-link mark. No address is
+// built in this file - the facade owns every website address, and a test asserts no SeatHub QML
+// names one.
 //
-// `Top up` leaves the app: it asks the facade to open the website's top-up page, and it carries the
-// external-link mark. No address is built in this file - the facade owns every website address, and
-// a test asserts no SeatHub QML names one. `Settings` opens the settings view the app already has.
+// Keyboard: Enter or Space on the button opens it with the first item highlighted, the arrow keys
+// move through the items, Enter activates one, Escape closes and hands focus back to the button,
+// and a click outside closes. `Menu` supplies the arrow-key, Enter and Escape behaviour.
 //
-// Keyboard, from the design contract: Enter or Space on the trigger opens it, the arrow keys move
-// through the items, Enter activates one, Escape closes and hands focus back to the trigger, and a
-// click outside closes. `Menu` supplies the arrow-key, Enter and Escape behaviour; the outside click
-// is its close policy, and the focus return is the one explicit line below.
-//
-// The fork ships no icon set (WINDOWS #25), so the trigger's mark and the external-link mark are
-// geometric characters, as on the sign-in screen.
+// The fork ships no icon set (WINDOWS #25), so the marks are geometric characters.
 Item {
     id: root
 
@@ -32,8 +31,15 @@ Item {
     readonly property alias menu: menu
     readonly property alias trigger: trigger
 
-    implicitWidth: Metrics.pointerTarget
-    implicitHeight: Metrics.pointerTarget
+    /// The signed-in customer's name, as the button shows it.
+    readonly property string username: {
+        if (root.client && root.client.account && root.client.account.username)
+            return String(root.client.account.username)
+        return root.client && root.client.identity ? String(root.client.identity) : ""
+    }
+
+    implicitWidth: trigger.implicitWidth
+    implicitHeight: Look.pillHeight
 
     Button {
         id: trigger
@@ -48,75 +54,146 @@ Item {
         // Enter and Space both arrive here as `clicked`. A second press while it is open closes it.
         onClicked: menu.opened ? menu.close() : menu.open()
 
-        // The `menu` mark at the 20px inline icon size of `docs/spec/ui.md` §8 (WINDOWS #28). The
-        // button's accessible name is `Menu`, so the character itself is not read out.
-        contentItem: Text {
-            objectName: "menuGlyph"
-            text: "☰"
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            color: Tokens.foregroundMutedDefault
-            font.family: Tokens.fontSansDefault
-            font.pixelSize: Metrics.s5
-            Accessible.ignored: true
-        }
-
-        background: Rectangle {
-            radius: Metrics.radiusSm
-            border.width: trigger.activeFocus ? 2 : 0
-            border.color: Tokens.focusDefault
-            color: trigger.hovered || trigger.activeFocus || menu.opened ? Tokens.primarySoftDefault
-                                                                         : "transparent"
-            Behavior on color {
-                ColorAnimation { duration: Metrics.motionFast }
-            }
-        }
-    }
-
-    // One row: the label, and the external-link mark on an item that leaves the app. 40px tall,
-    // `s4` of padding each side, body text.
-    component MenuRow: MenuItem {
-        id: row
-
-        /// A trailing mark. Decoration only: the accessible name stays the label.
-        property string glyph: ""
-
-        implicitHeight: Metrics.pointerTarget
-        implicitWidth: Math.max(contentItem.implicitWidth + Metrics.s4 * 2, Metrics.s24 * 2)
-        leftPadding: Metrics.s4
-        rightPadding: Metrics.s4
-
-        Accessible.role: Accessible.MenuItem
-        Accessible.name: row.text
+        leftPadding: 8
+        rightPadding: 10
 
         contentItem: Row {
-            spacing: Metrics.s3
+            spacing: 8
 
-            Text {
+            Rectangle {
+                width: 20
+                height: 20
+                radius: 10
+                color: Look.raised3
                 anchors.verticalCenter: parent.verticalCenter
-                text: row.text
-                color: Tokens.foregroundDefault
-                font.family: Tokens.fontSansDefault
-                font.pixelSize: Metrics.fontBody
+
+                Text {
+                    objectName: "menuLetter"
+                    anchors.centerIn: parent
+                    text: root.username.charAt(0).toUpperCase()
+                    textFormat: Text.PlainText
+                    color: Look.strong
+                    font.family: Look.textFamily
+                    font.weight: Font.Bold
+                    font.pointSize: Look.pt(11)
+                    Accessible.ignored: true
+                }
             }
 
             Text {
-                objectName: "rowGlyph"
-                visible: row.glyph.length > 0
+                objectName: "menuName"
+                visible: root.username !== ""
+                width: Math.min(implicitWidth, 160)
+                text: root.username
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: Look.text
+                font.family: Look.textFamily
+                font.pointSize: Look.pt(13)
                 anchors.verticalCenter: parent.verticalCenter
-                text: row.glyph
-                color: Tokens.foregroundMutedDefault
-                font.family: Tokens.fontSansDefault
-                font.pixelSize: Metrics.s5
+                Accessible.ignored: true
+            }
+
+            Text {
+                objectName: "menuGlyph"
+                text: "▾"
+                color: Look.muted
+                font.family: Look.textFamily
+                font.pointSize: Look.pt(10)
+                anchors.verticalCenter: parent.verticalCenter
                 Accessible.ignored: true
             }
         }
 
         background: Rectangle {
-            radius: Metrics.radiusXs
-            border.width: row.activeFocus ? 2 : 0
-            border.color: Tokens.focusDefault
-            color: row.highlighted ? Tokens.primarySoftDefault : "transparent"
+            radius: Look.radiusControl
+            border.width: 1
+            border.color: trigger.hovered || menu.opened ? Look.lineStrong : Look.line
+            color: trigger.hovered || menu.opened ? Look.raised2 : "transparent"
+            Behavior on color {
+                ColorAnimation { duration: Look.fast }
+            }
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: -4
+                visible: trigger.visualFocus
+                color: "transparent"
+                radius: Look.radiusControl + 4
+                border.width: 2
+                border.color: Look.accent
+            }
+        }
+    }
+
+    // One row: the label, and the external-link mark on an item that leaves the app.
+    component MenuRow: MenuItem {
+        id: row
+
+        /// A trailing mark. Decoration only: the accessible name stays the label.
+        property string glyph: ""
+        property bool danger: false
+
+        implicitHeight: 36
+        implicitWidth: contentItem.implicitWidth + leftPadding + rightPadding
+        leftPadding: 10
+        rightPadding: 10
+        topPadding: 0
+        bottomPadding: 0
+
+        Accessible.role: Accessible.MenuItem
+        Accessible.name: row.text
+
+        readonly property color ink: row.danger ? Look.danger
+                                     : row.highlighted ? Look.strong : Look.text
+
+        contentItem: Item {
+            implicitWidth: rowLabel.implicitWidth + (row.glyph !== "" ? rowMark.implicitWidth + 12 : 0)
+            implicitHeight: rowLabel.implicitHeight
+
+            Text {
+                id: rowLabel
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: row.text
+                color: row.ink
+                font.family: Look.textFamily
+                font.weight: Font.Medium
+                font.pointSize: Look.pt(13.5)
+            }
+
+            Text {
+                id: rowMark
+                objectName: "rowGlyph"
+                visible: row.glyph !== ""
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: row.glyph
+                color: Look.muted
+                font.family: Look.textFamily
+                font.pointSize: Look.pt(13)
+                Accessible.ignored: true
+            }
+        }
+
+        background: Rectangle {
+            radius: Look.radiusBadge
+            border.width: row.visualFocus ? 2 : 0
+            border.color: Look.accent
+            color: !row.highlighted ? "transparent"
+                   : row.danger ? Look.dangerFill : Look.raised2
+        }
+    }
+
+    component MenuLine: MenuSeparator {
+        leftPadding: 6
+        rightPadding: 6
+        topPadding: 4
+        bottomPadding: 4
+
+        contentItem: Rectangle {
+            implicitHeight: 1
+            color: Look.hair
         }
     }
 
@@ -125,27 +202,43 @@ Item {
 
         objectName: "menuPopup"
         x: root.width - width
-        y: root.height + Metrics.s1
-        padding: Metrics.s1
+        y: root.height + 8
+        width: 210
+        padding: 6
+        spacing: 2
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        onOpened: menu.currentIndex = 0
 
         // Escape (or a click outside) closes it and the trigger takes focus back, so the customer is
         // never left with focus on nothing.
         onClosed: trigger.forceActiveFocus()
 
         background: Rectangle {
-            // The stock Basic/Material `Menu.background` ships `implicitWidth: 200`, which is the
-            // only non-zero term feeding the menu's `implicitWidth`
-            // (`max(implicitBackgroundWidth, implicitContentWidth + padding)`): the default ListView
-            // contentItem is unsized, so `implicitContentWidth` is 0. Overriding the background
-            // without an implicitWidth collapsed the popup to its padding (~8px) and gave every row
-            // width 0 - invisible and unclickable. Floor it at the same `s24 * 2` the rows use, so
-            // the menu is exactly one row-floor wide and the items render (menu-popup-zero-width).
-            implicitWidth: Metrics.s24 * 2
-            radius: Metrics.radiusSm
-            color: Tokens.surface3Default
+            implicitWidth: 210
+            radius: Look.radiusMenu
+            color: Look.card
             border.width: 1
-            border.color: Tokens.borderDefault
+            border.color: Look.lineStrong
+
+            RectangularShadow {
+                anchors.fill: parent
+                z: -1
+                radius: Look.radiusMenu
+                offset.y: 18
+                blur: 44
+                color: Qt.rgba(0, 0, 0, 0.65)
+            }
+        }
+
+        MenuRow {
+            objectName: "menuItemHome"
+            text: qsTr("Home")
+
+            onTriggered: {
+                root.client.closeSettings()
+                root.client.closeProfile()
+            }
         }
 
         MenuRow {
@@ -168,6 +261,47 @@ Item {
             text: qsTr("Settings")
 
             onTriggered: root.client.openSettings()
+        }
+
+        MenuLine {}
+
+        MenuRow {
+            objectName: "menuItemSupport"
+            text: qsTr("Contact support")
+
+            onTriggered: root.client.openSupport()
+        }
+
+        MenuRow {
+            objectName: "menuItemWebsite"
+            text: qsTr("Open the website")
+            glyph: "↗"
+
+            onTriggered: root.client.openWebsite("home")
+        }
+
+        MenuRow {
+            objectName: "menuItemSignOut"
+            text: qsTr("Sign out")
+            danger: true
+
+            onTriggered: root.client.signOut()
+        }
+
+        MenuLine {}
+
+        Text {
+            objectName: "menuVersion"
+            text: qsTr("Version %1").arg(root.client && root.client.appVersion
+                                         ? root.client.appVersion : "")
+            textFormat: Text.PlainText
+            leftPadding: 10
+            rightPadding: 10
+            topPadding: 4
+            bottomPadding: 4
+            color: Look.muted
+            font.family: Look.textFamily
+            font.pointSize: Look.pt(12)
         }
     }
 }

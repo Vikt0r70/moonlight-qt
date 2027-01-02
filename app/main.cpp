@@ -48,6 +48,7 @@
 #include "streaming/session.h"
 #include "settings/streamingpreferences.h"
 #include "gui/sdlgamepadkeynavigation.h"
+#include "seathub/look_fonts.h"
 #include "seathub/seathub_client.h"
 #include "seathub/session_lifecycle.h"
 #include "seathub/settings_bridge.h"
@@ -796,6 +797,8 @@ int main(int argc, char *argv[])
                              "SeatHub.Tokens", 1, 0, "Tokens");
     qmlRegisterSingletonType(QUrl(QStringLiteral("qrc:/gui/Metrics.qml")),
                              "SeatHub.Tokens", 1, 0, "Metrics");
+    qmlRegisterSingletonType(QUrl(QStringLiteral("qrc:/gui/Look.qml")),
+                             "SeatHub.Tokens", 1, 0, "Look");
 
     // We require the Material theme
     QQuickStyle::setStyle("Material");
@@ -862,6 +865,10 @@ int main(int argc, char *argv[])
 
     if (hasGUI) {
         engine.rootContext()->setContextProperty("initialView", initialView);
+
+        // The look's fonts, which the release build compiles in (app.pro).
+        LookFonts::apply(engine.singletonInstance<QObject*>("SeatHub.Tokens", "Look"),
+                         QStringLiteral(":/seathub/look"));
 
         // Load the main.qml file
         engine.load(QUrl(QStringLiteral("qrc:/gui/main.qml")));

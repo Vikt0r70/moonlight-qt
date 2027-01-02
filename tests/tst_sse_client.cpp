@@ -1357,6 +1357,49 @@ private slots:
                  qPrintable(QStringLiteral("the loss indicator showed %1 ms after the close; it must run from that close (~1500 ms)")
                                 .arg(shownAtMs)));
     }
+
+    // --- 10-02: "Reconnected to RentaPC" is said only when a hello ends a loss ------------------
+
+    void onlyAHelloSaysBack()
+    {
+        const auto run = [](int ending) {
+            ControlPlaneClient controlPlane;
+            StreamNetworkAccessManager net;
+            controlPlane.setStreamNetworkAccessManager(&net);
+            controlPlane.setBaseUrl(QStringLiteral("https://example.test"));
+
+            SseClient client;
+            client.setControlPlane(&controlPlane);
+            client.setPausedDelayMs(100);
+            client.setReconnectCapMs(600);
+            client.setJitterProvider([]() { return 0.0; });
+            QSignalSpy lostSpy(&client, &SseClient::liveUpdatesLostChanged);
+            QSignalSpy backSpy(&client, &SseClient::liveUpdatesBack);
+            client.start();
+            QTRY_COMPARE_WITH_TIMEOUT(lostSpy.count(), 1, 2000);
+            QCOMPARE(backSpy.count(), 0);
+
+            if (ending == 0) {
+                net.replies.first()->pushBytes(helloFrame(0));
+                QCOMPARE(backSpy.count(), 1);
+                // A hello with nothing lost says nothing.
+                net.replies.first()->pushBytes(helloFrame(0));
+                QCOMPARE(backSpy.count(), 1);
+                return;
+            }
+            if (ending == 1) {
+                net.replies.first()->pushBytes(closingFrame(QStringLiteral("revoked")));
+            } else {
+                client.stop();
+            }
+            QCOMPARE(backSpy.count(), 0);
+        };
+
+        for (int ending = 0; ending < 3; ++ending) {
+            run(ending);
+            QVERIFY2(!QTest::currentTestFailed(), qPrintable(QString::number(ending)));
+        }
+    }
 };
 
 QTEST_MAIN(TstSseClient)
