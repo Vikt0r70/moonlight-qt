@@ -17,7 +17,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, seathub/v3.0-phase1, seathub/v3.1-look]
+    branches: [main, seathub/v3.0-phase1, seathub/v3.1-look, seathub/v3.1-look-red]
 
 permissions:
   contents: read
@@ -389,7 +389,7 @@ jobs:
       - name: Upload SeatHub's symbols to Sentry
         # Hard condition: no secret is reachable from a run of seathub/v3.1-look (push or PR head);
         # main and seathub/main keep this step exactly as before.
-        if: github.ref != 'refs/heads/seathub/v3.1-look' && github.head_ref != 'seathub/v3.1-look'
+        if: "!startsWith(github.ref, 'refs/heads/seathub/v3.1-look') && !startsWith(github.head_ref, 'seathub/v3.1-look')"
         shell: pwsh
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}  # zizmor: ignore[secrets-outside-env] -- the fork build keeps symbol upload until plan 01-09 Task 3 deletes this secret; giving the build job an environment would make every work-branch push wait on production rules
@@ -549,9 +549,9 @@ jobs:
     # The condition must stay non-constant: actionlint rejects `if: false` [if-cond], and a
     # rejected static-checks gate would stop every push before build and test (REL-01). The
     # repository variable RENTAPC_FORK_PUBLISH is unset on this fork, so the job stays skipped.
-    # seathub/v3.1-look is excluded outright (push or PR head), so no secret, deploy key or
+    # seathub/v3.1-look and seathub/v3.1-look-red are excluded outright (push or PR head), so no secret, deploy key or
     # publish step is reachable from a run on that branch whatever the variable says.
-    if: vars.RENTAPC_FORK_PUBLISH == 'true' && github.ref != 'refs/heads/seathub/v3.1-look' && github.head_ref != 'seathub/v3.1-look'
+    if: vars.RENTAPC_FORK_PUBLISH == 'true' && !startsWith(github.ref, 'refs/heads/seathub/v3.1-look') && !startsWith(github.head_ref, 'seathub/v3.1-look')
     timeout-minutes: 30
     environment: production
     # `contents: write` is only for the GitHub Release at the end (owner decision A-22).
